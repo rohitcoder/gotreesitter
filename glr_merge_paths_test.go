@@ -42,3 +42,29 @@ func TestCMultiPathReductionKeepsEveryPath(t *testing.T) {
 		t.Fatalf("(digests[alg]) is not a parenthesized subscript:\n%s", sexpr)
 	}
 }
+
+// A conflict fork leaves the forking stack on the contiguous fast path while
+// its fork lives on the GSS. When two readings met again at one state and
+// position, only GSS stacks could be packed into one node, so the one-survivor
+// merge kept one reading and dropped the other. In C++ `a < b && (c)` the
+// template-argument reading outlived the expression reading and the parse
+// failed. tree-sitter parses all of these without errors; OpenSSH's
+// regress/misc/fuzz-harness/kex_fuzz.cc lost 11 of its 15 functions this way.
+func TestCppConvergingReadingsAreBothKept(t *testing.T) {
+	for _, src := range []string{
+		"void f(){a < b && (c);}\n",
+		"void f(){a < b || (T)k;}\n",
+		"int f(int a, int k, unsigned n)\n{\n\tif (a < 0 || (size_t)k >= n)\n\t\treturn 1;\n\treturn 0;\n}\n",
+	} {
+		tree, sexpr := parseForTest(t, grammars.CppLanguage(), src)
+		if tree.RootNode().HasError() {
+			t.Errorf("valid C++ parsed with errors: %q\n%s", src, sexpr)
+		}
+		tree.Release()
+	}
+	tree, sexpr := parseForTest(t, grammars.CppLanguage(), "int f(int a, int k, unsigned n)\n{\n\tif (a < 0 || (size_t)k >= n)\n\t\treturn 1;\n\treturn 0;\n}\n")
+	defer tree.Release()
+	if !strings.Contains(sexpr, "(binary_expression (cast_expression") {
+		t.Fatalf("(size_t)k >= n is not a comparison of a cast:\n%s", sexpr)
+	}
+}

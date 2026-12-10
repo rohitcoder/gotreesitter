@@ -190,9 +190,14 @@ func TestAdmissionCandidateSelectedLineageSplitsMatchProduction(t *testing.T) {
 
 // TestAdmissionCandidateConvergedPathSplitFailsClosed covers a compact-route
 // divergence found by the refreshed Kotlin corpus. The visibility-modifier and
-// identifier conflict paths merge, then split during a later reduction.
-// Production and tree-sitter C recover the identifier path. The compact route
-// otherwise drops that path and returns a different clean tree.
+// identifier conflict paths merge, then split during a later reduction. The
+// compact route drops one of the split paths, so it must fall back to
+// production. Production returns tree-sitter C's tree: a clean
+// function_declaration with both modifiers (tree-sitter 0.26.11 on
+// tree-sitter-kotlin cbed96ab). It used to return an infix_expression with an
+// ERROR, because the stack that took the conflict's first action stayed on the
+// contiguous fast path and could not be packed with its fork when the two
+// readings met again (see promoteMergeCandidatesToGSS).
 func TestAdmissionCandidateConvergedPathSplitFailsClosed(t *testing.T) {
 	source := []byte("internal actual fun f(): String = \"x\"\n")
 	lang := grammars.KotlinLanguage()
@@ -205,8 +210,9 @@ func TestAdmissionCandidateConvergedPathSplitFailsClosed(t *testing.T) {
 	}
 	defer productionTree.Release()
 	productionSExpr := productionTree.RootNode().SExpr(lang)
-	if !productionTree.RootNode().HasError() || !strings.Contains(productionSExpr, "infix_expression") {
-		t.Fatalf("production/C witness changed: %s", productionSExpr)
+	const cTree = "(source_file (function_declaration (modifiers (visibility_modifier) (platform_modifier)) (simple_identifier) (function_value_parameters) (user_type (type_identifier)) (function_body (string_literal (string_content)))))"
+	if productionSExpr != cTree {
+		t.Fatalf("production tree differs from tree-sitter C:\nproduction=%s\nC=%s", productionSExpr, cTree)
 	}
 
 	gts.ResetAdmissionCandidateCountersForTest()

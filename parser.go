@@ -6961,6 +6961,7 @@ func (p *Parser) prepareParseStacksForIteration(stacks []glrStack, scratch *pars
 	if p.glrTrace {
 		p.traceCRecoverPrepareStacks("pre-merge", stacks)
 	}
+	promoteMergeCandidatesToGSS(stacks, &scratch.gss)
 	if phaseTiming && glrMergeNanos != nil {
 		mergeStart := time.Now()
 		result.stacks = mergeStacksWithScratch(stacks, &scratch.merge)
@@ -6999,6 +7000,28 @@ func (p *Parser) prepareParseStacksForIteration(stacks []glrStack, scratch *pars
 	scratch.gss.setSingleStackMode(len(result.stacks) == 1)
 	clearParseStackEntryCaches(result.stacks)
 	return result
+}
+
+// promoteMergeCandidatesToGSS moves a stack that is still on the contiguous
+// fast path onto the GSS when another live stack shares its merge key (top
+// state and byte offset). Only GSS stacks can be packed into one node
+// (gssMainCanMergeWithScratch), and a conflict fork leaves the forking stack
+// on the fast path while its forks live on the GSS, so two readings that met
+// again at one state and position could not be packed the way C's
+// ts_stack_merge packs them, and the merge kept only one of them.
+func promoteMergeCandidatesToGSS(stacks []glrStack, scratch *gssScratch) {
+	for i := range stacks {
+		if stacks[i].dead || stacks[i].gss.head != nil || len(stacks[i].entries) == 0 {
+			continue
+		}
+		key := mergeKeyForStack(&stacks[i])
+		for j := range stacks {
+			if j != i && !stacks[j].dead && mergeKeyForStack(&stacks[j]) == key {
+				stacks[i].ensureGSS(scratch)
+				break
+			}
+		}
+	}
 }
 
 func (p *Parser) tryDemoteSingleLinearGSS(stacks []glrStack, scratch *parserScratch) bool {
