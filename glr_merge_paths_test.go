@@ -68,3 +68,34 @@ func TestCppConvergingReadingsAreBothKept(t *testing.T) {
 		t.Fatalf("(size_t)k >= n is not a comparison of a cast:\n%s", sexpr)
 	}
 }
+
+// Error recovery with C's list fold on. After `#if` inside an initializer
+// list, ts_parser__handle_error's potential reductions leave four paths of
+// one C stack version, and strategy-1 recovery elects from the summary of
+// all of them. The one-survivor merge used to keep only the first path, so
+// recovery returned to the wrong state, read `"chacha20",` as the start of a
+// concatenated string and swallowed the rest of the file: OpenSSL's
+// dtls13_internal_test.c kept 1 of its 87 functions. tree-sitter recovers
+// inside the initializer list and keeps both functions here.
+func TestCRecoveryKeepsEveryPathOfAVersion(t *testing.T) {
+	src := "static const char *cipher_names[] = {\n" +
+		"    \"aes-256-ecb\",\n" +
+		"#if !defined(OPENSSL_NO_CHACHA)\n" +
+		"    \"chacha20\",\n" +
+		"#endif\n" +
+		"};\n" +
+		"static int test_dtls_crypt_sequence_number(int idx)\n" +
+		"{\n" +
+		"                  \"post-handshake delivery was not tested\");\n" +
+		"    }\n" +
+		"static int test_dtls13_active_epoch2_app_data(void)\n" +
+		"{\n"
+	tree, sexpr := parseForTest(t, grammars.CLanguage(), src)
+	defer tree.Release()
+	if got := strings.Count(sexpr, "(function_definition"); got != 2 {
+		t.Fatalf("function_definition count = %d, want 2 as in tree-sitter:\n%s", got, sexpr)
+	}
+	if !strings.HasPrefix(sexpr, "(translation_unit (declaration") {
+		t.Fatalf("initializer declaration was swallowed by error recovery:\n%s", sexpr)
+	}
+}

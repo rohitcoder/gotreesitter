@@ -4471,6 +4471,26 @@ func tryGSSMainMergeResult(scratch *glrMergeScratch, result []glrStack, idx int,
 	return merged, true
 }
 
+// cRecoverGroupMemberInSlot returns the index of a stack already in slot that
+// belongs to the same C recovery group as stack, or -1. The members of one
+// cRecGroup are the paths of a single C stack version: ts_parser__handle_error
+// merges every version its potential reductions created into one version
+// before ts_stack_record_summary, and ts_parser__condense_stack never removes
+// part of a version. The one-survivor merge keeps such members side by side
+// instead of choosing between them; choosing dropped a path, and with it the
+// summary entries strategy-1 recovery elects from (an `#if` inside an
+// initializer list then recovered to the wrong state and swallowed the rest
+// of OpenSSL's dtls13_internal_test.c).
+func cRecoverGroupMemberInSlot(result []glrStack, slot *glrMergeSlot, stack *glrStack) int {
+	for j, n := 0, mergeSlotTrackedCount(slot); j < n; j++ {
+		idx := mergeSlotIndexAt(slot, j)
+		if idx >= 0 && idx < len(result) && cRecoverVersionsSameGroup(result[idx], *stack) {
+			return idx
+		}
+	}
+	return -1
+}
+
 func preserveCapOneStackInSlot(result *[]glrStack, slot *glrMergeSlot, stack glrStack, hash uint64) bool {
 	if result == nil || slot == nil {
 		return false
@@ -4630,6 +4650,11 @@ func mergeStacksSmallForLanguage(alive []glrStack, scratch *glrMergeScratch, lan
 				break
 			}
 			if scratch != nil && scratch.perKeyCap == 1 {
+				if cRecoverVersionsSameGroup(result[j], stack) {
+					traceCRecoverMergeDecision(scratch, "small", "preserve-group", &result[j], &stack)
+					preserveByGSS = true
+					break
+				}
 				if cRecoveryPreserveNewCost {
 					traceCRecoverMergeDecision(scratch, "small", "preserve-cost", &result[j], &stack)
 					preserveByGSS = true
@@ -4707,6 +4732,11 @@ func mergeStacksSmallDeferExact(alive []glrStack, scratch *glrMergeScratch, lang
 				break
 			}
 			if scratch != nil && scratch.perKeyCap == 1 {
+				if cRecoverVersionsSameGroup(result[j], stack) {
+					traceCRecoverMergeDecision(scratch, "small-defer", "preserve-group", &result[j], &stack)
+					sameKeyCount = perKeyCap
+					break
+				}
 				if cRecoveryPreserveNewCost {
 					traceCRecoverMergeDecision(scratch, "small-defer", "preserve-cost", &result[j], &stack)
 					sameKeyCount = perKeyCap
@@ -4876,6 +4906,11 @@ func mergeStacksWithScratch(stacks []glrStack, scratch *glrMergeScratch) []glrSt
 		}
 
 		if perKeyCap == 1 && mergeSlotTrackedCount(slot) > 0 {
+			if idx := cRecoverGroupMemberInSlot(result, slot, &stack); idx >= 0 {
+				traceCRecoverMergeDecision(scratch, "default", "preserve-group", &result[idx], &stack)
+				_ = preserveCapOneStackInSlot(&result, slot, stack, hash)
+				continue
+			}
 			idx, preserveCost := cRecoveryCostClassForSlot(scratch, result, slot, &stack)
 			if preserveCost {
 				idx = mergeSlotIndexAt(slot, 0)
@@ -5065,6 +5100,11 @@ func mergeStacksWithScratchDeferExact(alive []glrStack, scratch *glrMergeScratch
 		}
 
 		if perKeyCap == 1 && mergeSlotTrackedCount(slot) > 0 {
+			if idx := cRecoverGroupMemberInSlot(result, slot, &stack); idx >= 0 {
+				traceCRecoverMergeDecision(scratch, "default", "preserve-group", &result[idx], &stack)
+				_ = preserveCapOneStackInSlot(&result, slot, stack, hash)
+				continue
+			}
 			idx, preserveCost := cRecoveryCostClassForSlot(scratch, result, slot, &stack)
 			if preserveCost {
 				idx = mergeSlotIndexAt(slot, 0)
