@@ -1037,30 +1037,6 @@ func gssMaterializingShapePrefix(scratch *glrMergeScratch, n *gssNode) glrMateri
 	return prefix
 }
 
-// gssStacksKeepDistinctReadings reports whether a merge group that keeps
-// more than one survivor (perKeyCap != 1) must keep a and b as separate
-// stacks rather than pack them into one GSS node. Such groups pack only
-// readings that are the same tree: packing two different readings keeps the
-// incumbent's subtree wherever the two link entries compare equivalent
-// (gssMainAddLinkSeenMutate, after C's stack_node_add_link), and in this mode
-// the stacks reach that point without the earlier merge at which C would
-// have kept both readings as separate links and chosen between them with
-// ts_parser__select_tree when they were popped. The materializing-shape hash
-// covers only the stack's own entries, not what is inside them, so two
-// readings that differ below the top of a subtree (D `a.b.c()` as a type or
-// as a property expression, before the call reduces) hash the same; the deep
-// comparison used for deduplication decides those.
-func gssStacksKeepDistinctReadings(scratch *glrMergeScratch, a, b *glrStack) bool {
-	if gssStacksHaveDistinctMaterializingShapesWithScratch(scratch, a, b) {
-		return true
-	}
-	var lang *Language
-	if scratch != nil {
-		lang = scratch.language
-	}
-	return !stackEquivalentForLanguageWithScratch(scratch, lang, a, b)
-}
-
 func gssStacksHaveDistinctMaterializingShapesWithScratch(scratch *glrMergeScratch, a, b *glrStack) bool {
 	if a == nil || b == nil {
 		return false
@@ -4469,7 +4445,7 @@ func tryGSSMainMergeResult(scratch *glrMergeScratch, result []glrStack, idx int,
 		return false, false
 	}
 	if (scratch == nil || scratch.perKeyCap != 1) &&
-		gssStacksKeepDistinctReadings(scratch, &result[idx], stack) {
+		gssStacksHaveDistinctMaterializingShapesWithScratch(scratch, &result[idx], stack) {
 		if workCountInstrumentationEnabled {
 			workCountRecordGSSReject(workCountParserFromMergeScratch(scratch), workCountConvergencePhaseBoundaryEquivalence, workCountConvergenceReasonDistinctShape, "boundary merge retained distinct materializing shapes", &result[idx], stack)
 		}

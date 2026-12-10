@@ -6961,7 +6961,9 @@ func (p *Parser) prepareParseStacksForIteration(stacks []glrStack, scratch *pars
 	if p.glrTrace {
 		p.traceCRecoverPrepareStacks("pre-merge", stacks)
 	}
-	promoteMergeCandidatesToGSS(stacks, &scratch.gss)
+	if scratch.merge.perKeyCap == 1 {
+		promoteMergeCandidatesToGSS(stacks, &scratch.gss)
+	}
 	if phaseTiming && glrMergeNanos != nil {
 		mergeStart := time.Now()
 		result.stacks = mergeStacksWithScratch(stacks, &scratch.merge)
@@ -7009,6 +7011,14 @@ func (p *Parser) prepareParseStacksForIteration(stacks []glrStack, scratch *pars
 // on the fast path while its forks live on the GSS, so two readings that met
 // again at one state and position could not be packed the way C's
 // ts_stack_merge packs them, and the merge kept only one of them.
+//
+// It runs only for one-survivor merge groups (perKeyCap 1: C, C++, Kotlin),
+// where the merge packs every reading that reaches a state and position, as
+// C does. Groups that keep several survivors (D, ReScript, Swift, Move) keep
+// distinct readings as separate stacks by design and pack only stacks whose
+// entries look alike from the top; there a fast-path stack is just another
+// survivor, and making it packable let readings that differ inside a subtree
+// be packed, keeping the incumbent's subtree (D `a.b.c()`, ReScript `M.v`).
 func promoteMergeCandidatesToGSS(stacks []glrStack, scratch *gssScratch) {
 	for i := range stacks {
 		if stacks[i].dead || stacks[i].gss.head != nil || len(stacks[i].entries) == 0 {
