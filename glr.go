@@ -3378,12 +3378,46 @@ func gssNodesCanMergeWithScratch(scratch *glrMergeScratch, a, b *gssNode) bool {
 	return aOK && bOK && aOffset == bOffset
 }
 
+// gssNodeEndByte is the input position at which n's entry ends, and whether
+// n's entry carries a node to read it from (the bottom entry does not).
+//
+// Positions never increase along a GSS link: a link's predecessor holds the
+// subtrees to the left of the node's entry, so it ends no later than that
+// entry. Two nodes are only merged, and a link only added, when their entries
+// end at the same position (see gssNodesCanMergeWithScratch and
+// gssMainCanMergeWithScratch). So a node that ends before target cannot reach
+// target, and neither can anything below it: a reachability walk can stop
+// there instead of descending to the bottom of the stack. Without this bound
+// every merge check walked the whole stack below the merge point, which made
+// merging O(stack depth) per check and parsing quadratic on long, ambiguous
+// runs such as a C call with many arguments.
+func gssNodeEndByte(n *gssNode) (uint32, bool) {
+	if n == nil || !stackEntryHasNode(n.entry) {
+		return 0, false
+	}
+	return stackEntryNodeEndByte(n.entry), true
+}
+
+// gssNodeEndsBefore reports whether n ends before position, so that nothing
+// at or below n can be a node at position.
+func gssNodeEndsBefore(n *gssNode, position uint32, known bool) bool {
+	if !known {
+		return false
+	}
+	end, ok := gssNodeEndByte(n)
+	return ok && end < position
+}
+
 func gssNodeCanReach(from, target *gssNode) bool {
 	if from == nil || target == nil {
 		return false
 	}
 	if from == target {
 		return true
+	}
+	targetEnd, targetEndKnown := gssNodeEndByte(target)
+	if gssNodeEndsBefore(from, targetEnd, targetEndKnown) {
+		return false
 	}
 	// Iterative DFS with a small linear visited set: these walks are almost
 	// always tiny, and the per-call map this used to allocate was a top
@@ -3448,6 +3482,9 @@ func gssNodeCanReach(from, target *gssNode) bool {
 		markVisited(cur)
 		for i := 0; i < cur.linkCount(); i++ {
 			prev, _ := cur.link(i)
+			if gssNodeEndsBefore(prev, targetEnd, targetEndKnown) {
+				continue
+			}
 			stack = append(stack, prev)
 		}
 	}
@@ -3929,6 +3966,10 @@ func (p *gssMainPreflight) canReach(from, target *gssNode) bool {
 	if p.reachStrict && from.depth <= target.depth {
 		return false
 	}
+	targetEnd, targetEndKnown := gssNodeEndByte(target)
+	if gssNodeEndsBefore(from, targetEnd, targetEndKnown) {
+		return false
+	}
 	if p.reachSeen == nil {
 		p.reachSeen = make(map[*gssNode]bool, 64)
 	}
@@ -3969,6 +4010,9 @@ func (p *gssMainPreflight) canReach(from, target *gssNode) bool {
 		visited = append(visited, cur)
 		for i := 0; i < p.linkCount(cur); i++ {
 			prev, _ := p.linkAt(cur, i)
+			if gssNodeEndsBefore(prev, targetEnd, targetEndKnown) {
+				continue
+			}
 			stack = append(stack, prev)
 		}
 	}

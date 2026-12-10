@@ -490,13 +490,15 @@ func TestBuiltinDotHasNoConflictPolicies(t *testing.T) {
 // translation_unit_repeat1/preproc_if_repeat1 fold, the one profile using the
 // ConflictPolicyAnyState/AnyLookahead wildcards because the C-faithful rule
 // is scoped by reduce-symbol identity alone (thousands of real table rows).
-// Replaces cRepetitionShiftConflictChoice.
+// Replaces cRepetitionShiftConflictChoice. The second row is C's repetition
+// fold for the declaration and expression lists, and the profile keeps
+// complete accepted-error parses at the initial stack ceiling.
 func TestBuiltinCConflictPolicyAttachesWildcard(t *testing.T) {
 	PurgeEmbeddedLanguageCache()
 	t.Cleanup(func() { PurgeEmbeddedLanguageCache() })
 
 	lang := CLanguage()
-	if got, want := len(lang.ConflictPolicies), 1; got != want {
+	if got, want := len(lang.ConflictPolicies), 2; got != want {
 		t.Fatalf("c ConflictPolicies = %d rows, want %d", got, want)
 	}
 	policy := lang.ConflictPolicies[0]
@@ -504,6 +506,24 @@ func TestBuiltinCConflictPolicyAttachesWildcard(t *testing.T) {
 		policy.Kind != gotreesitter.ConflictPolicyRepetitionShift || len(policy.ReduceSymbols) != 2 ||
 		policy.ReduceSymbols[0] != 324 || policy.ReduceSymbols[1] != 326 {
 		t.Fatalf("c conflict policy = %+v, want wildcard repetition-shift over translation_unit_repeat1(324)/preproc_if_repeat1(326)", policy)
+	}
+	lists := lang.ConflictPolicies[1]
+	wantLists := map[string]bool{
+		"enumerator_list_repeat1": true, "parameter_list_repeat1": true, "argument_list_repeat1": true,
+		"initializer_list_repeat1": true, "initializer_pair_repeat1": true,
+		"concatenated_string_repeat1": true, "string_literal_repeat1": true,
+	}
+	if lists.State != gotreesitter.ConflictPolicyAnyState || lists.Lookahead != gotreesitter.ConflictPolicyAnyLookahead ||
+		lists.Kind != gotreesitter.ConflictPolicyRepetitionReduce || len(lists.ReduceSymbols) != len(wantLists) {
+		t.Fatalf("c list policy = %+v, want wildcard repetition-reduce over %d list repeats", lists, len(wantLists))
+	}
+	for _, sym := range lists.ReduceSymbols {
+		if name := lang.SymbolNames[sym]; !wantLists[name] {
+			t.Errorf("c list policy folds symbol %d (%s), not a declaration or expression list repeat", sym, name)
+		}
+	}
+	if got, want := lang.FullParseAcceptedErrorRetryProfile, (gotreesitter.FullParseAcceptedErrorRetryProfile{MinSourceBytes: 1, InitialStackCeiling: 8}); got != want {
+		t.Fatalf("c accepted-error retry profile = %+v, want %+v", got, want)
 	}
 }
 

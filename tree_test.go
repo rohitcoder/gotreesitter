@@ -37,7 +37,7 @@ func TestNodeLayoutSizeBudget(t *testing.T) {
 		unsafe.Offsetof(n.flags),
 		unsafe.Offsetof(n.errorRankCache),
 	)
-	const want = 104
+	const want = 112
 	if got != want {
 		t.Fatalf("Node size = %d, want %d", got, want)
 	}

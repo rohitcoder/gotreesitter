@@ -6802,6 +6802,11 @@ func appendFlattenedHiddenChildrenWithFields(dst []*Node, fieldDst []FieldID, fi
 		source uint8
 	}
 	var repeated map[FieldID]hiddenFieldSpan
+	// repeatedOrder lists repeated's keys in the order they first appear
+	// among n's children. The span-wide applications below do not commute
+	// (each can relabel the whole span), so they must not follow Go's
+	// randomised map iteration order.
+	var repeatedOrder []FieldID
 	for i, child := range n.children {
 		spanStart := out
 		out = appendFlattenedHiddenChildrenWithFields(dst, fieldDst, fieldSrcDst, out, child, symbolMeta, preservedHidden)
@@ -6816,7 +6821,10 @@ func appendFlattenedHiddenChildrenWithFields(dst []*Node, fieldDst []FieldID, fi
 					if repeated == nil {
 						repeated = make(map[FieldID]hiddenFieldSpan)
 					}
-					span := repeated[fieldIDs[i]]
+					span, seen := repeated[fieldIDs[i]]
+					if !seen {
+						repeatedOrder = append(repeatedOrder, fieldIDs[i])
+					}
 					span.count++
 					span.source = fieldSourceDirect
 					repeated[fieldIDs[i]] = span
@@ -6831,14 +6839,18 @@ func appendFlattenedHiddenChildrenWithFields(dst []*Node, fieldDst []FieldID, fi
 				if repeated == nil {
 					repeated = make(map[FieldID]hiddenFieldSpan)
 				}
-				span := repeated[fieldIDs[i]]
+				span, seen := repeated[fieldIDs[i]]
+				if !seen {
+					repeatedOrder = append(repeatedOrder, fieldIDs[i])
+				}
 				span.count++
 				span.source = source
 				repeated[fieldIDs[i]] = span
 			}
 		}
 	}
-	for fid, span := range repeated {
+	for _, fid := range repeatedOrder {
+		span := repeated[fid]
 		if span.count < 2 {
 			continue
 		}
@@ -8576,6 +8588,8 @@ func aliasedNodeInArena(arena *nodeArena, lang *Language, n *Node, alias Symbol)
 		cloned := &Node{}
 		*cloned = *n
 		cloned.errorRankCache = 0
+		cloned.cErrorCost = 0
+		cloned.cVisibleCount = 0
 		cloneNodeFieldMetadataHeaderInto(cloned, n, nil)
 		cloned.symbol = alias
 		if lang != nil && int(alias) < len(lang.SymbolMetadata) {
@@ -8587,6 +8601,8 @@ func aliasedNodeInArena(arena *nodeArena, lang *Language, n *Node, alias Symbol)
 	cloned := arena.allocNode()
 	*cloned = *n
 	cloned.errorRankCache = 0
+	cloned.cErrorCost = 0
+	cloned.cVisibleCount = 0
 	cloneNodeFieldMetadataHeaderInto(cloned, n, arena)
 	cloned.symbol = alias
 	if lang != nil && int(alias) < len(lang.SymbolMetadata) {
@@ -8755,6 +8771,8 @@ func cloneNodeInArena(arena *nodeArena, n *Node) *Node {
 		cloned := &Node{}
 		*cloned = *n
 		cloned.errorRankCache = 0
+		cloned.cErrorCost = 0
+		cloned.cVisibleCount = 0
 		cloneNodeFieldMetadataHeaderInto(cloned, n, nil)
 		if nodeHasFinalChildRefs(n) {
 			childCount := nodeChildCountNoMaterialize(n)
@@ -8771,6 +8789,8 @@ func cloneNodeInArena(arena *nodeArena, n *Node) *Node {
 	cloned := arena.allocNode()
 	*cloned = *n
 	cloned.errorRankCache = 0
+	cloned.cErrorCost = 0
+	cloned.cVisibleCount = 0
 	cloned.ownerArena = arena
 	cloneNodeFieldMetadataHeaderInto(cloned, n, arena)
 	copyExternalScannerCheckpointToNode(cloned, n)

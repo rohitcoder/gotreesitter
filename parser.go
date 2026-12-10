@@ -2295,8 +2295,13 @@ func (p *Parser) tryRecoverPreviousShiftAsError(s *glrStack, tok Token, nodeCoun
 	return true
 }
 
+// rejectUndrainedPendingForkStacks fails a single-path speculative step
+// (missing-token insertion, EOF advance) whose reduction forked through a
+// multi-link GSS node: those callers cannot carry the extra versions. It
+// applies in every merge mode; left in place, the queued versions would be
+// drained into the frontier at a later, unrelated token.
 func (p *Parser) rejectUndrainedPendingForkStacks(s *glrStack) bool {
-	if p == nil || !faithfulCapOneMergeEnabled(p.mergeScratch) || len(p.pendingForkStacks) == 0 {
+	if p == nil || len(p.pendingForkStacks) == 0 {
 		return false
 	}
 	workCountRecordPendingTransition(p, &p.pendingForkStacks[0], len(p.pendingForkStacks), 0, workCountConvergenceOutcomePendingDiscarded, "undrained post-reduce candidates rejected")
@@ -4405,7 +4410,13 @@ func (p *Parser) parseInternal(source []byte, ts TokenSource, reuse *reuseCursor
 	var pendingTraceActionCount int
 	var pendingTraceAction ParseAction
 	drainPendingForkStacks := func() {
-		if !faithfulCapOneMergeEnabled(p.mergeScratch) || len(p.pendingForkStacks) == 0 {
+		// Every path a reduction pops is a live version, as in C's
+		// ts_stack_pop_count, whatever the merge mode. Gating this on
+		// faithfulCapOneMergeEnabled dropped the second and later pop paths
+		// whenever no error had yet occurred earlier in the file (that mode
+		// turns on with scratch.cRecoveryCost, a sticky per-parse flag), so
+		// whether a valid reading survived depended on unrelated code above it.
+		if len(p.pendingForkStacks) == 0 {
 			return
 		}
 		pendingCount := len(p.pendingForkStacks)

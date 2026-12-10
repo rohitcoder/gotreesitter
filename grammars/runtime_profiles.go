@@ -412,14 +412,50 @@ var builtinLanguageRuntimeProfiles = map[string]builtinLanguageRuntimeProfile{
 	// cRepetitionShiftConflictChoice; byte-for-byte C
 	// parity held by TestParityCTopLevelDeclAmbiguity /
 	// TestParityCPreprocConditional.
+	//
+	// The comma- and juxtaposition-separated lists inside declarations and
+	// expressions take C's own repetition fold (one reduce wins over one
+	// repetition shift; see cRepetitionSkipConflictChoice): enumerator_list,
+	// parameter_list, argument_list, initializer_list, initializer_pair,
+	// concatenated_string and string_literal repeats. Without it every list
+	// boundary forks the GLR stack and the forks re-converge only through
+	// merging, so parse time grows with the square of the list length or
+	// worse: a 256-entry `unsigned` table took 9s, OpenSSH's rijndael.c and
+	// OpenSSL's aes_core.c, curve25519.c and keccak1600.c ran past 60s. The
+	// engine-wide fold stays off for C (cRepetitionSkipOptOut) because
+	// statement-level folds reshape error recovery; these rows leave
+	// statement, preprocessor and translation-unit lists as they were. On
+	// 605 real C files (all of OpenSSH portable, 154 of OpenSSL) compared
+	// node by node with the tree-sitter C oracle at the pinned commit: 589
+	// files unchanged, 4 closer to the oracle, 7 slightly further (error-
+	// recovery spans inside #if-split initializers, one parenthesised
+	// expression after a large initializer; no file loses a
+	// function_definition), and the 5 files that ran past 60s parse in under
+	// 0.3s.
+	//
+	// Complete accepted-error parses keep the same-stack merge retry but not
+	// the widened-stack passes: on the same corpus the widened passes changed
+	// 3 of 599 selected trees, all 3 closer to the oracle without them, while
+	// costing up to the caller's whole time budget (OpenSSH's channels.c and
+	// ssh-keygen.c: 5-10s each, for a tree identical to the first pass).
 	"c": {
 		blobSHA256: mustRuntimeProfileSHA256("9aee42825fd1446ce5b754951db26edadcdba5d2f26b61578a30e87ed2dbbd3c"),
+		fullParseAcceptedErrorRetryProfile: gotreesitter.FullParseAcceptedErrorRetryProfile{
+			MinSourceBytes:      1,
+			InitialStackCeiling: 8,
+		},
 		conflictPolicies: []gotreesitter.ConflictPolicy{
 			{
 				State:         gotreesitter.ConflictPolicyAnyState,
 				Lookahead:     gotreesitter.ConflictPolicyAnyLookahead,
 				Kind:          gotreesitter.ConflictPolicyRepetitionShift,
 				ReduceSymbols: []gotreesitter.Symbol{324, 326},
+			},
+			{
+				State:         gotreesitter.ConflictPolicyAnyState,
+				Lookahead:     gotreesitter.ConflictPolicyAnyLookahead,
+				Kind:          gotreesitter.ConflictPolicyRepetitionReduce,
+				ReduceSymbols: []gotreesitter.Symbol{343, 345, 354, 355, 356, 358, 359},
 			},
 		},
 	},

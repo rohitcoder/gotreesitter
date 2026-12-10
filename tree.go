@@ -39,6 +39,12 @@ type Node struct {
 	flags             nodeFlags
 	errorRankCache    uint8 // current parse arena only; 0 = unknown, rank + 1
 	subtreeHeight     uint8 // forest dedup tie-break cache (0 = uncomputed); see nodeCachedHeight
+	// cErrorCost and cVisibleCount hold the C-recovery aggregates of this
+	// subtree (ts_subtree_error_cost and stack__subtree_node_count), stored
+	// as value + 1 so that 0 means unknown. Current parse arena only; see
+	// Parser.cNodeAggregatesInline. Cleared by every equivVersion bump.
+	cErrorCost    uint32
+	cVisibleCount uint32
 }
 
 // nodeFlags is uint16, not uint8: Node has exactly one byte of trailing
@@ -204,6 +210,8 @@ func nodeBumpEquivVersionMetadata(n *Node) {
 	// mutation choke point that invalidated the former version-keyed arena map
 	// now invalidates the inline cache directly.
 	n.errorRankCache = 0
+	n.cErrorCost = 0
+	n.cVisibleCount = 0
 }
 
 // nodeBumpEquivVersionBeforePublication invalidates node-local caches after a
@@ -3329,6 +3337,8 @@ func cloneTreeNodesWithOffset(root *Node, offsetBytes uint32, offsetExtent Point
 func cloneNodeHeaderInto(dst, src *Node, arena *nodeArena, offset *cloneOffset) {
 	*dst = *src
 	dst.errorRankCache = 0
+	dst.cErrorCost = 0
+	dst.cVisibleCount = 0
 	if offset != nil {
 		dst.startByte = addUint32Delta(src.startByte, int64(offset.byteDelta))
 		dst.endByte = addUint32Delta(src.endByte, int64(offset.byteDelta))

@@ -1175,6 +1175,26 @@ func cNodeVisibleChildCountLang(lang *Language, n *Node) int {
 	return count
 }
 
+// cNodeAggregatesInline reports whether n's recovery aggregates (error cost
+// and visible subtree count) are kept on the node itself, the way C keeps
+// error_cost and node_count in each subtree's header, computed once when the
+// subtree is summarized (subtree.c ts_subtree_summarize_children). Nodes built
+// in this parse's arena qualify: they are written only by this parser, and
+// every in-place change to their children, span or flags goes through
+// nodeBumpEquivVersion, which clears the stored values. Nodes reused from an
+// older tree are shared read-only between parsers and were possibly rewritten
+// by result normalization, so they keep the parse-scoped memo
+// (cNodeMemoSlot), as Node.errorRankCache does (cachedStackEntryErrorRank).
+//
+// The memo alone used to back every node. It is a fixed-size cache, and once
+// a parse in error recovery held more live subtrees than it has slots, the
+// per-token stack cost reads (cStackErrorCost, cStackCumulativeNodeCount)
+// kept evicting and re-walking whole subtrees: OpenSSH's 855 KB generated
+// libcrux_internal.h took 35-90s against 0.1s in C.
+func (p *Parser) cNodeAggregatesInline(n *Node) bool {
+	return p != nil && p.mergeScratch != nil && p.mergeScratch.arena != nil && n.ownerArena == p.mergeScratch.arena
+}
+
 // cNodeVisibleSubtreeCount mirrors stack.c stack__subtree_node_count: the
 // visible descendant count (plus the node itself when visible), used for
 // node-count-since-error bookkeeping. Memoized per (node, equivVersion) when
@@ -1183,7 +1203,13 @@ func (p *Parser) cNodeVisibleSubtreeCount(n *Node) int {
 	if n == nil {
 		return 0
 	}
-	if p != nil && len(p.cNodeMemoCache) != 0 {
+	memo := p != nil && len(p.cNodeMemoCache) != 0
+	inline := memo && p.cNodeAggregatesInline(n)
+	if inline {
+		if n.cVisibleCount != 0 {
+			return int(n.cVisibleCount - 1)
+		}
+	} else if memo {
 		if slot := p.cNodeMemoSlot(n); slot.hasVis && slot.ver == n.equivVersion {
 			return slot.visCount
 		}
@@ -1195,7 +1221,11 @@ func (p *Parser) cNodeVisibleSubtreeCount(n *Node) int {
 	for _, c := range n.children {
 		count += p.cNodeVisibleSubtreeCount(c)
 	}
-	if p != nil && len(p.cNodeMemoCache) != 0 {
+	if inline {
+		n.cVisibleCount = uint32(count) + 1
+		return count
+	}
+	if memo {
 		// Re-fetch the slot: the recursive calls above may have evicted n's
 		// slot (a child's pointer hashing into the same 2-way set), so the
 		// pointer captured before recursing could now be stale.
@@ -1668,7 +1698,10 @@ func (p *Parser) cErrRegionPostAbsorb(pre cErrRegionAbsorbPre, added ...*Node) {
 	if debugRecoveryIncrementalCost {
 		p.debugCheckErrRegionIncremental(n, cost, vis)
 	}
-	if slot := p.cNodeMemoSlot(n); slot != nil {
+	if p.cNodeAggregatesInline(n) {
+		n.cErrorCost = cost + 1
+		n.cVisibleCount = uint32(vis) + 1
+	} else if slot := p.cNodeMemoSlot(n); slot != nil {
 		*slot = cNodeMemoCacheEntry{
 			node:     uintptr(unsafe.Pointer(n)),
 			ver:      n.equivVersion,
@@ -1747,7 +1780,12 @@ func (p *Parser) cNodeErrorCost(n *Node) uint32 {
 	if len(p.cNodeMemoCache) == 0 {
 		return cNodeErrorCostLang(p.language, n)
 	}
-	if slot := p.cNodeMemoSlot(n); slot.hasCost && slot.ver == n.equivVersion {
+	inline := p.cNodeAggregatesInline(n)
+	if inline {
+		if n.cErrorCost != 0 {
+			return n.cErrorCost - 1
+		}
+	} else if slot := p.cNodeMemoSlot(n); slot.hasCost && slot.ver == n.equivVersion {
 		return slot.cost
 	}
 	if n.isMissing() && len(n.children) == 0 {
@@ -1782,6 +1820,10 @@ func (p *Parser) cNodeErrorCost(n *Node) uint32 {
 			rows = n.endPoint.Row - n.startPoint.Row
 		}
 		cost += cErrCostPerRecovery + cErrCostPerSkippedChar*bytes + cErrCostPerSkippedLine*rows
+	}
+	if inline {
+		n.cErrorCost = cost + 1
+		return cost
 	}
 	// Re-fetch the slot: the recursive p.cNodeErrorCost(c) calls above may
 	// have evicted n's slot (a child's pointer hashing into the same 2-way
