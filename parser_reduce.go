@@ -6807,6 +6807,17 @@ func appendFlattenedHiddenChildrenWithFields(dst []*Node, fieldDst []FieldID, fi
 	// (each can relabel the whole span), so they must not follow Go's
 	// randomised map iteration order.
 	var repeatedOrder []FieldID
+	// directSpans records the flattened span of every child n labels with a
+	// field of its own. In C a visible node takes the field of the nearest
+	// enclosing production that labels it (ts_tree_cursor_current_field_id
+	// walks up through hidden parents and stops at the first non-inherited
+	// entry), so a repeated field re-applied across n's span must leave the
+	// children n labelled with another field alone.
+	type directFieldSpan struct {
+		start, end int
+		fid        FieldID
+	}
+	var directSpans []directFieldSpan
 	for i, child := range n.children {
 		spanStart := out
 		out = appendFlattenedHiddenChildrenWithFields(dst, fieldDst, fieldSrcDst, out, child, symbolMeta, preservedHidden)
@@ -6828,6 +6839,7 @@ func appendFlattenedHiddenChildrenWithFields(dst []*Node, fieldDst []FieldID, fi
 					span.count++
 					span.source = fieldSourceDirect
 					repeated[fieldIDs[i]] = span
+					directSpans = append(directSpans, directFieldSpan{spanStart, out, fieldIDs[i]})
 				}
 				continue
 			}
@@ -6846,6 +6858,7 @@ func appendFlattenedHiddenChildrenWithFields(dst []*Node, fieldDst []FieldID, fi
 				span.count++
 				span.source = source
 				repeated[fieldIDs[i]] = span
+				directSpans = append(directSpans, directFieldSpan{spanStart, out, fieldIDs[i]})
 			}
 		}
 	}
@@ -6854,7 +6867,23 @@ func appendFlattenedHiddenChildrenWithFields(dst []*Node, fieldDst []FieldID, fi
 		if span.count < 2 {
 			continue
 		}
-		applyFieldToFlattenedSpan(dst, fieldDst, fieldSrcDst, nodeStart, out, fid, span.source, false)
+		// Apply across each run of n's span between children that n
+		// labelled with a different field.
+		start := nodeStart
+		for _, other := range directSpans {
+			if other.fid == fid {
+				continue
+			}
+			if start < other.start {
+				applyFieldToFlattenedSpan(dst, fieldDst, fieldSrcDst, start, other.start, fid, span.source, false)
+			}
+			if other.end > start {
+				start = other.end
+			}
+		}
+		if start < out {
+			applyFieldToFlattenedSpan(dst, fieldDst, fieldSrcDst, start, out, fid, span.source, false)
+		}
 	}
 	normalizeMixedSourceFieldSpan(fieldDst, fieldSrcDst, nodeStart, out)
 	return out

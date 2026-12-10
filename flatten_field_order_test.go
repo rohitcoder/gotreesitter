@@ -4,12 +4,13 @@ import "testing"
 
 // A hidden node can carry two fields that each label more than one of its
 // children. Flattening it into the parent re-applies every repeated field
-// across the flattened span, and those applications do not commute: the
-// span ends up labelled by whichever field went last. They used to run in
-// map iteration order, which Go randomises, so the same tree came out with
-// different field labels from run to run. They now run in the order the
-// fields first appear among the hidden node's children.
-func TestFlattenedRepeatedFieldsApplyInChildOrder(t *testing.T) {
+// across the flattened span. That re-application used to relabel the
+// children the hidden node gave the other field, so the span ended up all
+// one field, and which one depended on Go's randomised map iteration order.
+// C labels each visible child with the field of the nearest production that
+// labels it (ts_tree_cursor_current_field_id), here [left left right right],
+// the same on every run.
+func TestFlattenedRepeatedFieldsKeepEachChildsOwnField(t *testing.T) {
 	lang := &Language{
 		SymbolMetadata: []SymbolMetadata{
 			{Name: "EOF", Visible: false, Named: false},
@@ -36,6 +37,9 @@ func TestFlattenedRepeatedFieldsApplyInChildOrder(t *testing.T) {
 		return append([]FieldID(nil), fieldIDs...)
 	}
 	first := flatten()
+	if want := []FieldID{1, 1, 2, 2}; first[0] != want[0] || first[1] != want[1] || first[2] != want[2] || first[3] != want[3] {
+		t.Fatalf("field labels %v, want %v: each child keeps the field its own production gives it", first, want)
+	}
 	for run := 0; run < 64; run++ {
 		got := flatten()
 		for i := range got {
