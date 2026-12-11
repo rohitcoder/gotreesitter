@@ -45,6 +45,7 @@ func RegisterBuiltinScanners() {
 	RegisterCueSupport()
 	RegisterCylcSupport()
 	RegisterDSupport()
+	RegisterDamlSupport()
 	RegisterDartSupport()
 	RegisterDesktopSupport()
 	RegisterDevicetreeSupport()

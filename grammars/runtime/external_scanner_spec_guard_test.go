@@ -51,6 +51,11 @@ func readLanguagesLock(t *testing.T) map[string]lockPin {
 // Remove a row when its spec is completed.
 var incompleteExternalScannerSpecs = map[string]bool{"go": true, "python": true}
 
+// forkCarriedExternalScannerSpecs lists specs of grammars this fork carries
+// outside grammars/languages.lock (see grammars/fork_carried_grammars.go).
+// They have no lock pin to match, but must still record a complete source.
+var forkCarriedExternalScannerSpecs = map[string]bool{"daml": true}
+
 // TestExternalScannerSpecsMatchLock checks that every registered spec records
 // the repository and commit that grammars/languages.lock pins for the same
 // language, so a lock bump cannot leave a spec describing an older scanner.
@@ -68,6 +73,15 @@ func TestExternalScannerSpecsMatchLock(t *testing.T) {
 	}
 	for _, spec := range specs {
 		pin, ok := pins[spec.Language]
+		if forkCarriedExternalScannerSpecs[spec.Language] {
+			if ok {
+				t.Errorf("%s: carried outside languages.lock but locked there; remove it from forkCarriedExternalScannerSpecs", spec.Language)
+			}
+			if spec.UpstreamRepo == "" || spec.UpstreamCommit == "" || len(spec.SourceFiles) == 0 {
+				t.Errorf("%s: carried spec lists repo %q, commit %q and %d source files; want all three", spec.Language, spec.UpstreamRepo, spec.UpstreamCommit, len(spec.SourceFiles))
+			}
+			continue
+		}
 		if !ok {
 			t.Errorf("%s: spec has no entry in grammars/languages.lock", spec.Language)
 			continue

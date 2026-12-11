@@ -63,3 +63,52 @@ func TestCarriedFuncGrammarParsesFunC(t *testing.T) {
 }
 `)
 }
+
+// DAML runs the Haskell layout scanner with tree-sitter-daml's changes: a bare
+// `:` is type ascription (record fields, the contract key), `::` is the cons
+// operator, and `with` ends the constraint lookahead so a record's first field
+// is not read as an infix data constructor.
+func TestDamlScannerFollowsTreeSitterDaml(t *testing.T) {
+	sexpr := parseCleanly(t, grammars.DamlLanguage(), `module Iou where
+
+data Amount = Amount with
+  value : Decimal
+  currency : Text
+
+template Iou
+  with
+    issuer : Party
+    owner : Party
+  where
+    signatory issuer
+    observer owner
+    key issuer : Party
+    maintainer key
+
+    choice Transfer : ContractId Iou
+      with
+        newOwner : Party
+      controller owner
+      do create this with owner = newOwner
+
+prepend : Int -> [Int] -> [Int]
+prepend x xs = x :: xs
+`)
+	for _, node := range []string{"(signatory", "(observer", "(template_key", "(maintainer", "(choice", "(controller"} {
+		if !strings.Contains(sexpr, node) {
+			t.Errorf("DAML tree lacks %s:\n%s", node, sexpr)
+		}
+	}
+}
+
+// The DAML dialect must not leak into Haskell, where `:` is cons and `::` is
+// the type annotation.
+func TestHaskellScannerKeepsHaskellColons(t *testing.T) {
+	sexpr := parseCleanly(t, grammars.HaskellLanguage(), "module M where\n\nf :: Int -> [Int]\nf x = x : []\n\ndata T = Int :+ Int\n")
+	if !strings.Contains(sexpr, "(signature") {
+		t.Fatalf("`f :: Int -> [Int]` is not a signature:\n%s", sexpr)
+	}
+	if !strings.Contains(sexpr, "(infix") {
+		t.Fatalf("`Int :+ Int` is not an infix data constructor:\n%s", sexpr)
+	}
+}

@@ -368,6 +368,12 @@ type hsLookahead struct {
 }
 
 type hsState struct {
+	// damlDialect selects tree-sitter-daml's scanner.c where it differs from
+	// tree-sitter-haskell's (see hsEnv.daml). DamlExternalScanner sets it in
+	// Create; it is false for Haskell, whose behaviour is therefore unchanged.
+	// It is configuration rather than parse state, so it is not serialized.
+	damlDialect bool
+
 	contexts  []hsContext
 	newline   hsNewline
 	lookahead hsLookahead
@@ -1171,14 +1177,17 @@ func (env *hsEnv) openingToken(i uint32) bool {
 	}
 }
 
-func hsValidSymopTwoChars(first, second rune) bool {
+// hsValidSymopTwoChars ports valid_symop_two_chars. In DAML, `::` is the cons
+// operator rather than a reserved symbol (tree-sitter-daml's scanner drops the
+// `:` case), so it stays a valid operator there.
+func hsValidSymopTwoChars(first, second rune, daml bool) bool {
 	switch first {
 	case '=':
 		return second != '>'
 	case '<':
 		return second != '-'
 	case ':':
-		return second != ':'
+		return daml || second != ':'
 	}
 	return true
 }
@@ -1245,6 +1254,12 @@ func (env *hsEnv) lexSymop() int {
 			return hsLTexpCloser
 		case '*', '-':
 			return hsLSymopSpecial
+		case ':':
+			// tree-sitter-daml: a bare `:` is DAML's type ascription, lexed by
+			// the grammar, not a consym (DAML swaps Haskell's `:` and `::`).
+			if env.daml() {
+				return hsLNothing
+			}
 		case '\\', 0x2190, 0x2200, 0x2237, 0x2605, 0x27e6, 0x2919, 0x291a, 0x291b, 0x291c, 0x2987:
 			return hsLNothing
 		}
@@ -1275,7 +1290,7 @@ func (env *hsEnv) lexSymop() int {
 				return hsLSymopSpecial
 			}
 		default:
-			if !hsValidSymopTwoChars(c1, c2) {
+			if !hsValidSymopTwoChars(c1, c2, env.daml()) {
 				return hsLNothing
 			}
 		}
@@ -2092,6 +2107,9 @@ func (env *hsEnv) ctrLookaheadStep(state *hsCtrState, next int) int {
 			state.reset = env.takeCharLiteral()
 			return hsCtrUndecided
 		default:
+			if env.damlWithEndsLookahead() {
+				return hsCtrImpossible
+			}
 			if hsVaridStartChar(c) {
 				state.reset = env.advanceWhile(1, hsIsIdChar)
 			}
@@ -2101,6 +2119,24 @@ func (env *hsEnv) ctrLookaheadStep(state *hsCtrState, next int) int {
 		return hsCtrUndecided
 	}
 	return env.ctrTop(next)
+}
+
+// damlWithEndsLookahead ports tree-sitter-daml's one change to the
+// constraint lookahead (src/scanner.c, ctr_lookahead_step since 16d353d):
+// `with` opens a DAML record block (`data X = C with f : T`, `template ...
+// with`, `r with f = ...`) and is a reserved word, so no infix operator after
+// it can belong to the current construct and the search ends there. Without
+// it the `:` of the first field reads as an infix data constructor.
+func (env *hsEnv) damlWithEndsLookahead() bool {
+	return env.daml() && env.token("with")
+}
+
+// daml reports whether this run follows tree-sitter-daml's scanner.c, which
+// differs from tree-sitter-haskell's in three places: a bare `:` is not an
+// operator (lexSymop), `::` is (hsValidSymopTwoChars), and `with` ends the
+// constraint lookahead (damlWithEndsLookahead).
+func (env *hsEnv) daml() bool {
+	return env.state != nil && env.state.damlDialect
 }
 
 func (env *hsEnv) constraintLookahead() int {
