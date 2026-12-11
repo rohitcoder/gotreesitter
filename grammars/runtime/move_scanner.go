@@ -34,10 +34,10 @@ const (
 // that renumbers absolute symbol IDs without touching the externals list
 // order.
 var moveDefaultSymTable = [moveTokenCount]gotreesitter.Symbol{
-	151, // _block_doc_comment_marker
-	152, // _block_comment_content
-	153, // _doc_line_comment
-	154, // _error_sentinel (never emitted; error-recovery bail-out only)
+	153, // _block_doc_comment_marker
+	154, // _block_comment_content
+	155, // _doc_line_comment
+	156, // _error_sentinel (never emitted; error-recovery bail-out only)
 }
 
 // moveExternalScannerSpec records the source contract for this hand-written

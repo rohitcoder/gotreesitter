@@ -36,8 +36,8 @@ const (
 // list order.
 var cairoDefaultSymTable = [cairoTokenCount]gotreesitter.Symbol{
 	56,  // "%{"
-	136, // code_line
-	137, // _failure
+	143, // code_line
+	144, // _failure
 }
 
 // cairoExternalScannerSpec records the source contract for this
