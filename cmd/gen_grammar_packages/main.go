@@ -196,7 +196,9 @@ func generate(check bool) error {
 	}
 	for _, path := range blobs {
 		name := strings.TrimSuffix(filepath.Base(path), ".bin")
-		if !token.IsIdentifier(name) && name != "go" {
+		// A Go keyword (go, func) is a valid grammar name; its package takes
+		// a "lang" suffix below.
+		if !token.IsIdentifier(name) && !token.Lookup(name).IsKeyword() {
 			return fmt.Errorf("invalid grammar name %q", name)
 		}
 		data, err := os.ReadFile(path)

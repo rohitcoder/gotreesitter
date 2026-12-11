@@ -259,3 +259,32 @@ func changeTestDirectory(t *testing.T, dir string) {
 		}
 	})
 }
+
+// A grammar named after a Go keyword other than go (FunC's "func") gets a
+// package with the "lang" suffix, as go does, instead of being rejected.
+func TestGeneratedPackageForKeywordGrammarName(t *testing.T) {
+	changeTestDirectory(t, t.TempDir())
+	for _, dir := range []string{"grammars/runtime", "grammars/grammar_blobs"} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile("grammars/grammar_blobs/func.bin", []byte("grammar fixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("grammars/registry_builtin_gen.go", []byte("package grammars\nfunc registerBuiltinLanguages() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := generate(false); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile("grammars/func/func.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"package funclang", "grammarblobs.Func", `grammarruntime.Language("func.bin")`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("func wrapper lacks %q:\n%s", want, data)
+		}
+	}
+}
