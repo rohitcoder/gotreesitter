@@ -1,0 +1,11 @@
+-- Luau typed module configuration
+local moduleName: string = "registry"
+@@repeat
+-- Service entry with typed table and helper function
+local entryCount: number = 42
+local function computeTotal(baseValue: number, extraBonus: number): number
+	local adjusted: number = baseValue + extraBonus
+	return adjusted * 2
+end
+@@end
+return moduleName

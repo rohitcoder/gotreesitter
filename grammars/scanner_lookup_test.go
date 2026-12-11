@@ -53,10 +53,10 @@ func TestGeneratedExternalLexStatesAttachToExternalScannerLanguages(t *testing.T
 		{
 			name:       "angular",
 			load:       AngularLanguage,
-			wantRows:   13,
-			wantCols:   12,
+			wantRows:   14,
+			wantCols:   13,
 			checkState: 1,
-			checkCols:  []int{0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11},
+			checkCols:  []int{0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12},
 		},
 		{
 			name:       "jsonnet",
@@ -163,10 +163,8 @@ func TestAdaptScannerForGeneratedLanguagePreservesGeneratedExternalLexStates(t *
 	externalRow := make([]bool, len(ref.ExternalSymbols))
 	externalRow[0] = true
 	target := &gotreesitter.Language{
-		GeneratedByGrammargen:                    true,
-		CRecoveryCostCompetitionCapable:          true,
-		CRecoveryCostCompetitionEnabledByDefault: false,
-		InitialState:                             1,
+		GeneratedByGrammargen: true,
+		InitialState:          1,
 		StateCount:                               2,
 		SymbolCount:                              uint32(symbolCount),
 		TokenCount:                               uint32(symbolCount),
@@ -204,9 +202,6 @@ func TestAdaptScannerForGeneratedLanguagePreservesGeneratedExternalLexStates(t *
 	}
 	if !target.ExternalLexStates[1][0] || target.ExternalLexStates[1][1] {
 		t.Fatalf("ExternalLexStates was overwritten: %+v", target.ExternalLexStates)
-	}
-	if !target.CRecoveryCostCompetitionEnabledByDefault {
-		t.Fatal("generated capable language was not default-certified after ExternalLexStates attachment")
 	}
 }
 

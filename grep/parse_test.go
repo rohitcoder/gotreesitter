@@ -419,3 +419,137 @@ func TestQuery_String(t *testing.T) {
 		})
 	}
 }
+
+func TestParseQuery_KeywordInsideStringOrBraces(t *testing.T) {
+	for _, kw := range []string{"where", "replace"} {
+		q, err := ParseQuery(`find go::Println("a ` + kw + ` b")`)
+		if err != nil {
+			t.Fatalf("%s in string: %v", kw, err)
+		}
+		if q.Pattern != `Println("a `+kw+` b")` || q.Where != "" || q.Replace != "" {
+			t.Errorf("%s in string: %+v", kw, q)
+		}
+	}
+	q, err := ParseQuery("find go::f(`x where y`, \"q\\\" replace z\")")
+	if err != nil || q.Where != "" || q.Replace != "" {
+		t.Errorf("raw/escaped strings: %+v, %v", q, err)
+	}
+	q, err = ParseQuery(`find go::f({ a where b }) where { $A } replace { x }`)
+	if err != nil {
+		t.Fatalf("braces: %v", err)
+	}
+	if q.Pattern != `f({ a where b })` || q.Where != "$A" || q.Replace != "x" {
+		t.Errorf("braces: %+v", q)
+	}
+	q, err = ParseQuery(`find go::Println("a where b") where { $A }`)
+	if err != nil || q.Pattern != `Println("a where b")` || q.Where != "$A" {
+		t.Errorf("real where after string: %+v, %v", q, err)
+	}
+}
+
+func TestFindKeywordSkipsCharLiterals(t *testing.T) {
+	for _, lit := range []string{`'"'`, "'`'", `'('`, `'['`, `'{'`, `')'`, `']'`, `'}'`, `'\''`, `'\\'`} {
+		q, err := ParseQuery("find go::c == " + lit + " where { $A }")
+		if err != nil {
+			t.Fatalf("%s: %v", lit, err)
+		}
+		if q.Pattern != "c == "+lit || q.Where == "" {
+			t.Errorf("%s: pattern=%q where=%q", lit, q.Pattern, q.Where)
+		}
+	}
+	q, err := ParseQuery(`find go::strings.IndexByte(s, '"') replace { strings.IndexByte(s, '"') }`)
+	if err != nil || q.Replace == "" {
+		t.Fatalf("replace after '\"': %+v, %v", q, err)
+	}
+	q, err = ParseQuery(`find rust::fn f<'a>(x: &'a str) where { $A }`)
+	if err != nil || q.Where == "" {
+		t.Fatalf("lifetime: %+v, %v", q, err)
+	}
+}
+
+func TestParseQuery_BraceInStringLiteral(t *testing.T) {
+	tests := []struct {
+		name        string
+		query       string
+		wantWhere   string
+		wantReplace string
+	}{
+		{"close brace in double quotes", `find go::$A where { contains($A, "}") }`, `contains($A, "}")`, ""},
+		{"open brace in double quotes", `find go::$A where { contains($A, "{") }`, `contains($A, "{")`, ""},
+		{"escaped quote before brace", `find go::$A where { contains($A, "\"}") }`, `contains($A, "\"}")`, ""},
+		{"close brace in backticks", "find go::$A where { contains($A, `}`) }", "contains($A, `}`)", ""},
+		{"close brace in char literal", `find go::$A where { $A == '}' }`, `$A == '}'`, ""},
+		{"escape char literal", `find go::$A where { $A == '\n' }`, `$A == '\n'`, ""},
+		{"close brace in replace string", `find go::$A replace { fmt.Println("}") }`, "", `fmt.Println("}")`},
+		{"brace in string with nested braces", `find go::$A where { if x { contains($A, "}") } }`, `if x { contains($A, "}") }`, ""},
+		{"where then replace with brace in string", `find go::$A where { contains($A, "}") } replace { fmt.Println("}") }`, `contains($A, "}")`, `fmt.Println("}")`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := ParseQuery(tc.query)
+			if err != nil {
+				t.Fatalf("ParseQuery: %v", err)
+			}
+			if q.Where != tc.wantWhere {
+				t.Errorf("Where = %q, want %q", q.Where, tc.wantWhere)
+			}
+			if q.Replace != tc.wantReplace {
+				t.Errorf("Replace = %q, want %q", q.Replace, tc.wantReplace)
+			}
+		})
+	}
+}
+
+func TestParseQuery_CommentsInReplaceTemplate(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		pattern string
+		replace string
+	}{
+		{
+			name:    "apostrophe in block comment",
+			input:   `find go::f($X) replace { f(/* don't */ $X) }`,
+			pattern: "f($X)",
+			replace: "f(/* don't */ $X)",
+		},
+		{
+			name:    "apostrophe in line comment",
+			input:   "find go::f($X) replace {\n// it's\nf($X)\n}",
+			pattern: "f($X)",
+			replace: "// it's\nf($X)",
+		},
+		{
+			name:    "double quote in block comment",
+			input:   `find go::f($X) replace { f(/* say " */ $X) }`,
+			pattern: "f($X)",
+			replace: `f(/* say " */ $X)`,
+		},
+		{
+			name:    "double quote and brace in line comment",
+			input:   "find go::f($X) replace {\n// \"} odd\nf($X)\n}",
+			pattern: "f($X)",
+			replace: "// \"} odd\nf($X)",
+		},
+		{
+			name:    "double quote in pattern block comment",
+			input:   `find go::f(/* " */ $X) replace { g($X) }`,
+			pattern: `f(/* " */ $X)`,
+			replace: "g($X)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			q, err := ParseQuery(tt.input)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if q.Pattern != tt.pattern {
+				t.Errorf("Pattern = %q, want %q", q.Pattern, tt.pattern)
+			}
+			if q.Replace != tt.replace {
+				t.Errorf("Replace = %q, want %q", q.Replace, tt.replace)
+			}
+		})
+	}
+}

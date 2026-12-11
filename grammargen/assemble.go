@@ -3,6 +3,7 @@ package grammargen
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,6 +31,30 @@ func checkUint16Index(grammarName, field string, value int) error {
 				"the grammar is too large to encode with this parser ABI — reduce its "+
 				"rule/alias/state count or split it into smaller grammars",
 			grammarName, field, value, maxUint16Index)
+	}
+	return nil
+}
+
+// maxProductionChildCount is the largest right-hand-side symbol count a
+// production can hold. ParseAction.ChildCount, the runtime field that
+// records how many children a reduce action consumes, is a uint8. A rule
+// with more than 255 right-hand-side symbols would silently wrap when
+// converted with uint8(len(prod.RHS)), so generation would "succeed" but
+// reduce the wrong number of children at parse time. checkProductionChildCount
+// turns that silent wrap into a hard generation error instead.
+const maxProductionChildCount = math.MaxUint8 // 255
+
+// checkProductionChildCount reports an actionable error when a production's
+// right-hand-side symbol count cannot be stored in the uint8 ChildCount
+// field. grammarName and prodName identify the offending rule so a
+// downstream author is not left chasing a corrupted table.
+func checkProductionChildCount(grammarName, prodName string, rhsLen int) error {
+	if rhsLen > maxProductionChildCount {
+		return fmt.Errorf(
+			"grammar %q: production %q has %d right-hand-side symbols, "+
+				"which exceeds the uint8 child-count limit of %d; "+
+				"split the rule into smaller productions",
+			grammarName, prodName, rhsLen, maxProductionChildCount)
 	}
 	return nil
 }
@@ -74,6 +99,27 @@ func pipeReduceLHSIsRowBoundary(ng *NormalizedGrammar, actionList []lrAction) bo
 	return false
 }
 
+// externalOnlyNoLookahead reports whether the state can finish a nonterminal
+// extra without reading another token. Ordinary reductions still need to read
+// the built-in end token, even when the external scanner owns every other token.
+func externalOnlyNoLookahead(productions []Production, actions map[int][]lrAction) bool {
+	eof := actions[0]
+	if len(eof) == 0 {
+		return false
+	}
+	for symbol, cell := range actions {
+		if symbol != 0 && len(cell) != 0 {
+			return false
+		}
+	}
+	for _, action := range eof {
+		if action.kind != lrReduce || !productions[action.prodIdx].IsExtra {
+			return false
+		}
+	}
+	return true
+}
+
 // assemble populates a gotreesitter.Language from the normalized grammar,
 // LR parse tables, and lex DFA states.
 func assemble(
@@ -83,6 +129,7 @@ func assemble(
 	lexModeMapping []int,
 	lexModeOffsets []int,
 	afterWSModes []afterWSModeEntry,
+	errorModeIndex int,
 ) (*gotreesitter.Language, error) {
 	tokenCount := ng.TokenCount()
 	symbolCount := len(ng.Symbols)
@@ -133,11 +180,29 @@ func assemble(
 		if modeIdx < len(lexModeOffsets) {
 			offset = lexModeOffsets[modeIdx]
 		}
-		lang.LexModes[i].SetLexStateIndex(uint32(offset))
+		if ng.externalLexerOnly && externalOnlyNoLookahead(ng.Productions, tables.ActionTable[i]) {
+			lang.LexModes[i].SetLexStateIndex(^uint32(0))
+		} else {
+			lang.LexModes[i].SetLexStateIndex(uint32(offset))
+		}
 	}
 	for _, entry := range afterWSModes {
 		if entry.stateIdx < len(lang.LexModes) && entry.modeIdx < len(lexModeOffsets) {
 			lang.LexModes[entry.stateIdx].SetAfterWhitespaceLexStateIndex(uint32(lexModeOffsets[entry.modeIdx]))
+		}
+	}
+
+	// Reject any production whose right-hand side cannot fit in the uint8
+	// ChildCount field before it reaches table assembly. Catching this here
+	// gives a clear, actionable error instead of a silently truncated
+	// reduce action further down the pipeline.
+	for _, prod := range ng.Productions {
+		prodName := ""
+		if prod.LHS >= 0 && prod.LHS < len(ng.Symbols) {
+			prodName = ng.Symbols[prod.LHS].Name
+		}
+		if err := checkProductionChildCount(ng.GrammarName, prodName, len(prod.RHS)); err != nil {
+			return nil, err
 		}
 	}
 
@@ -147,7 +212,12 @@ func assemble(
 	// which is critical for large grammars: Markdown has 50k+ productions but only
 	// ~14 unique alias patterns. Without compaction, the parse action group map
 	// grows beyond uint16 capacity (65535), corrupting the parse table.
-	compactProductionIDs(ng)
+	if ng.effectiveMetadata {
+		ng.internEffectiveProductionMetadata()
+	} else {
+		propagateInheritedFields(ng)
+		compactProductionIDs(ng)
+	}
 
 	// Build parse actions array, parse table, and small parse table.
 	// This remaps state IDs (adding error recovery state 0) and
@@ -156,7 +226,10 @@ func assemble(
 	if err != nil {
 		return nil, fmt.Errorf("build parse tables: %w", err)
 	}
-	lang.ConflictPolicies = buildConflictPolicies(tables, ng)
+	if errorModeIndex >= 0 && errorModeIndex < len(lexModeOffsets) {
+		lang.LexModes[0].SetLexStateIndex(uint32(lexModeOffsets[errorModeIndex]))
+		lang.LexModes[0].SetAfterWhitespaceLexStateIndex(0)
+	}
 
 	if err := buildReservedWordTables(lang, ng); err != nil {
 		return nil, err
@@ -188,7 +261,9 @@ func assemble(
 		}
 	}
 
-	gotreesitter.RepairNoLookaheadLexModes(lang)
+	if !ng.externalLexerOnly {
+		gotreesitter.RepairNoLookaheadLexModes(lang)
+	}
 
 	// Immediate tokens — populate bitmask so the runtime lexer can reject
 	// immediate token matches when whitespace was consumed before them.
@@ -226,17 +301,27 @@ func assemble(
 	// tree-sitter C's ts_non_terminal_alias_map; must run after
 	// buildAliasSequences so alias target symbols already exist in the table
 	// and resolve to the same IDs used in AliasSequences).
+	if ng.effectiveMetadata {
+		ng.applyEffectiveDisplays(lang)
+	}
 	aliasSymMap := buildAliasSequences(lang, ng)
 	buildNonTerminalAliasMap(lang, ng, aliasSymMap)
 
 	// Supertype map.
-	if err := buildSupertypeMap(lang, ng); err != nil {
+	if err := buildSupertypeMap(lang, ng, aliasSymMap); err != nil {
 		return nil, err
 	}
 
-	stampABI15LanguageVersionIfNeeded(lang)
+	// A recovered child can be attached directly to ERROR, skipping the
+	// original parent's alias slot. Keep the internal LR symbol ID and
+	// materialize its default display on that path.
+	for sym, alias := range ng.defaultAliasDisplays {
+		lang.SymbolNames[sym] = alias.name
+		meta := &lang.SymbolMetadata[sym]
+		meta.Name, meta.Visible, meta.Named = alias.name, true, alias.named
+	}
 
-	certifyGeneratedCRecoveryCostCompetition(lang)
+	stampABI15LanguageVersionIfNeeded(lang)
 
 	return lang, nil
 }
@@ -262,10 +347,6 @@ func stampABI15LanguageVersionIfNeeded(lang *gotreesitter.Language) {
 	if hasABI15Surface {
 		lang.LanguageVersion = 15
 	}
-}
-
-func certifyGeneratedCRecoveryCostCompetition(lang *gotreesitter.Language) {
-	gotreesitter.CertifyCRecoveryCostCompetition(lang)
 }
 
 func buildHiddenChoicePassthroughSymbols(ng *NormalizedGrammar, symbolCount int) []bool {
@@ -371,13 +452,10 @@ func buildReservedWordTables(lang *gotreesitter.Language, ng *NormalizedGrammar)
 
 	serializedSets := map[string]uint16{"": 0}
 	uniqueSets := [][]gotreesitter.Symbol{{}}
-	wordSym := gotreesitter.Symbol(ng.WordSymbolID)
-
+	// State zero keeps C's special error-mode reservation policy. Every other
+	// state needs the explicit global set even when ordinary word/keyword
+	// actions are absent: error-mode fallback can still return the word token.
 	for state := 1; state < len(lang.LexModes); state++ {
-		if !stateNeedsReservedWords(lang, gotreesitter.StateID(state), wordSym, ng.KeywordSymbols) {
-			continue
-		}
-
 		reserved := make([]gotreesitter.Symbol, 0, len(base))
 		for _, sym := range base {
 			if lookupActionIndexForLanguage(lang, gotreesitter.StateID(state), sym) == 0 {
@@ -425,18 +503,6 @@ func buildReservedWordTables(lang *gotreesitter.Language, ng *NormalizedGrammar)
 	// ABI-15 surface (reserved words, supertype map, grammar metadata) has
 	// had a chance to populate — see stampABI15LanguageVersionIfNeeded.
 	return nil
-}
-
-func stateNeedsReservedWords(lang *gotreesitter.Language, state gotreesitter.StateID, wordSym gotreesitter.Symbol, keywordSymbols []int) bool {
-	if lookupActionIndexForLanguage(lang, state, wordSym) != 0 {
-		return true
-	}
-	for _, symID := range keywordSymbols {
-		if lookupActionIndexForLanguage(lang, state, gotreesitter.Symbol(symID)) != 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func lookupActionIndexForLanguage(lang *gotreesitter.Language, state gotreesitter.StateID, sym gotreesitter.Symbol) uint16 {
@@ -496,6 +562,97 @@ func serializeReservedWordSet(set []gotreesitter.Symbol) string {
 	return string(buf)
 }
 
+// serializeActionGroupKey produces a canonical, byte-exact key for a list of
+// lrActions based on the *semantic content* of the resulting ParseAction
+// entries, not the raw lrAction fields. Two different prodIdx values that
+// reduce to the same (LHS, childCount, dynPrec, productionID, isExtra)
+// produce the same key and therefore share a single ParseActionEntry.
+// Without this deduplication the action group count exceeds uint16 capacity
+// for large grammars like Markdown (50k+ productions → 78k+ raw groups vs
+// the limit of 65535).
+//
+// Each encoded field must use at least as many bytes as the runtime
+// ParseAction field it stands in for. A narrower key field lets two
+// genuinely different actions collide, so generation silently reuses one
+// action group for both and the parser jumps to the wrong state or reduces
+// the wrong production. ng supplies production lookups for reduce actions.
+func serializeActionGroupKey(acts []lrAction, ng *NormalizedGrammar) string {
+	hasReduce := false
+	for _, a := range acts {
+		if a.kind == lrReduce {
+			hasReduce = true
+			break
+		}
+	}
+	buf := make([]byte, 0, len(acts)*11)
+	for _, a := range acts {
+		switch a.kind {
+		case lrShift:
+			// SHIFT: key = kind(1) + isExtra(1) + repeat(1) + state(4) = 7 bytes
+			//
+			// state is encoded at the full width of gotreesitter.StateID
+			// (uint32), not the narrower uint16 used for table/index slots
+			// elsewhere in this file. A grammar can have more states than
+			// fit in 16 bits, and a shift's target state is stored at its
+			// full 32-bit width in ParseAction.State. A 2-byte key
+			// truncated two different targets that only differed in their
+			// high 16 bits down to the same key, so large grammars
+			// silently merged unrelated shift actions and jumped to the
+			// wrong state after generation "succeeded".
+			buf = append(buf, byte(a.kind))
+			if a.isExtra {
+				buf = append(buf, 1)
+			} else {
+				buf = append(buf, 0)
+			}
+			if a.repeat && hasReduce {
+				buf = append(buf, 1)
+			} else {
+				buf = append(buf, 0)
+			}
+			buf = append(buf, byte(a.state>>24), byte(a.state>>16), byte(a.state>>8), byte(a.state))
+		case lrReduce:
+			// REDUCE: key = kind(1) + isExtra(1) + repeat(1) + lhs(2) + childCount(1) + dynPrec(2) + prodID(2) + extra(1) = 11 bytes
+			// Use semantic content (prod fields) rather than raw prodIdx.
+			//
+			// lhs, dynPrec, and prodID each use 2 bytes because the
+			// runtime fields they stand in for (Symbol, DynamicPrecedence,
+			// ProductionID) are themselves 16 bits wide, so the key already
+			// matches the encoded width. childCount uses 1 byte because
+			// ParseAction.ChildCount is a uint8; assemble validates the
+			// production's RHS length against that limit before this key
+			// is ever built, so the 1-byte field cannot silently drop bits
+			// here.
+			prod := &ng.Productions[a.prodIdx]
+			childCount := len(prod.RHS)
+			buf = append(buf, byte(a.kind))
+			if a.isExtra {
+				buf = append(buf, 1)
+			} else {
+				buf = append(buf, 0)
+			}
+			if a.repeat {
+				buf = append(buf, 1)
+			} else {
+				buf = append(buf, 0)
+			}
+			buf = append(buf, byte(prod.LHS>>8), byte(prod.LHS))
+			buf = append(buf, byte(childCount))
+			buf = append(buf, byte(prod.DynPrec>>8), byte(prod.DynPrec))
+			buf = append(buf, byte(prod.ProductionID>>8), byte(prod.ProductionID))
+			if prod.IsExtra {
+				buf = append(buf, 1)
+			} else {
+				buf = append(buf, 0)
+			}
+		default:
+			// ACCEPT and others: kind only
+			buf = append(buf, byte(a.kind))
+		}
+	}
+	return string(buf)
+}
+
 // buildParseTables constructs ParseActions, ParseTable (dense),
 // SmallParseTable, and SmallParseTableMap from the LR tables.
 func buildParseTables(
@@ -521,54 +678,7 @@ func buildParseTables(
 	// the action group count exceeds uint16 capacity for large grammars like
 	// Markdown (50k+ productions → 78k+ raw groups vs the limit of 65535).
 	serializeActions := func(acts []lrAction) string {
-		buf := make([]byte, 0, len(acts)*9)
-		for _, a := range acts {
-			switch a.kind {
-			case lrShift:
-				// SHIFT: key = kind(1) + isExtra(1) + repeat(1) + state(2) = 5 bytes
-				buf = append(buf, byte(a.kind))
-				if a.isExtra {
-					buf = append(buf, 1)
-				} else {
-					buf = append(buf, 0)
-				}
-				if a.repeat {
-					buf = append(buf, 1)
-				} else {
-					buf = append(buf, 0)
-				}
-				buf = append(buf, byte(a.state>>8), byte(a.state))
-			case lrReduce:
-				// REDUCE: key = kind(1) + isExtra(1) + repeat(1) + lhs(2) + childCount(1) + dynPrec(2) + prodID(2) + extra(1) = 11 bytes
-				// Use semantic content (prod fields) rather than raw prodIdx.
-				prod := &ng.Productions[a.prodIdx]
-				childCount := len(prod.RHS)
-				buf = append(buf, byte(a.kind))
-				if a.isExtra {
-					buf = append(buf, 1)
-				} else {
-					buf = append(buf, 0)
-				}
-				if a.repeat {
-					buf = append(buf, 1)
-				} else {
-					buf = append(buf, 0)
-				}
-				buf = append(buf, byte(prod.LHS>>8), byte(prod.LHS))
-				buf = append(buf, byte(childCount))
-				buf = append(buf, byte(prod.DynPrec>>8), byte(prod.DynPrec))
-				buf = append(buf, byte(prod.ProductionID>>8), byte(prod.ProductionID))
-				if prod.IsExtra {
-					buf = append(buf, 1)
-				} else {
-					buf = append(buf, 0)
-				}
-			default:
-				// ACCEPT and others: kind only
-				buf = append(buf, byte(a.kind))
-			}
-		}
-		return string(buf)
+		return serializeActionGroupKey(acts, ng)
 	}
 
 	// indexErr captures the first uint16 overflow encountered while assigning
@@ -592,6 +702,13 @@ func buildParseTables(
 		}
 		actionGroupMap[key] = idx
 
+		hasReduce := false
+		for _, a := range acts {
+			if a.kind == lrReduce {
+				hasReduce = true
+				break
+			}
+		}
 		entry := gotreesitter.ParseActionEntry{}
 		for _, a := range acts {
 			pa := gotreesitter.ParseAction{}
@@ -599,7 +716,11 @@ func buildParseTables(
 			case lrShift:
 				pa.Type = gotreesitter.ParseActionShift
 				pa.State = gotreesitter.StateID(a.state)
-				pa.Repetition = a.repeat
+				// SHIFT_REPEAT is only valid alongside a REDUCE of a repeat
+				// helper; internal/ccore and C tree-sitter skip Repetition
+				// shifts, so emitting Repetition=true as a solo shift turns
+				// valid input into a syntax error.
+				pa.Repetition = a.repeat && hasReduce
 				if a.isExtra {
 					if a.state == 0 {
 						pa.Extra = true
@@ -715,7 +836,8 @@ func buildParseTables(
 		infos = append(infos, stateInfo{i, nz})
 	}
 
-	// Sort states by non-zero count descending. Dense states first.
+	// Sort a copy of the state info by non-zero count descending. Only the
+	// median is read from it; the state order itself does not change.
 	sort.Slice(infos, func(i, j int) bool {
 		return infos[i].nonZero > infos[j].nonZero
 	})
@@ -735,7 +857,9 @@ func buildParseTables(
 	// We need a remapping from old state IDs to new state IDs.
 	// State 0 must remain state 0 (error recovery state).
 	// State with initial items should be state 1 (InitialState).
-	// For simplicity, keep original ordering — dense states first.
+	// For simplicity, keep the original state order, shifted up by one. The
+	// sort above only feeds the median that sets the threshold; the dense
+	// states are the leading run of states at or above the threshold.
 	// The initial state (which contains the augmented start item) should be
 	// early. In our construction, state 0 IS the initial state.
 	// tree-sitter reserves state 0 for error recovery and uses state 1 as initial.
@@ -750,7 +874,33 @@ func buildParseTables(
 
 	// Rebuild rawTable with remapped states.
 	newRawTable := make([][]uint32, newStateCount)
-	newRawTable[0] = make([]uint32, symbolCount) // state 0 = error recovery (empty)
+	newRawTable[0] = make([]uint32, symbolCount) // state 0 = error recovery
+	if ng.AllExternalTokensInRecovery {
+		// Mirror tree-sitter's populate_error_state (build_tables.rs):
+		// terminal extras keep SHIFT_EXTRA; builtin EOF and every remaining
+		// external token receive RECOVER so error-recovery state 0 has a
+		// non-empty action entry for first-leaf reuse checks.
+		for _, extraSym := range ng.ExtraSymbols {
+			if extraSym >= 0 && extraSym < tokenCount {
+				newRawTable[0][extraSym] = uint32(extraShiftIdx)
+			}
+		}
+		if err := checkUint16Index(ng.GrammarName, "recover action", len(parseActions)); err != nil {
+			return err
+		}
+		recoverIdx := uint32(len(parseActions))
+		parseActions = append(parseActions, gotreesitter.ParseActionEntry{
+			Actions: []gotreesitter.ParseAction{{Type: gotreesitter.ParseActionRecover}},
+		})
+		if newRawTable[0][0] == 0 {
+			newRawTable[0][0] = recoverIdx
+		}
+		for _, extSym := range ng.ExternalSymbols {
+			if extSym >= 0 && extSym < tokenCount && newRawTable[0][extSym] == 0 {
+				newRawTable[0][extSym] = recoverIdx
+			}
+		}
+	}
 	for oldState, newState := range stateRemap {
 		row := make([]uint32, symbolCount)
 		for sym, val := range rawTable[oldState] {
@@ -954,8 +1104,24 @@ func productionSignatureKey(prod Production) string {
 	return string(buf)
 }
 
+// checkFieldChildIndex rejects a field child index that does not fit the
+// uint8 child_index of a field map entry (C: TSFieldMapEntry.child_index is
+// uint8_t). Without it the index wraps and the field names the wrong child.
+func checkFieldChildIndex(grammarName, field string, index int) error {
+	if index < 0 || index > math.MaxUint8 {
+		return fmt.Errorf(
+			"grammar %q: field %q child index %d does not fit the uint8 field map limit of %d; "+
+				"split the production so that fields sit within its first %d children",
+			grammarName, field, index, math.MaxUint8, math.MaxUint8+1)
+	}
+	return nil
+}
+
 // buildFieldMaps constructs FieldMapSlices and FieldMapEntries.
 func buildFieldMaps(lang *gotreesitter.Language, ng *NormalizedGrammar) error {
+	if ng.effectiveMetadata {
+		return ng.emitEffectiveFields(lang)
+	}
 	if len(ng.FieldNames) <= 1 {
 		return nil // no fields
 	}
@@ -990,14 +1156,32 @@ func buildFieldMaps(lang *gotreesitter.Language, ng *NormalizedGrammar) error {
 		}
 		seen[prod.ProductionID] = true
 		start := len(entries)
-		for _, fa := range prod.Fields {
+		sortedFields := make([]FieldAssign, len(prod.Fields))
+		copy(sortedFields, prod.Fields)
+		sort.Slice(sortedFields, func(a, b int) bool {
+			fa, fb := sortedFields[a], sortedFields[b]
+			ida, _ := ng.fieldID(fa.FieldName)
+			idb, _ := ng.fieldID(fb.FieldName)
+			if ida != idb {
+				return ida < idb
+			}
+			if fa.ChildIndex != fb.ChildIndex {
+				return fa.ChildIndex < fb.ChildIndex
+			}
+			return !fa.Inherited && fb.Inherited
+		})
+		for _, fa := range sortedFields {
 			fid, ok := ng.fieldID(fa.FieldName)
 			if !ok {
 				continue
 			}
+			if err := checkFieldChildIndex(ng.GrammarName, fa.FieldName, fa.ChildIndex); err != nil {
+				return err
+			}
 			entries = append(entries, gotreesitter.FieldMapEntry{
 				FieldID:    gotreesitter.FieldID(fid),
 				ChildIndex: uint8(fa.ChildIndex),
+				Inherited:  fa.Inherited,
 			})
 		}
 		count := len(entries) - start
@@ -1126,6 +1310,13 @@ func buildExternalLexStates(lang *gotreesitter.Language, tables *LRTables, ng *N
 			anyValid = true
 		}
 
+		if state == 0 && ng.AllExternalTokensInRecovery {
+			for extIdx := range row {
+				row[extIdx] = true
+			}
+			anyValid = true
+		}
+
 		// Check which external symbols have actions in this state.
 		// State 0 is the error recovery state (added by buildParseTables).
 		// States 1..N map to LR states 0..N-1.
@@ -1226,19 +1417,16 @@ func buildExternalLexStates(lang *gotreesitter.Language, tables *LRTables, ng *N
 					if !suppressed && symID == closeBlockSymID &&
 						blockContinuationSymID >= 0 && actionsAreReduceOnly(actionList) {
 						// A reduce-only `_close_block` state that reduces
-						// `_blank_line_newline` AND offers a `block_continuation`
-						// SHIFT is the fenced_code_block / container body: the
-						// parser can consume a continuation marker to keep reading
-						// the body, and the bundled scanner's eager `_close_block`
-						// would otherwise truncate it. Genuine block boundaries
-						// keep `_close_block`. The `_blank_line_newline` reduce is
-						// the load-bearing discriminator: the html_block type 6/7
-						// termination also reduces a blank line with a
-						// `block_continuation` shift, but via the de-merged
-						// `_html_block_blank_line_newline` (see markdown_grammar.go)
-						// — it MUST keep `_close_block` so the html block closes at
-						// its blank line, so we require the `_blank_line_newline`
-						// LHS specifically rather than any blank-line reduce.
+						// `_blank_line_newline` and either offers a
+						// `block_continuation` SHIFT or reduces `_blank_line_newline`
+						// on an equivalent non-external lookahead (after shifting
+						// `block_continuation`) is inside a container/fence blank
+						// line: the bundled scanner's unconditional `_close_block`
+						// trigger would otherwise fire and wrap the continuation in
+						// an ERROR. States where `_close_block` is the sole valid
+						// lookahead (such as a two-blank-line list-item boundary)
+						// keep `_close_block`, as does `_html_block_blank_line_newline`
+						// (see markdown_grammar.go).
 						reducesBlankLineNewline := false
 						for _, a := range actionList {
 							if a.lhsSym >= 0 && a.lhsSym < len(ng.Symbols) &&
@@ -1248,13 +1436,18 @@ func buildExternalLexStates(lang *gotreesitter.Language, tables *LRTables, ng *N
 							}
 						}
 						if reducesBlankLineNewline {
+							hasBlockContinuationShift := false
 							if bcActs, ok := acts[blockContinuationSymID]; ok {
 								for _, a := range bcActs {
 									if a.kind == lrShift {
-										suppressed = true
+										hasBlockContinuationShift = true
 										break
 									}
 								}
+							}
+							if hasBlockContinuationShift ||
+								hasEquivalentNonExternalReduceAction(acts, actionList, extSymSet, tokenCount) {
+								suppressed = true
 							}
 						}
 					}
@@ -1503,6 +1696,112 @@ func (ng *NormalizedGrammar) fieldID(name string) (int, bool) {
 	return 0, false
 }
 
+// propagateInheritedFields attaches Inherited=true FieldAssign entries for
+// fields exposed through hidden nonterminal children (including binary repeat
+// helpers like `aux -> aux aux | field("x", item)`), matching tree-sitter's
+// field map semantics so both C and Go query cursors descend into hidden
+// subtrees when matching field-constrained patterns.
+func propagateInheritedFields(ng *NormalizedGrammar) {
+	if len(ng.FieldNames) <= 1 || len(ng.Symbols) == 0 {
+		return
+	}
+	symFields := make([]map[string]bool, len(ng.Symbols))
+	for i := range symFields {
+		symFields[i] = make(map[string]bool)
+	}
+	isAliasedAt := func(prod *Production, idx int) bool {
+		for _, a := range prod.Aliases {
+			if a.ChildIndex == idx {
+				return true
+			}
+		}
+		return false
+	}
+	isHiddenNonterm := func(sym int) bool {
+		if sym < 0 || sym >= len(ng.Symbols) {
+			return false
+		}
+		s := ng.Symbols[sym]
+		return s.Kind == SymbolNonterminal && !s.Visible
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := range ng.Productions {
+			prod := &ng.Productions[i]
+			if prod.LHS < 0 || prod.LHS >= len(ng.Symbols) {
+				continue
+			}
+			out := symFields[prod.LHS]
+			for _, fa := range prod.Fields {
+				if !out[fa.FieldName] {
+					out[fa.FieldName] = true
+					changed = true
+				}
+			}
+			for childIdx, sym := range prod.RHS {
+				if !isHiddenNonterm(sym) || isAliasedAt(prod, childIdx) {
+					continue
+				}
+				for f := range symFields[sym] {
+					if !out[f] {
+						out[f] = true
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	for i := range ng.Productions {
+		prod := &ng.Productions[i]
+		type fieldSlot struct {
+			child int
+			name  string
+		}
+		existing := make(map[fieldSlot]bool, len(prod.Fields))
+		for _, fa := range prod.Fields {
+			existing[fieldSlot{fa.ChildIndex, fa.FieldName}] = true
+		}
+		added := false
+		for childIdx, sym := range prod.RHS {
+			if !isHiddenNonterm(sym) || isAliasedAt(prod, childIdx) || len(symFields[sym]) == 0 {
+				continue
+			}
+			names := make([]string, 0, len(symFields[sym]))
+			for f := range symFields[sym] {
+				names = append(names, f)
+			}
+			sort.Strings(names)
+			for _, f := range names {
+				k := fieldSlot{childIdx, f}
+				if existing[k] {
+					continue
+				}
+				existing[k] = true
+				prod.Fields = append(prod.Fields, FieldAssign{
+					ChildIndex: childIdx,
+					FieldName:  f,
+					Inherited:  true,
+				})
+				added = true
+			}
+		}
+		if added || len(prod.Fields) > 1 {
+			sort.Slice(prod.Fields, func(a, b int) bool {
+				fa, fb := prod.Fields[a], prod.Fields[b]
+				ida, _ := ng.fieldID(fa.FieldName)
+				idb, _ := ng.fieldID(fb.FieldName)
+				if ida != idb {
+					return ida < idb
+				}
+				if fa.ChildIndex != fb.ChildIndex {
+					return fa.ChildIndex < fb.ChildIndex
+				}
+				return !fa.Inherited && fb.Inherited
+			})
+		}
+	}
+}
+
 // compactProductionIDs reassigns ProductionID on every production so that only
 // distinct alias patterns get distinct IDs, with ID=0 meaning "no aliases".
 // This is a prerequisite for keeping the parse action group count within
@@ -1539,18 +1838,28 @@ func compactProductionIDs(ng *NormalizedGrammar) {
 			buf = append(buf, []byte(ai.Name)...)
 			buf = append(buf, 0) // null separator
 		}
-		// Fields section: sorted by child index.
+		// Fields section: sorted by (FieldName, ChildIndex, Inherited).
 		sortedFields := make([]FieldAssign, len(prod.Fields))
 		copy(sortedFields, prod.Fields)
-		for i := 1; i < len(sortedFields); i++ {
-			for j := i; j > 0 && sortedFields[j].ChildIndex < sortedFields[j-1].ChildIndex; j-- {
-				sortedFields[j], sortedFields[j-1] = sortedFields[j-1], sortedFields[j]
+		sort.Slice(sortedFields, func(i, j int) bool {
+			a, b := sortedFields[i], sortedFields[j]
+			if a.FieldName != b.FieldName {
+				return a.FieldName < b.FieldName
 			}
-		}
+			if a.ChildIndex != b.ChildIndex {
+				return a.ChildIndex < b.ChildIndex
+			}
+			return !a.Inherited && b.Inherited
+		})
 		if len(sortedFields) > 0 {
 			buf = append(buf, 'F') // section marker
 			for _, fa := range sortedFields {
 				buf = append(buf, byte(fa.ChildIndex>>8), byte(fa.ChildIndex))
+				if fa.Inherited {
+					buf = append(buf, 1)
+				} else {
+					buf = append(buf, 0)
+				}
 				buf = append(buf, []byte(fa.FieldName)...)
 				buf = append(buf, 0) // null separator
 			}
@@ -1589,8 +1898,8 @@ type aliasSymbolKey struct {
 // buildAliasSequences constructs the AliasSequences table from production alias info.
 // AliasSequences[productionID][childIndex] = alias symbol (0 if no alias).
 // It returns the (alias name, named) → symbol ID map it built (nil if the
-// grammar has no aliases at all) so buildNonTerminalAliasMap can resolve
-// alias targets to the exact same symbol IDs without recomputing them.
+// grammar has no aliases at all). Derived alias and supertype maps reuse
+// these exact symbol IDs.
 func buildAliasSequences(lang *gotreesitter.Language, ng *NormalizedGrammar) map[aliasSymbolKey]gotreesitter.Symbol {
 	// Check if any production has aliases.
 	hasAliases := false
@@ -1788,19 +2097,30 @@ func buildNonTerminalAliasMap(lang *gotreesitter.Language, ng *NormalizedGrammar
 // buildSupertypeMap builds SupertypeMapSlices and SupertypeMapEntries from
 // the grammar's supertype declarations. A supertype's children are the symbols
 // that appear in its rule's Choice alternatives.
-func buildSupertypeMap(lang *gotreesitter.Language, ng *NormalizedGrammar) error {
+func buildSupertypeMap(lang *gotreesitter.Language, ng *NormalizedGrammar, aliasSymMap map[aliasSymbolKey]gotreesitter.Symbol) error {
 	if len(ng.Supertypes) == 0 {
 		return nil
 	}
 
-	// Collect children for each supertype: the direct LHS symbols of productions
-	// where the supertype is the LHS and the RHS is a single nonterminal.
+	// Collect public child symbols from unary supertype productions.
 	supertypeChildren := make(map[int][]gotreesitter.Symbol)
 	for _, prod := range ng.Productions {
 		for _, stID := range ng.Supertypes {
 			if prod.LHS == stID && len(prod.RHS) == 1 {
 				childSym := gotreesitter.Symbol(prod.RHS[0])
-				supertypeChildren[stID] = append(supertypeChildren[stID], childSym)
+				for _, alias := range prod.Aliases {
+					if alias.ChildIndex != 0 || alias.Name == "" {
+						continue
+					}
+					aliasSym, ok := aliasSymMap[aliasSymbolKey{alias.Name, alias.Named}]
+					if !ok {
+						return fmt.Errorf("grammar %q: unresolved supertype alias %q (named=%t)", ng.GrammarName, alias.Name, alias.Named)
+					}
+					childSym = aliasSym
+				}
+				if !slices.Contains(supertypeChildren[stID], childSym) {
+					supertypeChildren[stID] = append(supertypeChildren[stID], childSym)
+				}
 			}
 		}
 	}

@@ -238,13 +238,14 @@ func localLR1Rebuild(
 					if nextSym < tokenCount {
 						if target, ok := ctx.transitionTarget(stateIdx, nextSym); ok {
 							actions[nextSym] = append(actions[nextSym], lrAction{
-								kind:    lrShift,
-								state:   target,
-								prec:    prod.Prec,
-								hasPrec: prod.HasExplicitPrec,
-								assoc:   prod.Assoc,
-								lhsSym:  prod.LHS,
-								isExtra: prod.IsExtra,
+								kind:        lrShift,
+								state:       target,
+								prec:        prod.Prec,
+								hasPrec:     prod.HasExplicitPrec,
+								precIsNamed: prod.PrecIsNamed,
+								assoc:       prod.Assoc,
+								lhsSym:      prod.LHS,
+								isExtra:     prod.IsExtra,
 							})
 						}
 					}
@@ -424,6 +425,9 @@ type splitReport struct {
 	Error           error
 }
 
+// String returns the counts of the report on one line, as key=value fields,
+// with before→after pairs for conflicts and GLR entries. It appends the error
+// when Error is set.
 func (r *splitReport) String() string {
 	s := fmt.Sprintf("candidates=%d split=%d new_states=%d conflicts=%d→%d glr=%d→%d",
 		r.CandidatesFound, r.StatesSplit, r.NewStatesAdded,

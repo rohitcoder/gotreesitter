@@ -52,18 +52,67 @@ type Production struct {
 	// HasExplicitPrec distinguishes an explicit compile-time precedence wrapper
 	// (including prec(0, ...)) from the default implicit zero precedence.
 	HasExplicitPrec bool
-	Assoc           Assoc
-	DynPrec         int
-	ProductionID    int
-	Fields          []FieldAssign // per-RHS-position field assignments
-	Aliases         []AliasInfo   // per-RHS-position alias info
-	IsExtra         bool          // true if this production belongs to a nonterminal extra
+	// PrecIsNamed distinguishes a named STRING precedence resolved via
+	// Grammar.Precedences from an explicit integer precedence wrapper.
+	PrecIsNamed bool
+	// PrecInline reports that Prec and Assoc come from a wrapper around part
+	// of the right-hand side, or from one found deeper in the rule
+	// (scanInnerPrec). Prec is then the precedence of the completed
+	// production only. Tree-sitter keeps one precedence per step, and an item
+	// with the dot before the end takes the precedence of the step before the
+	// dot (internal/tablebuild/item.go precedence), which this record does
+	// not hold.
+	PrecInline bool
+	// spliceGaps is indexed by dot position. An entry is true when the step
+	// before that dot was spliced in by SetInline expansion, is not the last
+	// step of its splice, and the wrapper that gives Prec was written
+	// outside that splice. The tree-sitter builder inlines after it flattens
+	// a rule: the spliced steps keep their own precedence, and only the last
+	// of them takes the precedence of the step it replaces
+	// (internal/tablebuild/inlines.go). The wrapper therefore does not give
+	// the precedence of an item with the dot at such a position; see
+	// inlineSpliceGapAt. A wrapper written inside the spliced body is the
+	// steps' own precedence and leaves no gap, unless a top-level repeat
+	// lies between the wrapper and the steps (expandTopLevelRepeat). Nil
+	// when the production has no such position.
+	spliceGaps []bool
+	// spliceGapMixed is indexed like spliceGaps. An entry is true when the
+	// productions that deduplicateProductions merged into this one disagree
+	// about the gap at that dot: an explicit alternative and an inlined one
+	// with the same symbols. The tree-sitter builder keeps both productions
+	// (flatten_grammar.rs, flatten_variable compares every step, precedence
+	// included), so the item at such a dot stands for two items: one with
+	// Prec and one without a precedence (inlineSpliceGapMixedAt).
+	spliceGapMixed []bool
+	// precPlain reports that Prec and Assoc of this production are what
+	// tree-sitter computes for it, by construction: its rule is written as
+	// a sequence of symbols, or a choice of such sequences, with at most
+	// one precedence wrapper above each sequence (precedencePlainRules),
+	// and the production has two or more symbols. This builder rewrites
+	// other shapes before or while it flattens them (optional and repeat
+	// arms, alternatives of hidden rules copied into the parent, stacked
+	// wrappers, a wrapper around a single symbol), and its precedence for
+	// them can differ from tree-sitter's. The rule for conflicts at an
+	// inline splice gap compares only productions with this mark
+	// (spliceGapConflictPreference). The mark is set only in a grammar
+	// with inline rules, which is where a gap can arise, and no production
+	// has it in a grammar with a nonterminal extra (Normalize), with an
+	// extra that is not a string, a pattern or a symbol, or with
+	// ChoiceLiftThreshold (precedencePlainRulesApply).
+	precPlain    bool
+	Assoc        Assoc
+	DynPrec      int
+	ProductionID int
+	Fields       []FieldAssign // per-RHS-position field assignments
+	Aliases      []AliasInfo   // per-RHS-position alias info
+	IsExtra      bool          // true if this production belongs to a nonterminal extra
 }
 
 // FieldAssign maps a child position in a production to a field name.
 type FieldAssign struct {
 	ChildIndex int
 	FieldName  string
+	Inherited  bool
 }
 
 // AliasInfo stores alias information for a child position.
@@ -83,6 +132,11 @@ type TerminalPattern struct {
 
 // NormalizedGrammar is the output of the normalize step.
 type NormalizedGrammar struct {
+	effectiveMetadata        bool
+	rawSymbolVisible         []bool
+	completedProductionOrder []int
+	effectiveInfos           []effectiveProductionInfo
+
 	GrammarName   string
 	Symbols       []SymbolInfo
 	Productions   []Production
@@ -104,7 +158,10 @@ type NormalizedGrammar struct {
 	ReservedWordSets [][]int
 
 	// External scanner support (populated when Grammar.Externals is set).
-	ExternalSymbols []int // external token index → symbol ID
+	defaultAliasDisplays        map[int]aliasSymbolKey
+	AllExternalTokensInRecovery bool
+	ExternalSymbols             []int // external token index → symbol ID
+	externalLexerOnly           bool
 
 	ExactPrefixStates int
 
@@ -115,13 +172,23 @@ type NormalizedGrammar struct {
 	// against the named precedence of a competing shift action.
 	PrecedenceOrder *precOrderTable
 
+	// precedenceOrderings is Grammar.Precedences with rule names as Symbols
+	// has them, and namedPrecedenceNames maps the number that normalization
+	// gives a named precedence back to its name. The comparison for a
+	// conflict with an item at an inline splice gap reads both
+	// (compareAdvancedItemWithReduce).
+	precedenceOrderings  [][]PrecEntry
+	namedPrecedenceNames map[int]string
+
 	PreserveKeywordIdentifierConflicts         bool
 	DerivedKeywordIdentifierConflicts          bool
+	cCompatibleParseActions                    bool
 	PreferExpressionOperatorIdentifierReduces  bool
 	PreferParenthesizedCallDoBlockReduces      bool
 	PreferRemoteCallOperatorReduces            bool
 	PreferStabClauseLeftArrowReduces           bool
 	PreferPreciseExternalLexStates             bool
+	CompactParseStates                         bool
 	SuppressEquivalentExternalReduceLookaheads bool
 	ExternalReduceFollowLookaheads             map[string]bool
 
@@ -142,10 +209,16 @@ type symbolTable struct {
 	repeatAuxByKey      map[string]string // canonical repeat body key → generated aux rule
 	repeatAuxReuseRules map[string]bool
 	binaryRepeatMode    bool // use tree-sitter binary repeat helper shape
+	binaryRepeatParents map[string]bool
 	flattenRepeatAux    bool
 	choiceLiftThreshold int // if >0, lift inline CHOICE nodes exceeding this width
 	stringTokenPrecs    map[string]int
 	gRules              map[string]*Rule // raw grammar rules — used by prepareRule for transitive analysis
+	inlineSpliceCopies  int              // last copy number that reinstanceInlineSplices gave
+}
+
+func (st *symbolTable) binaryRepeatFor(parentName string) bool {
+	return st.binaryRepeatMode || st.binaryRepeatParents[parentName]
 }
 
 const inlinePatternSymbolPrefix = "\x00inline_pattern:"
@@ -292,30 +365,95 @@ func (st *symbolTable) uniqueInternalSymbolName(base string) string {
 }
 
 // Normalize transforms a Grammar into a NormalizedGrammar.
+// lowerRuleForLegacyNormalize unwraps RuleReserved wrappers and resolves
+// named precedences (Rule.Value != "" with Rule.Prec == 0) to their numeric
+// values from Grammar.Precedences for the legacy normalization pipeline.
+func lowerRuleForLegacyNormalize(r *Rule, namedPrecs map[string]int) *Rule {
+	if r == nil {
+		return nil
+	}
+	if r.Kind == RuleReserved {
+		if len(r.Children) > 0 {
+			return lowerRuleForLegacyNormalize(r.Children[0], namedPrecs)
+		}
+		return Blank()
+	}
+	needsCopy := (r.Kind == RulePrec || r.Kind == RulePrecLeft || r.Kind == RulePrecRight) && r.Value != "" && r.Prec == 0
+	var newChildren []*Rule
+	for i, c := range r.Children {
+		lc := lowerRuleForLegacyNormalize(c, namedPrecs)
+		if lc != c {
+			if newChildren == nil {
+				newChildren = make([]*Rule, len(r.Children))
+				copy(newChildren, r.Children[:i])
+			}
+		}
+		if newChildren != nil {
+			newChildren[i] = lc
+		}
+	}
+	if !needsCopy && newChildren == nil {
+		return r
+	}
+	cp := *r
+	if newChildren != nil {
+		cp.Children = newChildren
+	}
+	if needsCopy {
+		if val, ok := namedPrecs[r.Value]; ok {
+			cp.Prec = val
+		}
+	}
+	return &cp
+}
+
+// Normalize converts a Grammar into a NormalizedGrammar. It returns an error
+// if the grammar has no rules. It works on a shallow copy, so it does not change
+// the rules of g. In order, it expands inline rules, registers terminal,
+// external and nonterminal symbols, extracts the lexer patterns and the
+// productions, resolves the declared conflicts and supertypes, and fills in
+// the keyword (word token) data when g.Word is set.
 func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 	if len(g.RuleOrder) == 0 {
 		return nil, fmt.Errorf("grammar has no rules")
 	}
 
+	ng := &NormalizedGrammar{
+		GrammarName:             g.Name,
+		cCompatibleParseActions: g.CCompatibleParseActions,
+		externalLexerOnly:       g.ExternalLexerOnly,
+		effectiveMetadata:       g.EffectiveProductionMetadata,
+	}
+
 	// Shallow-clone g so later phases (e.g. liftInlineTokens) that write
-	// back into g.Rules don't mutate the caller's Grammar.
+	// back into g.Rules don't mutate the caller's Grammar. Also lower
+	// TableBuilderTreeSitter-only rule annotations (RuleReserved and named
+	// precedences without a pre-resolved integer Prec) for the legacy pipeline.
 	gCopy := *g
+	namedPrecs := buildNamedPrecMapFromLevels(g.Precedences)
 	gCopy.Rules = make(map[string]*Rule, len(g.Rules))
 	for k, v := range g.Rules {
-		gCopy.Rules[k] = v
+		gCopy.Rules[k] = lowerRuleForLegacyNormalize(v, namedPrecs)
 	}
 	g = &gCopy
 
 	// Phase 0: Expand inline rules. Rules listed in Grammar.Inline are replaced
 	// at all usage sites with their rule body, then removed as nonterminals.
 	// This must happen before symbol assignment since inline rules don't get IDs.
+	// A conflict at an inline splice gap can only arise with inline rules,
+	// so the rules that its resolution may compare are collected only then.
+	var precPlainRules map[string]bool
 	if len(g.Inline) > 0 {
 		g = expandInlineRules(g)
+		if precedencePlainRulesApply(g) {
+			precPlainRules = precedencePlainRules(g)
+		}
 	}
 
 	st := newSymbolTable()
 	st.grammarName = g.Name
 	st.binaryRepeatMode = g.BinaryRepeatMode
+	st.binaryRepeatParents = stringSetFromSlice(g.BinaryRepeatForParents)
 	st.flattenRepeatAux = g.FlattenGeneratedRepeatAux
 	if len(g.ReuseRepeatAuxForParents) > 0 {
 		st.repeatAuxReuseRules = make(map[string]bool, len(g.ReuseRepeatAuxForParents))
@@ -325,7 +463,6 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 	}
 	st.choiceLiftThreshold = g.ChoiceLiftThreshold
 	st.gRules = g.Rules
-	ng := &NormalizedGrammar{GrammarName: g.Name}
 
 	// Phase 1: Collect all string literals and register terminal symbols.
 	// Walk all rules to find string literals (anonymous terminals).
@@ -497,7 +634,7 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 		// When a hidden rule's entire body is repeat1, tree-sitter converts
 		// the rule itself into the repetition binary tree instead of
 		// introducing another auxiliary rule.
-		rule = expandTopLevelRepeat(cloneRule(rule), name, st.binaryRepeatMode)
+		rule = expandTopLevelRepeat(cloneRule(rule), name, st.binaryRepeatFor(name), &st.inlineSpliceCopies)
 		processed := prepareRule(rule, name, st, auxRules, auxOrigins, &auxCounter)
 		processedRules[name] = processed
 	}
@@ -570,6 +707,11 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 		}
 		symID, _ := st.lookupNonterm(name)
 		prods := flattenRule2(rule, symID, st, &prodIDCounter)
+		if precPlainRules[name] {
+			for i := range prods {
+				prods[i].precPlain = !prods[i].PrecInline && len(prods[i].RHS) >= 2
+			}
+		}
 		productions = append(productions, prods...)
 	}
 
@@ -673,11 +815,74 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 			if extraNTSet[productions[i].LHS] {
 				productions[i].IsExtra = true
 			}
+			// The rule for conflicts at an inline splice gap is not asked
+			// in a grammar with a nonterminal extra. The shift of an item
+			// of such a rule is an extra shift, and where it meets a
+			// shift of an ordinary item its conflict contributor is
+			// dropped (LRTables.addAction); a reduce of such a rule is
+			// filtered out before the conflict is resolved
+			// (resolveActionConflict). Tree-sitter compares both.
+			productions[i].precPlain = false
 		}
 	}
 
-	aliasRenames := promoteDefaultAliases(st.symbols, productions, extraSymbols)
+	deferredAliases := stringSetFromSlice(g.DefaultAliasDisplays)
+	if yamlReferenceScannerRows(ng) {
+		// Promote shared node aliases only when every occurrence of a hidden
+		// nonterminal uses the same public display.
+		occurrences := make([]int, len(st.symbols))
+		aliasedOccurrences := make([]int, len(st.symbols))
+		aliasNames := make([]string, len(st.symbols))
+		for _, production := range productions {
+			for _, symbol := range production.RHS {
+				occurrences[symbol]++
+			}
+			for _, alias := range production.Aliases {
+				if !alias.Named || !yamlNodeAlias(alias.Name) {
+					continue
+				}
+				symbol := production.RHS[alias.ChildIndex]
+				if aliasNames[symbol] == "" {
+					aliasNames[symbol] = alias.Name
+				}
+				if aliasNames[symbol] == alias.Name {
+					aliasedOccurrences[symbol]++
+				}
+			}
+		}
+		for id, symbol := range st.symbols {
+			if id >= tokenCount && !symbol.Visible && occurrences[id] != 0 &&
+				occurrences[id] == aliasedOccurrences[id] {
+				deferredAliases[symbol.Name] = true
+			}
+		}
+	}
+	if ng.effectiveMetadata {
+		for _, s := range st.symbols {
+			ng.rawSymbolVisible = append(ng.rawSymbolVisible, s.Visible)
+		}
+	}
+	aliasRenames, displays := promoteDefaultAliases(st.symbols, productions, extraSymbols, deferredAliases)
+	if len(displays) != len(deferredAliases) {
+		return nil, fmt.Errorf("default alias displays require hidden nonterminals with the same alias in every occurrence: %v", g.DefaultAliasDisplays)
+	}
+	ng.defaultAliasDisplays = displays
 	canonicalizeAliasedExternalSymbols(st.symbols, productions, externalSymbols)
+	if yamlReferenceScannerRows(ng) {
+		defaults := make(map[int]aliasSymbolKey)
+		for _, id := range externalSymbols {
+			symbol := st.symbols[id]
+			if symbol.Visible {
+				defaults[id] = aliasSymbolKey{name: symbol.Name, named: symbol.Named}
+			}
+		}
+		for id, alias := range displays {
+			if alias.name == "anchor" || yamlNodeAlias(alias.name) {
+				defaults[id] = alias
+			}
+		}
+		clearRedundantYAMLPositionAliases(productions, defaults)
+	}
 
 	ng.Symbols = st.symbols
 	ng.Productions = productions
@@ -693,6 +898,7 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 	ng.KeywordEntries = keywordEntries
 	ng.ReservedWordSets = reservedWordSets
 	ng.ExternalSymbols = externalSymbols
+	ng.AllExternalTokensInRecovery = g.AllExternalTokensInRecovery
 	ng.ExactPrefixStates = g.ExactPrefixStates
 	// promoteDefaultAliases may have renamed hidden symbols (e.g.
 	// `_setext_heading1` → `setext_heading`). g.Precedences is keyed by the
@@ -701,7 +907,15 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 	// Rewrite Precedences in lockstep so symbol-level precedence ordering
 	// survives the rename.
 	effectivePrecedences := applyAliasRenamesToPrecedences(g.Precedences, aliasRenames)
-	ng.PrecedenceOrder = buildPrecOrderTable(effectivePrecedences, buildNamedPrecMapFromLevels(effectivePrecedences))
+	effectiveNamedPrecs := buildNamedPrecMapFromLevels(effectivePrecedences)
+	ng.PrecedenceOrder = buildPrecOrderTable(effectivePrecedences, effectiveNamedPrecs)
+	ng.precedenceOrderings = effectivePrecedences
+	if len(effectiveNamedPrecs) > 0 {
+		ng.namedPrecedenceNames = make(map[int]string, len(effectiveNamedPrecs))
+		for name, number := range effectiveNamedPrecs {
+			ng.namedPrecedenceNames[number] = name
+		}
+	}
 	derivedKeywordIdentifierConflicts := hasKeywordIdentifierAliasProductions(ng)
 	ng.PreserveKeywordIdentifierConflicts = g.PreserveKeywordIdentifierConflicts || derivedKeywordIdentifierConflicts
 	ng.DerivedKeywordIdentifierConflicts = !g.PreserveKeywordIdentifierConflicts && derivedKeywordIdentifierConflicts
@@ -710,6 +924,7 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 	ng.PreferRemoteCallOperatorReduces = g.PreferRemoteCallOperatorReduces
 	ng.PreferStabClauseLeftArrowReduces = g.PreferStabClauseLeftArrowReduces
 	ng.PreferPreciseExternalLexStates = g.PreferPreciseExternalLexStates
+	ng.CompactParseStates = g.CompactParseStates
 	ng.SuppressEquivalentExternalReduceLookaheads = g.SuppressEquivalentExternalReduceLookaheads
 	ng.ExternalReduceFollowLookaheads = stringSetFromSlice(g.ExternalReduceFollowLookaheads)
 
@@ -717,6 +932,62 @@ func Normalize(g *Grammar) (*NormalizedGrammar, error) {
 	_ = tokenCount
 
 	return ng, nil
+}
+
+func yamlNodeAlias(name string) bool {
+	switch name {
+	case "flow_node", "block_node", "document", "block_sequence_item":
+		return true
+	}
+	return false
+}
+
+func clearRedundantYAMLPositionAliases(productions []Production, defaults map[int]aliasSymbolKey) {
+	for _, production := range productions {
+		for child, id := range production.RHS {
+			defaultAlias, found := defaults[id]
+			if !found {
+				continue
+			}
+			matches := false
+			for _, alias := range production.Aliases {
+				if alias.ChildIndex == child && alias.Name == defaultAlias.name && alias.Named == defaultAlias.named {
+					matches = true
+					break
+				}
+			}
+			if !matches {
+				delete(defaults, id)
+			}
+		}
+	}
+	// Keep a positional alias if a sibling alternative still needs it.
+	type aliasSlot struct {
+		lhs, child int
+		alias      aliasSymbolKey
+	}
+	used := make(map[aliasSlot]bool)
+	for _, production := range productions {
+		for _, alias := range production.Aliases {
+			key := aliasSymbolKey{name: alias.Name, named: alias.Named}
+			if defaults[production.RHS[alias.ChildIndex]] != key {
+				used[aliasSlot{production.LHS, alias.ChildIndex, key}] = true
+			}
+		}
+	}
+	for index := range productions {
+		production := &productions[index]
+		kept := production.Aliases[:0]
+		for _, alias := range production.Aliases {
+			key := aliasSymbolKey{name: alias.Name, named: alias.Named}
+			if defaults[production.RHS[alias.ChildIndex]] == key &&
+				!used[aliasSlot{production.LHS, alias.ChildIndex, key}] {
+				continue
+			}
+			kept = append(kept, alias)
+		}
+		production.Aliases = kept
+	}
 }
 
 func stringSetFromSlice(values []string) map[string]bool {
@@ -807,10 +1078,10 @@ func unwrapReservedWordRule(rule *Rule) *Rule {
 }
 
 // promoteDefaultAliases promotes hidden symbols that always appear with the
-// same alias to be visible under the alias name. Returns a map from the
-// original symbol name to the new (alias) name, so callers can rewrite
-// downstream name-keyed tables (e.g. g.Precedences) to track the rename.
-func promoteDefaultAliases(symbols []SymbolInfo, productions []Production, extraSymbols []int) map[string]string {
+// same alias to be visible under the alias name. The first result tracks
+// renames for name-keyed grammar tables. Deferred aliases only change a
+// symbol's display after LR tables and positional aliases are assembled.
+func promoteDefaultAliases(symbols []SymbolInfo, productions []Production, extraSymbols []int, deferred map[string]bool) (map[string]string, map[int]aliasSymbolKey) {
 	type aliasKey struct {
 		name  string
 		named bool
@@ -826,7 +1097,7 @@ func promoteDefaultAliases(symbols []SymbolInfo, productions []Production, extra
 	}
 
 	if len(symbols) == 0 || len(productions) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	statuses := make([]symbolStatus, len(symbols))
@@ -930,8 +1201,18 @@ func promoteDefaultAliases(symbols []SymbolInfo, productions []Production, extra
 
 	defaultAliases := make(map[int]aliasKey)
 	var renamed map[string]string
+	var displays map[int]aliasSymbolKey
 	for symID, best := range bestPerSym {
 		newName := best.key.name
+		if deferred[symbols[symID].Name] {
+			if !symbols[symID].Visible && len(statuses[symID].aliases) == 1 {
+				if displays == nil {
+					displays = make(map[int]aliasSymbolKey)
+				}
+				displays[symID] = aliasSymbolKey{name: newName, named: best.key.named}
+			}
+			continue
+		}
 		// Skip the rename when the alias target either (a) already names a
 		// different visible nonterminal, or (b) is wanted by another hidden
 		// symbol that we'd promote in this same pass. Either case would
@@ -962,7 +1243,7 @@ func promoteDefaultAliases(symbols []SymbolInfo, productions []Production, extra
 	}
 
 	if len(defaultAliases) == 0 {
-		return renamed
+		return renamed, displays
 	}
 
 	for i := range productions {
@@ -987,7 +1268,7 @@ func promoteDefaultAliases(symbols []SymbolInfo, productions []Production, extra
 		}
 		productions[i].Aliases = append([]AliasInfo(nil), filtered...)
 	}
-	return renamed
+	return renamed, displays
 }
 
 func canonicalizeAliasedExternalSymbols(symbols []SymbolInfo, productions []Production, externalSymbols []int) {
@@ -1993,6 +2274,38 @@ func ruleReachesAlias(r *Rule, gRules map[string]*Rule, seen map[string]bool, de
 	return false
 }
 
+// repeatBodyHasInlineAliasOrField reports whether a Repeat/Repeat1 body places
+// an Alias or Field directly onto the repeat helper's productions (without
+// crossing a RuleSymbol or nested Repeat/Repeat1 boundary, which keep their
+// own productions).
+//
+// Linear repeat helpers (`aux -> aux inner | inner inner`) place inner's
+// aliases and fields onto the recursive production itself. Under C tree-sitter
+// and internal/ccore, ts_subtree_compress rotates `child` into `grand[last]`
+// and `grand[last]` into `child[0]`, which strips aliases/fields from rotated
+// elements, aliases hidden repeat subtrees into visible nodes, and leaves
+// stale parent visibleChildCount/namedChildCount values (producing nil
+// Child(i) lookups). Binary repeat helpers (`aux -> aux aux | inner`) keep
+// the recursive production alias- and field-free (except symmetric inherited
+// fields on both children), avoiding that rotation corruption.
+func repeatBodyHasInlineAliasOrField(r *Rule) bool {
+	if r == nil {
+		return false
+	}
+	switch r.Kind {
+	case RuleAlias, RuleField:
+		return true
+	case RuleSymbol, RuleToken, RuleImmToken, RuleString, RulePattern, RuleBlank, RuleRepeat, RuleRepeat1:
+		return false
+	}
+	for _, c := range r.Children {
+		if repeatBodyHasInlineAliasOrField(c) {
+			return true
+		}
+	}
+	return false
+}
+
 // prepareRule normalizes a rule tree for production extraction:
 //   - Expands Optional(x) → Choice(x, Blank())
 //   - Replaces Repeat(x) and Repeat1(x) with auxiliary nonterminal symbols
@@ -2001,6 +2314,17 @@ func ruleReachesAlias(r *Rule, gRules map[string]*Rule, seen map[string]bool, de
 //
 // This handles repeat/repeat1 at ALL levels including the root.
 func prepareRule(r *Rule, parentName string, st *symbolTable, auxRules map[string]*Rule, auxOrigins map[string]map[string]bool, counter *int) *Rule {
+	out := prepareRuleNode(r, parentName, st, auxRules, auxOrigins, counter)
+	if r != nil && out != nil && r.inlineSplice != 0 && out.inlineSplice == 0 {
+		// prepareRuleNode built a new node (a choice or an auxiliary symbol)
+		// in place of a spliced one. Every node of a spliced body carries
+		// the id, so a node without it is new and takes the id here.
+		out.inlineSplice, out.inlineCopy = r.inlineSplice, r.inlineCopy
+	}
+	return out
+}
+
+func prepareRuleNode(r *Rule, parentName string, st *symbolTable, auxRules map[string]*Rule, auxOrigins map[string]map[string]bool, counter *int) *Rule {
 	if r == nil {
 		return r
 	}
@@ -2017,7 +2341,7 @@ func prepareRule(r *Rule, parentName string, st *symbolTable, auxRules map[strin
 		// extract it into an auxiliary nonterminal to prevent the repeat
 		// helper from creating N² productions (where N = choice width).
 		preparedInner = maybeExtractWideChoice(preparedInner, parentName, st, auxRules, auxOrigins, counter)
-		if st.binaryRepeatMode {
+		if st.binaryRepeatFor(parentName) || repeatBodyHasInlineAliasOrField(preparedInner) {
 			auxName := ensureRepeatAuxBinary(parentName, preparedInner, st, auxRules, counter)
 			recordAuxOrigin(auxOrigins, auxName, parentName)
 			return Choice(Sym(auxName), Blank())
@@ -2029,7 +2353,7 @@ func prepareRule(r *Rule, parentName string, st *symbolTable, auxRules map[strin
 	case RuleRepeat1:
 		preparedInner := prepareRule(cloneRule(r.Children[0]), parentName, st, auxRules, auxOrigins, counter)
 		preparedInner = maybeExtractWideChoice(preparedInner, parentName, st, auxRules, auxOrigins, counter)
-		if st.binaryRepeatMode {
+		if st.binaryRepeatFor(parentName) || repeatBodyHasInlineAliasOrField(preparedInner) {
 			auxName := ensureRepeatAuxBinary(parentName, preparedInner, st, auxRules, counter)
 			recordAuxOrigin(auxOrigins, auxName, parentName)
 			return Sym(auxName)
@@ -2272,7 +2596,7 @@ func liftLargeSeqChoices(seq *Rule, parentName string, st *symbolTable, auxRules
 func ensureRepeatAuxLinear(parentName string, inner *Rule, st *symbolTable, auxRules map[string]*Rule, counter *int) string {
 	key := ""
 	if shouldReuseRepeatAux(st, parentName) {
-		key = "linear:" + canonicalRuleKey(inner)
+		key = "linear:" + repeatAuxReuseKey(inner)
 		if auxName, ok := st.repeatAuxByKey[key]; ok {
 			st.markGeneratedRepeatAux(auxName)
 			return auxName
@@ -2286,7 +2610,7 @@ func ensureRepeatAuxLinear(parentName string, inner *Rule, st *symbolTable, auxR
 		})
 		auxRules[auxName] = Choice(
 			Seq(Sym(auxName), cloneRule(inner)),
-			Seq(cloneRule(inner), cloneRule(inner)),
+			Seq(cloneRule(inner), reinstanceInlineSplices(cloneRule(inner), &st.inlineSpliceCopies)),
 		)
 	}
 	st.markGeneratedRepeatAux(auxName)
@@ -2299,7 +2623,7 @@ func ensureRepeatAuxLinear(parentName string, inner *Rule, st *symbolTable, auxR
 func ensureRepeatAuxBinary(parentName string, inner *Rule, st *symbolTable, auxRules map[string]*Rule, counter *int) string {
 	key := ""
 	if shouldReuseRepeatAux(st, parentName) {
-		key = "binary:" + canonicalRuleKey(inner)
+		key = "binary:" + repeatAuxReuseKey(inner)
 		if auxName, ok := st.repeatAuxByKey[key]; ok {
 			st.markGeneratedRepeatAux(auxName)
 			return auxName
@@ -2355,6 +2679,44 @@ func canonicalRuleKey(r *Rule) string {
 	return sb.String()
 }
 
+// repeatAuxReuseKey is the key under which two repeat bodies share one
+// helper: canonicalRuleKey, and for a body with spliced nodes also the way
+// the splices divide it. Two bodies with the same symbols can differ in
+// their splice gaps (an explicit body and one that an inline rule gave), and
+// their helpers then have items with different precedences. The splices are
+// numbered in the order of their first node, so two copies of one inlined
+// body still share a helper.
+func repeatAuxReuseKey(r *Rule) string {
+	key := canonicalRuleKey(r)
+	numbers := make(map[inlineSpliceRef]int)
+	var sb strings.Builder
+	var walk func(n *Rule)
+	walk = func(n *Rule) {
+		if n == nil {
+			return
+		}
+		number := 0
+		if n.inlineSplice != 0 {
+			ref := inlineSpliceRef{id: n.inlineSplice, copy: n.inlineCopy}
+			var ok bool
+			if number, ok = numbers[ref]; !ok {
+				number = len(numbers) + 1
+				numbers[ref] = number
+			}
+		}
+		sb.WriteString(strconv.Itoa(number))
+		sb.WriteByte(',')
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(r)
+	if len(numbers) == 0 {
+		return key
+	}
+	return key + "|splices:" + sb.String()
+}
+
 func writeRuleKey(r *Rule, sb *strings.Builder) {
 	if r == nil {
 		sb.WriteString("nil")
@@ -2384,7 +2746,7 @@ func writeRuleKey(r *Rule, sb *strings.Builder) {
 // precedence). Zero-or-more is handled as choice(repeat1, blank), matching
 // tree-sitter's grammar.json lowering. Nested repeats inside seq/choice are handled
 // normally by prepareRule (which creates aux rules).
-func expandTopLevelRepeat(r *Rule, ruleName string, binaryMode bool) *Rule {
+func expandTopLevelRepeat(r *Rule, ruleName string, binaryMode bool, spliceCopies *int) *Rule {
 	if r == nil {
 		return r
 	}
@@ -2411,7 +2773,7 @@ func expandTopLevelRepeat(r *Rule, ruleName string, binaryMode bool) *Rule {
 	}
 	x := inner.Children[0]
 	var expanded *Rule
-	if binaryMode {
+	if binaryMode || repeatBodyHasInlineAliasOrField(x) {
 		expanded = Choice(
 			Seq(Sym(ruleName), Sym(ruleName)),
 			cloneRule(x),
@@ -2419,12 +2781,17 @@ func expandTopLevelRepeat(r *Rule, ruleName string, binaryMode bool) *Rule {
 	} else {
 		expanded = Choice(
 			cloneRule(x),
-			Seq(cloneRule(x), cloneRule(x)),
+			Seq(cloneRule(x), reinstanceInlineSplices(cloneRule(x), spliceCopies)),
 			Seq(Sym(ruleName), cloneRule(x)),
 		)
 	}
 
-	// Re-wrap with precedence if there were any wrappers.
+	// Re-wrap with precedence if there were any wrappers. The new wrappers
+	// carry no inlineSplice, also when the old ones were part of a spliced
+	// body: the tree-sitter builder moves the repeated steps to an auxiliary
+	// rule that the wrapper does not reach (internal/lexbuild/prepare.go,
+	// expandRoot), so the wrapper is not their own precedence. The steps of
+	// a splice in the repeat body then keep their gaps (inlineSpliceGaps).
 	for i := len(precWrappers) - 1; i >= 0; i-- {
 		w := precWrappers[i]
 		expanded = &Rule{Kind: w.Kind, Prec: w.Prec, Children: []*Rule{expanded}}
@@ -2627,6 +2994,12 @@ func extractTerminals(g *Grammar, st *symbolTable, stringLits []string, namedTok
 
 	// Named tokens: split into three groups for extraction ordering.
 	//
+	// Pattern-bodied named tokens retain their explicit lexical precedence.
+	// Immediate status controls whitespace acceptance and adds no precedence
+	// there. String-bodied named tokens follow the inline IMMTOKEN rule below
+	// and take the specificity bonus, because a string IMMTOKEN and its plain
+	// twin accept the identical span and only priority can separate them.
+	//
 	// stringNamedTokens: bare-STRING-bodied tokens (e.g. `null_lit = "null"`).
 	// stringChoiceNamedTokens: tokens whose expanded body is a CHOICE/SEQ of
 	//   pure STRINGs (e.g. HCL's `bool_lit = "true" | "false"`,
@@ -2657,6 +3030,9 @@ func extractTerminals(g *Grammar, st *symbolTable, stringLits []string, namedTok
 		if !ok {
 			continue
 		}
+		if keywordSet != nil && keywordSet[id] {
+			continue
+		}
 		rule := g.Rules[name]
 		expanded, imm, prec, err := expandTokenRule(rule)
 		if err != nil {
@@ -2664,7 +3040,7 @@ func extractTerminals(g *Grammar, st *symbolTable, stringLits []string, namedTok
 		}
 		adjustedPriority := -prec * 1000
 		if imm {
-			adjustedPriority -= 10000
+			adjustedPriority += immediateStringTokenBonus(patterns, expanded)
 		}
 		patterns = append(patterns, TerminalPattern{
 			SymbolID:  id,
@@ -2692,7 +3068,7 @@ func extractTerminals(g *Grammar, st *symbolTable, stringLits []string, namedTok
 		}
 		adjustedPriority := -prec * 1000
 		if imm {
-			adjustedPriority -= 10000
+			adjustedPriority += immediateStringTokenBonus(patterns, expanded)
 		}
 		patterns = append(patterns, TerminalPattern{
 			SymbolID:  id,
@@ -2764,9 +3140,6 @@ func extractTerminals(g *Grammar, st *symbolTable, stringLits []string, namedTok
 			return nil, fmt.Errorf("expand token %q: %w", name, err)
 		}
 		adjustedPriority := -prec * 1000
-		if imm {
-			adjustedPriority -= 10000
-		}
 		patterns = append(patterns, TerminalPattern{
 			SymbolID:  id,
 			Rule:      expanded,
@@ -2808,11 +3181,7 @@ func extractTerminals(g *Grammar, st *symbolTable, stringLits []string, namedTok
 		}
 		adjustedPriority := -prec * 1000
 		if entry.immediate {
-			if expanded.Kind == RuleString && hasLongerStringPrefixPattern(patterns, expanded.Value) {
-				// IMMTOKEN "#" has a longer non-immediate sibling "#)".
-				// Don't apply bonus; use same prec-based priority so greedy
-				// picks the longer non-immediate string over this IMMTOKEN.
-			} else if !isStringOnlyRule(expanded) {
+			if !isStringOnlyRule(expanded) {
 				// Pattern-based IMMTOKEN (e.g. [^\n'] for char content):
 				// use a modest -500 bonus so it beats regular tokens (prio 0)
 				// but loses to tokens with explicit PREC(1) (prio -1000).
@@ -2820,10 +3189,7 @@ func extractTerminals(g *Grammar, st *symbolTable, stringLits []string, namedTok
 				// more specific TOKEN(PREC(1,...)) patterns like escape_sequence.
 				adjustedPriority -= 500
 			} else {
-				// String-based IMMTOKEN: use the full -10000 bonus.
-				// String IMMTOKENs are specific and should always beat
-				// non-immediate tokens sharing the same lex mode.
-				adjustedPriority -= 10000
+				adjustedPriority += immediateStringTokenBonus(patterns, expanded)
 			}
 		}
 		patterns = append(patterns, TerminalPattern{
@@ -2928,6 +3294,31 @@ func isKeywordLikeInlinePattern(pattern string) bool {
 
 func isASCIIDigit(ch byte) bool {
 	return ch >= '0' && ch <= '9'
+}
+
+// immediateStringTokenBonus returns the lexical priority adjustment for a
+// token.immediate() terminal whose body accepts one exact text, or a choice of
+// exact texts. Named and inline immediate tokens share this rule.
+//
+// A string IMMTOKEN and a plain string literal with the same text accept the
+// identical span in the same lex mode, for example Swift's `_immediate_quest`
+// and the anonymous `?`. The C lexer separates them by lex state: it enters
+// the immediate state when no layout precedes the token, and that state
+// accepts the IMMTOKEN. grammargen keeps both terminals in one mode, so only
+// the priority can reproduce that decision. Give the IMMTOKEN a large
+// specificity bonus.
+//
+// Return zero when a longer non-immediate literal starts with the same text,
+// for example IMMTOKEN "#" against the literal "#)". Greedy longest match must
+// still reach the longer literal.
+func immediateStringTokenBonus(patterns []TerminalPattern, expanded *Rule) int {
+	if expanded == nil || !isStringOnlyRule(expanded) {
+		return 0
+	}
+	if expanded.Kind == RuleString && hasLongerStringPrefixPattern(patterns, expanded.Value) {
+		return 0
+	}
+	return -10000
 }
 
 func hasLongerStringPrefixPattern(patterns []TerminalPattern, prefix string) bool {
@@ -3381,11 +3772,9 @@ func isPlainVisibleNamedLeafStringLiteral(g *Grammar, ruleName, s string) bool {
 	// minimal, targeted extension, not the full ownership rule: a
 	// uniquely-owned rule whose value differs from an identifier only by
 	// case, like "True" (see TestCapitalizedPlainStringRuleStaysWrapper),
-	// would also collapse under real tree-sitter's shape-irrelevant
-	// ownership rule, but grammargen still keeps it wrapped — a
-	// pre-existing gap, predating this change and not fixed by it, tracked
-	// separately from the punctuation/identifier shape buckets extended
-	// here.
+	// also collapses under real tree-sitter's shape-irrelevant ownership rule
+	// when a word token owns the keyword. Keep the no-word case unchanged so
+	// ordinary capitalized string rules retain their established wrapper.
 	if isSafePlainPunctuationLiteral(s) || isBackslashEscapedNamedLeafLiteral(s) {
 		return true
 	}
@@ -3415,6 +3804,7 @@ func isPlainVisibleNamedLeafStringLiteral(g *Grammar, ruleName, s string) bool {
 		if ruleName == "" || !symbolNameReferencedElsewhere(g, ruleName) {
 			return false
 		}
+		return isIdentifierLikeKeywordLiteral(s)
 	}
 	return isLowercaseIdentifierLikeKeywordLiteral(s)
 }
@@ -3690,18 +4080,35 @@ func flattenTokenInner(r *Rule) (*Rule, error) {
 // flattenRule2 extracts all productions from a prepared rule tree.
 // It properly handles Choice at any level by enumerating all alternatives.
 func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Production {
+	return flattenRule2Under(r, lhsID, st, prodIDCounter, 0)
+}
+
+// flattenRule2Under is flattenRule2 for a rule that the caller took out of a
+// precedence wrapper. outerWrapperSplice is Rule.inlineSplice of that
+// wrapper, or 0 (see inlineSpliceGaps).
+func flattenRule2Under(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int, outerWrapperSplice int) []Production {
 	if r == nil {
 		return nil
 	}
 
 	// Unwrap precedence/assoc wrappers at the top level.
-	prec, assoc, dynPrec, hasPrec, inner := unwrapPrec(r)
+	prec, assoc, dynPrec, hasPrec, precIsNamed, inner := unwrapPrec(r)
+	// A wrapper here gives the productions their precedence unless it has
+	// none to give; the precedence of an enclosing wrapper then stays.
+	wrapperSplice := outerWrapperSplice
+	if hasPrec && (prec != 0 || precIsNamed) {
+		wrapperSplice = staticPrecWrapperSplice(r)
+	}
 
 	switch inner.Kind {
 	case RuleChoice:
 		var prods []Production
 		for _, alt := range inner.Children {
-			altPrec, altAssoc, altDyn, altHasPrec, altInner := unwrapPrec(alt)
+			altPrec, altAssoc, altDyn, altHasPrec, altPrecIsNamed, altInner := unwrapPrec(alt)
+			altWrapperSplice := wrapperSplice
+			if altHasPrec && (altPrec != 0 || altPrecIsNamed) {
+				altWrapperSplice = staticPrecWrapperSplice(alt)
+			}
 			// Direct blank alternatives should not inherit an outer explicit
 			// zero-precedence wrapper here. Otherwise constructs like
 			// prec.right(0, choice(statement_block, blank)) manufacture an
@@ -3715,6 +4122,7 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 			}
 			if !altHasPrec && inheritOuterToBlank {
 				altHasPrec = hasPrec
+				altPrecIsNamed = precIsNamed
 			}
 			if altAssoc == AssocNone && inheritOuterToBlank {
 				altAssoc = assoc
@@ -3723,10 +4131,10 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 				altDyn = dynPrec
 			}
 			// Recursively flatten — alternatives may contain more choices.
-			altProds := flattenRule2(altInner, lhsID, st, prodIDCounter)
+			altProds := flattenRule2Under(altInner, lhsID, st, prodIDCounter, altWrapperSplice)
 			for i := range altProds {
 				suppressExplicitZeroWrapperAssoc := false
-				if altPrec == 0 && altHasPrec && altAssoc != AssocNone && altDyn == 0 &&
+				if altPrec == 0 && altHasPrec && !altPrecIsNamed && altAssoc != AssocNone && altDyn == 0 &&
 					len(altProds[i].RHS) == 1 && len(altProds[i].Fields) == 0 && len(altProds[i].Aliases) == 0 {
 					rhsSym := altProds[i].RHS[0]
 					if rhsSym >= 0 && rhsSym < len(st.symbols) && st.symbols[rhsSym].Kind == SymbolNonterminal {
@@ -3742,8 +4150,12 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 				}
 				if altHasPrec && altPrec != 0 {
 					altProds[i].Prec = altPrec
+					altProds[i].PrecIsNamed = altPrecIsNamed
 				} else if altProds[i].Prec == 0 {
 					altProds[i].Prec = altPrec
+					if altHasPrec && !altProds[i].HasExplicitPrec {
+						altProds[i].PrecIsNamed = altPrecIsNamed
+					}
 				}
 				if !suppressExplicitZeroWrapperAssoc && altHasPrec && (altPrec != 0 || !altProds[i].HasExplicitPrec) {
 					altProds[i].HasExplicitPrec = true
@@ -3767,10 +4179,12 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 		// from inner nonterminals (e.g., array's comma vs sequence_expression).
 		var maxPrec int
 		var maxAssoc Assoc
+		var maxPrecIsNamed bool
 		for _, p := range prods {
 			if p.Prec > maxPrec {
 				maxPrec = p.Prec
 				maxAssoc = p.Assoc
+				maxPrecIsNamed = p.PrecIsNamed
 			}
 		}
 		lhsName := ""
@@ -3782,6 +4196,7 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 				if prods[i].Prec == 0 && len(prods[i].RHS) == 0 {
 					prods[i].Prec = maxPrec
 					prods[i].HasExplicitPrec = true
+					prods[i].PrecIsNamed = maxPrecIsNamed
 					if prods[i].Assoc == AssocNone {
 						prods[i].Assoc = maxAssoc
 					}
@@ -3795,6 +4210,7 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 			LHS:             lhsID,
 			Prec:            prec,
 			HasExplicitPrec: hasPrec,
+			PrecIsNamed:     precIsNamed,
 			Assoc:           assoc,
 			DynPrec:         dynPrec,
 			ProductionID:    *prodIDCounter,
@@ -3813,17 +4229,24 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 			// production wins. Otherwise use the rightmost element's prec,
 			// matching tree-sitter's behavior where an inline prec wrapper in a
 			// production contributes that production's precedence.
-			altPrec, altAssoc, altDyn, altHasPrec := prec, assoc, dynPrec, hasPrec
+			altPrec, altAssoc, altDyn, altHasPrec, altPrecIsNamed := prec, assoc, dynPrec, hasPrec, precIsNamed
 			altIncludesBlankChoice := false
 			altHasInnerPrec := false
+			altPrecInline := false
 			for _, elem := range alt {
 				if elem.blank {
 					altIncludesBlankChoice = true
 					continue
 				}
+				if elem.hasPrec || elem.assoc != AssocNone {
+					// The wrapper covers this element, not the whole
+					// right-hand side (unwrapPrec took a whole-rule wrapper).
+					altPrecInline = true
+				}
 				if elem.hasPrec && !hasPrec {
 					altPrec = elem.prec
 					altHasPrec = true
+					altPrecIsNamed = elem.precIsNamed
 					altHasInnerPrec = true
 				}
 				if elem.assoc != AssocNone && !hasPrec {
@@ -3844,16 +4267,22 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 				// the concrete branch too early (TypeScript internal_module).
 				altPrec = 0
 				altHasPrec = false
+				altPrecIsNamed = false
 				altAssoc = AssocNone
 			}
 			if !altHasPrec && altPrec == 0 && altAssoc == AssocNone && altDyn == 0 {
-				altPrec, altAssoc, altDyn, altHasPrec = scanInnerPrec(inner)
+				altPrec, altAssoc, altDyn, altHasPrec, altPrecIsNamed = scanInnerPrec(inner)
+				if altHasPrec || altAssoc != AssocNone {
+					altPrecInline = true
+				}
 			}
 
 			prod := Production{
 				LHS:             lhsID,
 				Prec:            altPrec,
 				HasExplicitPrec: altHasPrec,
+				PrecIsNamed:     altPrecIsNamed,
+				PrecInline:      altPrecInline,
 				Assoc:           altAssoc,
 				DynPrec:         altDyn,
 				ProductionID:    *prodIDCounter,
@@ -3867,6 +4296,7 @@ func flattenRule2(r *Rule, lhsID int, st *symbolTable, prodIDCounter *int) []Pro
 			prod.RHS = rhs
 			prod.Fields = fields
 			prod.Aliases = aliases
+			prod.spliceGaps = inlineSpliceGaps(alt, st, wrapperSplice)
 			prods = append(prods, prod)
 		}
 		return prods
@@ -3939,20 +4369,72 @@ unwrapped:
 
 // rhsElement is a single element in a flattened RHS.
 type rhsElement struct {
-	rule       *Rule
-	blank      bool   // marker for an expanded blank choice arm; not emitted into RHS
-	fieldName  string // non-empty if wrapped in a Field
-	aliasName  string // non-empty if wrapped in an Alias
-	aliasNamed bool   // true if alias is a named symbol ($.name form)
-	prec       int    // precedence from enclosing prec wrapper (0 = none)
-	hasPrec    bool   // true if an explicit compile-time precedence wrapper was present
-	assoc      Assoc  // associativity from enclosing prec wrapper
-	dynPrec    int    // dynamic precedence from enclosing prec_dynamic wrapper
+	rule        *Rule
+	blank       bool   // marker for an expanded blank choice arm; not emitted into RHS
+	fieldName   string // non-empty if wrapped in a Field
+	aliasName   string // non-empty if wrapped in an Alias
+	aliasNamed  bool   // true if alias is a named symbol ($.name form)
+	prec        int    // precedence from enclosing prec wrapper (0 = none)
+	hasPrec     bool   // true if an explicit compile-time precedence wrapper was present
+	precIsNamed bool   // true if the compile-time precedence wrapper named a STRING entry
+	assoc       Assoc  // associativity from enclosing prec wrapper
+	dynPrec     int    // dynamic precedence from enclosing prec_dynamic wrapper
+	// splices lists the spliced bodies that hold this element, innermost
+	// first (see Rule.inlineSplice).
+	splices []inlineSpliceRef
+}
+
+// inlineSpliceRef names one copy of one spliced body: Rule.inlineSplice and
+// Rule.inlineCopy.
+type inlineSpliceRef struct {
+	id, copy int
 }
 
 // enumerateAlternatives expands a rule containing inline Choice nodes
 // into multiple flat sequences (one per alternative combination).
 func enumerateAlternatives(r *Rule) [][]*rhsElement {
+	alts := enumerateAlternativesUntagged(r)
+	if r == nil || r.inlineSplice == 0 {
+		return alts
+	}
+	// A node of a spliced body adds that body to the elements below it. An
+	// enclosing node is visited after the nodes below it, so each element
+	// collects its bodies innermost first. A seq or choice whose children
+	// all belong to the same body has nothing left to add: its children did
+	// it.
+	if (r.Kind == RuleSeq || r.Kind == RuleChoice) && childrenShareInlineSplice(r) {
+		return alts
+	}
+	ref := inlineSpliceRef{id: r.inlineSplice, copy: r.inlineCopy}
+	for _, alt := range alts {
+		for _, elem := range alt {
+			n := len(elem.splices)
+			if n > 0 && elem.splices[n-1] == ref {
+				continue
+			}
+			// The capacity limit makes append copy: elements that the
+			// field and alias cases copied share the backing array.
+			elem.splices = append(elem.splices[:n:n], ref)
+		}
+	}
+	return alts
+}
+
+// childrenShareInlineSplice reports whether r has children and each of them
+// belongs to the spliced body of r.
+func childrenShareInlineSplice(r *Rule) bool {
+	if len(r.Children) == 0 {
+		return false
+	}
+	for _, c := range r.Children {
+		if c == nil || c.inlineSplice != r.inlineSplice || c.inlineCopy != r.inlineCopy {
+			return false
+		}
+	}
+	return true
+}
+
+func enumerateAlternativesUntagged(r *Rule) [][]*rhsElement {
 	if r == nil {
 		return [][]*rhsElement{{}}
 	}
@@ -4093,16 +4575,19 @@ func enumerateAlternatives(r *Rule) [][]*rhsElement {
 					case RulePrecLeft:
 						elem.prec = r.Prec
 						elem.hasPrec = true
+						elem.precIsNamed = r.Value != ""
 						elem.assoc = AssocLeft
 					case RulePrecRight:
 						elem.prec = r.Prec
 						elem.hasPrec = true
+						elem.precIsNamed = r.Value != ""
 						elem.assoc = AssocRight
 					case RulePrecDynamic:
 						elem.dynPrec = r.Prec
 					default: // RulePrec
 						elem.prec = r.Prec
 						elem.hasPrec = true
+						elem.precIsNamed = r.Value != ""
 						elem.assoc = AssocNone
 					}
 				}
@@ -4169,6 +4654,271 @@ func rewriteAliasChainTarget(r *Rule, value string, named bool) *Rule {
 }
 
 // collectLinearRHS converts a flat list of rhsElements into symbol IDs, field assignments, and alias info.
+// inlineSpliceGaps computes Production.spliceGaps for the right-hand side
+// that collectLinearRHS builds from elems. The steps of one splice are
+// adjacent, so a spliced step is not the last of its splice exactly when the
+// next step belongs to the same splice.
+//
+// wrapperSplice is Rule.inlineSplice of the wrapper that gives the production
+// its precedence (0 when the wrapper was written in the rule itself, or when
+// there is none). That body and the bodies around it hold the wrapper, so the
+// wrapper is their steps' own precedence and they make no gap. Only a body
+// nested inside it does.
+func inlineSpliceGaps(elems []*rhsElement, st *symbolTable, wrapperSplice int) []bool {
+	spliced := false
+	for _, elem := range elems {
+		if !elem.blank && len(elem.splices) > 0 {
+			spliced = true
+			break
+		}
+	}
+	if !spliced {
+		return nil
+	}
+	var rhs []int
+	var bodies [][]inlineSpliceRef
+	for _, elem := range elems {
+		if elem.blank {
+			continue
+		}
+		addRuleSymbol(elem.rule, st, &rhs)
+		inside := elem.splices
+		if wrapperSplice != 0 {
+			for i, ref := range inside {
+				if ref.id == wrapperSplice {
+					inside = inside[:i]
+					break
+				}
+			}
+		}
+		for len(bodies) < len(rhs) {
+			bodies = append(bodies, inside)
+		}
+	}
+	var gaps []bool
+	for dot := 1; dot < len(bodies); dot++ {
+		if !shareInlineSplice(bodies[dot-1], bodies[dot]) {
+			continue
+		}
+		if gaps == nil {
+			gaps = make([]bool, len(bodies))
+		}
+		gaps[dot] = true
+	}
+	return gaps
+}
+
+// shareInlineSplice reports whether a and b name a common spliced body.
+func shareInlineSplice(a, b []inlineSpliceRef) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// staticPrecWrapperSplice returns Rule.inlineSplice of the innermost prec,
+// prec.left or prec.right wrapper that unwrapPrec removes from the top of r:
+// the wrapper whose precedence unwrapPrec returns. It returns 0 when there is
+// none.
+func staticPrecWrapperSplice(r *Rule) int {
+	splice := 0
+	for r != nil {
+		switch r.Kind {
+		case RulePrec, RulePrecLeft, RulePrecRight:
+			splice = r.inlineSplice
+		case RulePrecDynamic:
+		default:
+			return splice
+		}
+		if len(r.Children) == 0 {
+			return splice
+		}
+		r = r.Children[0]
+	}
+	return splice
+}
+
+// precedencePlainRules returns the rules of g whose productions get the
+// precedence and associativity that tree-sitter computes for them
+// (Production.precPlain). It reads the rules as written, after inline
+// expansion and before any other pass rewrites them. A rule qualifies when
+// it is visible and its body, under at most one precedence wrapper, is a
+// plain sequence or a choice of plain sequences, each alternative under at
+// most one wrapper of its own and none when the choice has one. A plain
+// sequence holds only strings, patterns, fields around those, and symbols
+// that name a visible rule or a hidden rule that is one token: no optional,
+// repeat, blank, inner choice, alias, dynamic precedence, nested wrapper or
+// other hidden rule.
+func precedencePlainRules(g *Grammar) map[string]bool {
+	plain := make(map[string]bool)
+	for name, rule := range g.Rules {
+		if strings.HasPrefix(name, "_") || rule == nil || isTerminalRule(rule) {
+			continue
+		}
+		if precedencePlainRule(rule, g) {
+			plain[name] = true
+		}
+	}
+	return plain
+}
+
+// precedencePlainRulesApply reports whether g as a whole is a grammar in
+// which the allow-list of precedencePlainRules holds. It does not when the
+// grammar lifts wide choices into helper rules (ChoiceLiftThreshold), which
+// moves alternatives out from under their wrapper, or when an extra is
+// written as anything but a string, a pattern or a symbol: resolveExtras
+// reads only those three, so this builder would not treat such an extra as
+// one. A symbol that names a nonterminal is handled where the extras are
+// resolved (Normalize clears the marks).
+func precedencePlainRulesApply(g *Grammar) bool {
+	if g.ChoiceLiftThreshold > 0 {
+		return false
+	}
+	for _, extra := range g.Extras {
+		if extra == nil {
+			continue
+		}
+		switch extra.Kind {
+		case RuleString, RulePattern, RuleSymbol:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func precedencePlainRule(r *Rule, g *Grammar) bool {
+	body, wrapped := unwrapOneStaticPrec(r)
+	if body == nil {
+		return false
+	}
+	if body.Kind != RuleChoice {
+		return precedencePlainSeq(body, g)
+	}
+	if len(body.Children) == 0 {
+		return false
+	}
+	for _, alt := range body.Children {
+		altBody, altWrapped := unwrapOneStaticPrec(alt)
+		if altBody == nil || (wrapped && altWrapped) || !precedencePlainSeq(altBody, g) {
+			return false
+		}
+	}
+	return true
+}
+
+// unwrapOneStaticPrec takes one prec, prec.left or prec.right wrapper off r.
+func unwrapOneStaticPrec(r *Rule) (*Rule, bool) {
+	if r == nil {
+		return nil, false
+	}
+	switch r.Kind {
+	case RulePrec, RulePrecLeft, RulePrecRight:
+		if len(r.Children) != 1 {
+			return nil, false
+		}
+		return r.Children[0], true
+	}
+	return r, false
+}
+
+func precedencePlainSeq(r *Rule, g *Grammar) bool {
+	if r == nil {
+		return false
+	}
+	switch r.Kind {
+	case RuleSeq:
+		if len(r.Children) == 0 {
+			return false
+		}
+		for _, child := range r.Children {
+			if !precedencePlainSeq(child, g) {
+				return false
+			}
+		}
+		return true
+	case RuleField:
+		return len(r.Children) == 1 && r.Children[0] != nil && r.Children[0].Kind != RuleField && r.Children[0].Kind != RuleSeq && precedencePlainSeq(r.Children[0], g)
+	case RuleString, RulePattern:
+		return true
+	case RuleSymbol:
+		target, ok := g.Rules[r.Value]
+		if !ok || target == nil {
+			return false
+		}
+		if !strings.HasPrefix(r.Value, "_") {
+			return true
+		}
+		// A hidden rule counts only when it is one token as written. A
+		// hidden choice of strings is a terminal rule for isTerminalRule,
+		// and the hidden-choice pass can still copy its alternatives into
+		// the parent (flattenHiddenChoiceAlts).
+		switch target.Kind {
+		case RuleString, RulePattern, RuleToken, RuleImmToken:
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+// inlineSpliceGapAt reports whether Prec is not the precedence that
+// tree-sitter gives the item with the dot at position dot: it reads the step
+// before the dot (internal/tablebuild/item.go, precedence), and that step is
+// a spliced step that is not the last of its splice and has no precedence of
+// its own (spliceGaps; internal/tablebuild/inlines.go:135-158). The item has
+// none there. A production without a precedence has nothing to lose: no
+// precedence compares as integer 0. A production with PrecInline is not
+// asked: one of its steps has a precedence of its own, which may be the
+// spliced one, and advancedPrecedenceAppliesAtConflict already treats its
+// scalar as unknown.
+func (p *Production) inlineSpliceGapAt(dot int) bool {
+	if p.Prec == 0 && !p.PrecIsNamed {
+		return false
+	}
+	return dot > 0 && dot < len(p.spliceGaps) && p.spliceGaps[dot]
+}
+
+// inlineSpliceGapMixedAt reports whether p stands, with the dot at position
+// dot, for two items: one at a splice gap, which has no precedence for
+// tree-sitter, and one that has the precedence of p (spliceGapMixed).
+func (p *Production) inlineSpliceGapMixedAt(dot int) bool {
+	return !p.PrecInline && p.inlineSpliceGapAt(dot) && dot < len(p.spliceGapMixed) && p.spliceGapMixed[dot]
+}
+
+// mergeSpliceGaps records in kept that it now also stands for dup, a
+// production with the same symbols and the same precedence. kept has a gap
+// wherever one of the two has one, and the gap is mixed wherever the two
+// disagree or one of them was mixed already. The slices of kept are replaced,
+// not written to: another production may share them.
+func mergeSpliceGaps(kept, dup *Production) {
+	n := len(kept.spliceGaps)
+	if len(dup.spliceGaps) > n {
+		n = len(dup.spliceGaps)
+	}
+	if n == 0 {
+		return
+	}
+	at := func(s []bool, i int) bool { return i < len(s) && s[i] }
+	gaps := make([]bool, n)
+	var mixed []bool
+	for i := range gaps {
+		a, b := at(kept.spliceGaps, i), at(dup.spliceGaps, i)
+		gaps[i] = a || b
+		if a != b || at(kept.spliceGapMixed, i) || at(dup.spliceGapMixed, i) {
+			if mixed == nil {
+				mixed = make([]bool, n)
+			}
+			mixed[i] = true
+		}
+	}
+	kept.spliceGaps, kept.spliceGapMixed = gaps, mixed
+}
+
 func collectLinearRHS(elems []*rhsElement, st *symbolTable, rhs *[]int, fields *[]FieldAssign, aliases *[]AliasInfo) {
 	for _, elem := range elems {
 		if elem.blank {
@@ -4223,35 +4973,46 @@ func addRuleSymbol(r *Rule, st *symbolTable, rhs *[]int) {
 
 // deduplicateProductions removes duplicate productions that have the same
 // LHS, RHS, fields, and aliases. Keeps the first occurrence (lowest production
-// ID). Reassigns production IDs to be contiguous.
+// ID). Reassigns production IDs to be contiguous. The kept production is
+// marked PrecInline when any of its duplicates is, so the mark never claims
+// more than every duplicate supports.
 func deduplicateProductions(prods []Production) []Production {
 	type prodKey struct {
-		lhs    int
-		rhs    string // fmt.Sprint of RHS slice
-		prec   int
-		assoc  Assoc
-		dynP   int
-		fields string
-		alias  string
+		lhs         int
+		rhs         string // fmt.Sprint of RHS slice
+		prec        int
+		precIsNamed bool
+		assoc       Assoc
+		dynP        int
+		fields      string
+		alias       string
 	}
 
-	seen := make(map[prodKey]bool, len(prods))
+	seen := make(map[prodKey]int, len(prods))
 	result := make([]Production, 0, len(prods))
 
 	for _, p := range prods {
 		k := prodKey{
-			lhs:    p.LHS,
-			rhs:    fmt.Sprint(p.RHS),
-			prec:   p.Prec,
-			assoc:  p.Assoc,
-			dynP:   p.DynPrec,
-			fields: fmt.Sprint(p.Fields),
-			alias:  fmt.Sprint(p.Aliases),
+			lhs:         p.LHS,
+			rhs:         fmt.Sprint(p.RHS),
+			prec:        p.Prec,
+			precIsNamed: p.PrecIsNamed,
+			assoc:       p.Assoc,
+			dynP:        p.DynPrec,
+			fields:      fmt.Sprint(p.Fields),
+			alias:       fmt.Sprint(p.Aliases),
 		}
-		if seen[k] {
+		if kept, ok := seen[k]; ok {
+			if p.PrecInline {
+				result[kept].PrecInline = true
+			}
+			if !p.precPlain {
+				result[kept].precPlain = false
+			}
+			mergeSpliceGaps(&result[kept], &p)
 			continue
 		}
-		seen[k] = true
+		seen[k] = len(result)
 		result = append(result, p)
 	}
 
@@ -4278,10 +5039,12 @@ func deduplicateProductions(prods []Production) []Production {
 //	_H → Seq(P, Q)                   (only compound alts kept)
 //	A → Choice(_H, X, Y, Z)          (pass-through alts inlined)
 //
-// This matches tree-sitter C's flatten_grammar.cc behavior.
+// Preserve precedence-bearing mixed reductions and their unary child reductions.
+// All-pass-through rules otherwise retain the existing closure approximation.
 func flattenHiddenChoiceAlts(g *Grammar, generatedHiddenRules map[string]bool) *Grammar {
 	// 1. Identify hidden nonterminals with mixed pass-through and compound alts.
 	flattenMap := make(map[string]*flattenInfo)
+	preserveReduction := make(map[string]bool)
 	preservePassthrough := stringSetFromSlice(g.PreserveHiddenChoicePassthrough)
 	aliasReferenced := hiddenSymbolsReferencedUnderAlias(g, generatedHiddenRules)
 	continuationFirsts := continuationFirstsByHiddenSymbol(g, generatedHiddenRules)
@@ -4315,11 +5078,12 @@ func flattenHiddenChoiceAlts(g *Grammar, generatedHiddenRules map[string]bool) *
 		}
 
 		var pt, compound []*Rule
+		preservePrecedence := false
 		for _, alt := range alts {
 			if isSingleSymRef(alt) {
-				// PREC belongs to the hidden rule's own productions, not to
-				// consumer rules that inline its alternatives — leaking it
-				// breaks shift/reduce resolution at the call site.
+				if passthroughHasPrecedence(alt) {
+					preservePrecedence = true
+				}
 				pt = append(pt, stripTopPrec(alt))
 			} else {
 				compound = append(compound, alt)
@@ -4327,6 +5091,12 @@ func flattenHiddenChoiceAlts(g *Grammar, generatedHiddenRules map[string]bool) *
 		}
 
 		if len(pt) == 0 {
+			continue
+		}
+		// Mixed choices lose their unary productions during flattening.
+		// Precedence belongs to those reductions, not to their callers.
+		if preservePrecedence && len(compound) > 0 {
+			preserveReduction[name] = true
 			continue
 		}
 
@@ -4462,6 +5232,31 @@ func flattenHiddenChoiceAlts(g *Grammar, generatedHiddenRules map[string]bool) *
 		}
 	}
 
+	// Preserve the unary child reductions that feed precedence-sensitive rules.
+	// A sibling must not bypass those reductions and compete at a different state.
+	var pending []string
+	for _, name := range g.RuleOrder {
+		if preserveReduction[name] {
+			pending = append(pending, name)
+		}
+	}
+	for i := 0; i < len(pending); i++ {
+		rule := g.Rules[pending[i]]
+		alts := getTopLevelChoiceAlts(rule)
+		if alts == nil {
+			alts = []*Rule{rule}
+		}
+		for _, alt := range alts {
+			name, ok := directSymbolRefName(alt)
+			if !ok || preserveReduction[name] || g.Rules[name] == nil ||
+				(!strings.HasPrefix(name, "_") && !generatedHiddenRules[name]) {
+				continue
+			}
+			preserveReduction[name] = true
+			delete(flattenMap, name)
+			pending = append(pending, name)
+		}
+	}
 	if len(flattenMap) == 0 {
 		return g
 	}
@@ -4506,6 +5301,7 @@ func flattenHiddenChoiceAlts(g *Grammar, generatedHiddenRules map[string]bool) *
 	out.FlattenGeneratedRepeatAux = g.FlattenGeneratedRepeatAux
 	out.ReuseRepeatAuxForParents = append(out.ReuseRepeatAuxForParents, g.ReuseRepeatAuxForParents...)
 	out.BinaryRepeatMode = g.BinaryRepeatMode
+	out.BinaryRepeatForParents = append([]string(nil), g.BinaryRepeatForParents...)
 	out.EnableLRSplitting = g.EnableLRSplitting
 	out.PreserveKeywordIdentifierConflicts = g.PreserveKeywordIdentifierConflicts
 	out.PreferExpressionOperatorIdentifierReduces = g.PreferExpressionOperatorIdentifierReduces
@@ -4513,11 +5309,14 @@ func flattenHiddenChoiceAlts(g *Grammar, generatedHiddenRules map[string]bool) *
 	out.PreferRemoteCallOperatorReduces = g.PreferRemoteCallOperatorReduces
 	out.PreferStabClauseLeftArrowReduces = g.PreferStabClauseLeftArrowReduces
 	out.PreferPreciseExternalLexStates = g.PreferPreciseExternalLexStates
+	out.AllExternalTokensInRecovery = g.AllExternalTokensInRecovery
+	out.CompactParseStates = g.CompactParseStates
 	out.ExactPrefixStates = g.ExactPrefixStates
 	out.ChoiceLiftThreshold = g.ChoiceLiftThreshold
 	out.SuppressEquivalentExternalReduceLookaheads = g.SuppressEquivalentExternalReduceLookaheads
 	out.ExternalReduceFollowLookaheads = append(out.ExternalReduceFollowLookaheads, g.ExternalReduceFollowLookaheads...)
 	out.PriorityInlinePatterns = append(out.PriorityInlinePatterns, g.PriorityInlinePatterns...)
+	out.DefaultAliasDisplays = append(out.DefaultAliasDisplays, g.DefaultAliasDisplays...)
 	out.PreserveHiddenChoicePassthrough = append(out.PreserveHiddenChoicePassthrough, g.PreserveHiddenChoicePassthrough...)
 	return out
 }
@@ -4904,6 +5703,23 @@ func isSingleSymRef(r *Rule) bool {
 	return r.Kind == RuleSymbol || r.Kind == RulePattern || r.Kind == RuleString
 }
 
+func passthroughHasPrecedence(r *Rule) bool {
+	for r != nil {
+		switch r.Kind {
+		case RulePrec, RulePrecLeft, RulePrecRight, RulePrecDynamic:
+			return true
+		case RuleAlias, RuleField:
+			if len(r.Children) == 0 {
+				return false
+			}
+			r = r.Children[0]
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func directSymbolRefName(r *Rule) (string, bool) {
 	if r == nil {
 		return "", false
@@ -5088,6 +5904,11 @@ func inlinePassthroughRefsCtxSeen(r *Rule, flattenMap map[string]*flattenInfo, i
 		alts = append(alts, r) // keep original ref for compound alts
 		for _, pt := range fi.passThrough {
 			c := cloneRule(pt)
+			// The copy stands where the reference stood, as one step, so it
+			// takes the reference's splice id (zero included). With the id
+			// from the hidden rule's own expansion, copies at two adjacent
+			// references would look like two steps of one splice.
+			stampInlineSplice(c, inlineSpliceRef{id: r.inlineSplice, copy: r.inlineCopy})
 			// When expanding inside an outer ALIAS context, strip inner
 			// ALIAS wrappers so the outer alias can tag the result. Without
 			// this, the inner alias shadows the outer in enumerateAlternatives
@@ -5098,7 +5919,9 @@ func inlinePassthroughRefsCtxSeen(r *Rule, flattenMap map[string]*flattenInfo, i
 			c = inlinePassthroughRefsCtxSeen(c, flattenMap, insideAlias, expanding)
 			alts = append(alts, c)
 		}
-		return Choice(alts...)
+		expanded := Choice(alts...)
+		expanded.inlineSplice, expanded.inlineCopy = r.inlineSplice, r.inlineCopy
+		return expanded
 	}
 
 	// Track ALIAS context for children.
@@ -5206,20 +6029,21 @@ func expandInlineRules(g *Grammar) *Grammar {
 	}
 
 	// First pass: expand inline refs in all rules.
+	splices := new(int)
 	expandedRules := make(map[string]*Rule)
 	for _, name := range g.RuleOrder {
 		if inlineSet[name] && inlineBodies[name] != nil {
 			continue // will be dropped
 		}
-		expandedRules[name] = substituteInlineRefs(g.Rules[name], inlineBodies)
+		expandedRules[name] = substituteInlineRefs(g.Rules[name], inlineBodies, splices)
 	}
 	var expandedExtras []*Rule
 	for _, extra := range g.Extras {
-		expandedExtras = append(expandedExtras, substituteInlineRefs(extra, inlineBodies))
+		expandedExtras = append(expandedExtras, substituteInlineRefs(extra, inlineBodies, splices))
 	}
 	var expandedExternals []*Rule
 	for _, ext := range g.Externals {
-		expandedExternals = append(expandedExternals, substituteInlineRefs(ext, inlineBodies))
+		expandedExternals = append(expandedExternals, substituteInlineRefs(ext, inlineBodies, splices))
 	}
 
 	// Scan expanded rules for remaining references to inline rules that
@@ -5261,7 +6085,7 @@ func expandInlineRules(g *Grammar) *Grammar {
 		if rule == nil {
 			// This is an inline rule still referenced — use its original body
 			// with inline refs substituted (and handle its own nested refs).
-			rule = substituteInlineRefs(g.Rules[name], inlineBodies)
+			rule = substituteInlineRefs(g.Rules[name], inlineBodies, splices)
 		}
 		rule = applyHiddenRenames(rule, hiddenRenames)
 		out.Define(outName, rule)
@@ -5291,6 +6115,7 @@ func expandInlineRules(g *Grammar) *Grammar {
 	out.Supertypes = g.Supertypes
 	out.Precedences = g.Precedences
 	out.BinaryRepeatMode = g.BinaryRepeatMode
+	out.BinaryRepeatForParents = append([]string(nil), g.BinaryRepeatForParents...)
 	out.FlattenGeneratedRepeatAux = g.FlattenGeneratedRepeatAux
 	out.ReuseRepeatAuxForParents = append(out.ReuseRepeatAuxForParents, g.ReuseRepeatAuxForParents...)
 	out.EnableLRSplitting = g.EnableLRSplitting
@@ -5300,11 +6125,19 @@ func expandInlineRules(g *Grammar) *Grammar {
 	out.PreferRemoteCallOperatorReduces = g.PreferRemoteCallOperatorReduces
 	out.PreferStabClauseLeftArrowReduces = g.PreferStabClauseLeftArrowReduces
 	out.PreferPreciseExternalLexStates = g.PreferPreciseExternalLexStates
+	out.AllExternalTokensInRecovery = g.AllExternalTokensInRecovery
+	out.CompactParseStates = g.CompactParseStates
 	out.ExactPrefixStates = g.ExactPrefixStates
 	out.ChoiceLiftThreshold = g.ChoiceLiftThreshold
 	out.SuppressEquivalentExternalReduceLookaheads = g.SuppressEquivalentExternalReduceLookaheads
 	out.ExternalReduceFollowLookaheads = append(out.ExternalReduceFollowLookaheads, g.ExternalReduceFollowLookaheads...)
 	out.PriorityInlinePatterns = append(out.PriorityInlinePatterns, g.PriorityInlinePatterns...)
+	for _, name := range g.DefaultAliasDisplays {
+		if renamed, ok := hiddenRenames[name]; ok {
+			name = renamed
+		}
+		out.DefaultAliasDisplays = append(out.DefaultAliasDisplays, name)
+	}
 	for _, name := range g.PreserveHiddenChoicePassthrough {
 		if renamed, ok := hiddenRenames[name]; ok {
 			out.PreserveHiddenChoicePassthrough = append(out.PreserveHiddenChoicePassthrough, renamed)
@@ -5341,8 +6174,11 @@ func choiceWidth(r *Rule) int {
 // cloned copies of the inline rule body. Recursion depth is bounded to
 // prevent Cartesian product explosion in grammars with deep inline chains
 // (e.g. Haskell with 17 nested chains across 51 inline rules).
-func substituteInlineRefs(r *Rule, inlineBodies map[string]*Rule) *Rule {
-	return substituteInlineRefsDepth(r, inlineBodies, 0, false)
+//
+// splices counts the substitutions of one expandInlineRules call, so that each
+// spliced body gets an inlineSplice id that no other body of the grammar has.
+func substituteInlineRefs(r *Rule, inlineBodies map[string]*Rule, splices *int) *Rule {
+	return substituteInlineRefsDepth(r, inlineBodies, 0, false, splices)
 }
 
 const maxInlineSubstDepth = 2
@@ -5372,7 +6208,7 @@ const maxInlineSubstDepth = 2
 // nested alias() syntax collapses per tree-sitter's own rule, while
 // SetInline-introduced structure stays fully transparent to the enclosing
 // alias, exactly as an un-inlined symbol reference would have been.
-func substituteInlineRefsDepth(r *Rule, inlineBodies map[string]*Rule, depth int, insideAlias bool) *Rule {
+func substituteInlineRefsDepth(r *Rule, inlineBodies map[string]*Rule, depth int, insideAlias bool, splices *int) *Rule {
 	if r == nil {
 		return nil
 	}
@@ -5382,11 +6218,15 @@ func substituteInlineRefsDepth(r *Rule, inlineBodies map[string]*Rule, depth int
 			// Recursively substitute nested inline refs up to a bounded
 			// depth to avoid exponential production explosion.
 			if depth < maxInlineSubstDepth {
-				clone = substituteInlineRefsDepth(clone, inlineBodies, depth+1, insideAlias)
+				clone = substituteInlineRefsDepth(clone, inlineBodies, depth+1, insideAlias, splices)
 			}
 			if insideAlias {
 				clone = stripAliases(clone)
 			}
+			// Mark the spliced body. It is a private copy. The nodes of a
+			// nested substitution keep the id of their own body.
+			*splices++
+			stampUnmarkedInlineSplice(clone, *splices)
 			return clone
 		}
 		return r
@@ -5398,9 +6238,66 @@ func substituteInlineRefsDepth(r *Rule, inlineBodies map[string]*Rule, depth int
 	out.Children = make([]*Rule, len(r.Children))
 	childInsideAlias := insideAlias || r.Kind == RuleAlias
 	for i, c := range r.Children {
-		out.Children[i] = substituteInlineRefsDepth(c, inlineBodies, depth, childInsideAlias)
+		out.Children[i] = substituteInlineRefsDepth(c, inlineBodies, depth, childInsideAlias, splices)
 	}
 	return &out
+}
+
+// stampUnmarkedInlineSplice sets Rule.inlineSplice on every node of r that
+// has none.
+func stampUnmarkedInlineSplice(r *Rule, id int) {
+	if r == nil {
+		return
+	}
+	if r.inlineSplice == 0 {
+		r.inlineSplice = id
+	}
+	for _, c := range r.Children {
+		stampUnmarkedInlineSplice(c, id)
+	}
+}
+
+// stampInlineSplice sets Rule.inlineSplice and Rule.inlineCopy on every node
+// of r.
+func stampInlineSplice(r *Rule, ref inlineSpliceRef) {
+	if r == nil {
+		return
+	}
+	r.inlineSplice, r.inlineCopy = ref.id, ref.copy
+	for _, c := range r.Children {
+		stampInlineSplice(c, ref)
+	}
+}
+
+// reinstanceInlineSplices makes r another copy of every spliced body in it,
+// in place, and returns r. A second copy of a rule body in one right-hand
+// side is another instance of each splice in it. Without a new copy number,
+// the last step of one copy and the first step of the next would look like
+// two steps of one splice. The id stays: it still says in which body a
+// wrapper was written. last is the last copy number given.
+func reinstanceInlineSplices(r *Rule, last *int) *Rule {
+	renamed := make(map[inlineSpliceRef]int)
+	var walk func(n *Rule)
+	walk = func(n *Rule) {
+		if n == nil {
+			return
+		}
+		if n.inlineSplice != 0 {
+			ref := inlineSpliceRef{id: n.inlineSplice, copy: n.inlineCopy}
+			copyNumber, ok := renamed[ref]
+			if !ok {
+				*last++
+				copyNumber = *last
+				renamed[ref] = copyNumber
+			}
+			n.inlineCopy = copyNumber
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(r)
+	return r
 }
 
 // stripAliases recursively removes ALIAS wrapping from r, keeping the
@@ -5481,31 +6378,35 @@ func applyHiddenRenames(r *Rule, renames map[string]string) *Rule {
 // scanInnerPrec walks a rule tree looking for prec wrappers inside seq elements.
 // In tree-sitter, prec.left(N, $.symbol) inside a seq propagates the precedence
 // to the containing production. Returns the last (rightmost) prec/assoc/dynPrec found.
-func scanInnerPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool) {
+func scanInnerPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool, precIsNamed bool) {
 	if r == nil {
-		return 0, AssocNone, 0, false
+		return 0, AssocNone, 0, false, false
 	}
 	switch r.Kind {
 	case RulePrec:
 		prec = r.Prec
 		hasPrec = true
+		precIsNamed = r.Value != ""
 		assoc = AssocNone
 	case RulePrecLeft:
 		prec = r.Prec
 		hasPrec = true
+		precIsNamed = r.Value != ""
 		assoc = AssocLeft
 	case RulePrecRight:
 		prec = r.Prec
 		hasPrec = true
+		precIsNamed = r.Value != ""
 		assoc = AssocRight
 	case RulePrecDynamic:
 		dynPrec = r.Prec
 	}
 	for _, child := range r.Children {
-		cp, ca, cd, childHasPrec := scanInnerPrec(child)
+		cp, ca, cd, childHasPrec, childPrecIsNamed := scanInnerPrec(child)
 		if childHasPrec {
 			prec = cp
 			hasPrec = true
+			precIsNamed = childPrecIsNamed
 			assoc = ca
 		}
 		if cd != 0 {
@@ -5516,12 +6417,13 @@ func scanInnerPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool) {
 }
 
 // unwrapPrec strips precedence/associativity wrappers from a rule.
-func unwrapPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool, inner *Rule) {
+func unwrapPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool, precIsNamed bool, inner *Rule) {
 	for r != nil {
 		switch r.Kind {
 		case RulePrec:
 			prec = r.Prec
 			hasPrec = true
+			precIsNamed = r.Value != ""
 			assoc = AssocNone
 			if len(r.Children) > 0 {
 				r = r.Children[0]
@@ -5530,6 +6432,7 @@ func unwrapPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool, inne
 		case RulePrecLeft:
 			prec = r.Prec
 			hasPrec = true
+			precIsNamed = r.Value != ""
 			assoc = AssocLeft
 			if len(r.Children) > 0 {
 				r = r.Children[0]
@@ -5538,6 +6441,7 @@ func unwrapPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool, inne
 		case RulePrecRight:
 			prec = r.Prec
 			hasPrec = true
+			precIsNamed = r.Value != ""
 			assoc = AssocRight
 			if len(r.Children) > 0 {
 				r = r.Children[0]
@@ -5552,5 +6456,27 @@ func unwrapPrec(r *Rule) (prec int, assoc Assoc, dynPrec int, hasPrec bool, inne
 		}
 		break
 	}
-	return prec, assoc, dynPrec, hasPrec, r
+	return prec, assoc, dynPrec, hasPrec, precIsNamed, r
+}
+
+// rulesEqual recursively compares two rule trees.
+func rulesEqual(a, b *Rule) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Kind != b.Kind || a.Value != b.Value || a.Prec != b.Prec || a.Named != b.Named {
+		return false
+	}
+	if len(a.Children) != len(b.Children) {
+		return false
+	}
+	for i := range a.Children {
+		if !rulesEqual(a.Children[i], b.Children[i]) {
+			return false
+		}
+	}
+	return true
 }

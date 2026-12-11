@@ -3,6 +3,7 @@ package grammargen
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 )
 
 // ExportGrammarJSON serializes a Grammar struct to the tree-sitter grammar.json
@@ -17,6 +18,7 @@ import (
 //	  "rules": { ... },
 //	  "extras": [...],
 //	  "conflicts": [...],
+//	  "precedences": [...],
 //	  "externals": [...],
 //	  "inline": [...],
 //	  "supertypes": [...]
@@ -46,6 +48,10 @@ func ExportGrammarJSON(g *Grammar) ([]byte, error) {
 	// Conflicts.
 	out.Conflicts = g.Conflicts
 
+	// Precedences: each level lists named precedences (STRING) and rules
+	// (SYMBOL) from highest to lowest, as ImportGrammarJSON reads them.
+	out.Precedences = exportPrecedenceLevels(g.Precedences)
+
 	// Externals.
 	for _, ext := range g.Externals {
 		out.Externals = append(out.Externals, exportRule(ext))
@@ -58,6 +64,9 @@ func ExportGrammarJSON(g *Grammar) ([]byte, error) {
 	if out.Conflicts == nil {
 		out.Conflicts = [][]string{}
 	}
+	if out.Precedences == nil {
+		out.Precedences = [][]interface{}{}
+	}
 	if out.Externals == nil {
 		out.Externals = []interface{}{}
 	}
@@ -66,6 +75,11 @@ func ExportGrammarJSON(g *Grammar) ([]byte, error) {
 	}
 	if out.Supertypes == nil {
 		out.Supertypes = []string{}
+	}
+
+	// Reserved word sets, in order: the first is the global set.
+	if len(g.ReservedWordSets) > 0 || g.EmptyReserved {
+		out.Reserved = &orderedReserved{sets: g.ReservedWordSets}
 	}
 
 	if g.WantsForest {
@@ -88,10 +102,67 @@ type exportGrammar struct {
 	Rules        *orderedRules          `json:"rules"`
 	Extras       []interface{}          `json:"extras"`
 	Conflicts    [][]string             `json:"conflicts"`
+	Precedences  [][]interface{}        `json:"precedences"`
 	Externals    []interface{}          `json:"externals"`
 	Inline       []string               `json:"inline"`
 	Supertypes   []string               `json:"supertypes"`
+	Reserved     *orderedReserved       `json:"reserved,omitempty"`
 	Gotreesitter *grammarJSONExtensions `json:"gotreesitter,omitempty"`
+}
+
+// exportPrecedenceLevels converts the Grammar's precedence levels to the
+// grammar.json form: a STRING entry for a named precedence and a SYMBOL entry
+// for a rule.
+func exportPrecedenceLevels(levels [][]PrecEntry) [][]interface{} {
+	if len(levels) == 0 {
+		return nil
+	}
+	out := make([][]interface{}, 0, len(levels))
+	for _, level := range levels {
+		entries := make([]interface{}, 0, len(level))
+		for _, e := range level {
+			if e.IsSymbol {
+				entries = append(entries, jsonObject{"type": "SYMBOL", "name": e.Name})
+				continue
+			}
+			entries = append(entries, jsonObject{"type": "STRING", "value": e.Name})
+		}
+		out = append(out, entries)
+	}
+	return out
+}
+
+// orderedReserved marshals reserved word sets as a JSON object in set order.
+type orderedReserved struct {
+	sets []ReservedWordSet
+}
+
+// MarshalJSON encodes the reserved word sets as a JSON object in set order,
+// mapping each set name to its rules, each exported with exportRule.
+func (o *orderedReserved) MarshalJSON() ([]byte, error) {
+	buf := []byte{'{'}
+	for i, set := range o.sets {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		key, err := json.Marshal(set.Name)
+		if err != nil {
+			return nil, err
+		}
+		members := make([]interface{}, len(set.Rules))
+		for j, r := range set.Rules {
+			members[j] = exportRule(r)
+		}
+		val, err := json.Marshal(members)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, key...)
+		buf = append(buf, ':')
+		buf = append(buf, val...)
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 // orderedRules preserves rule order when marshaling to JSON.
@@ -100,6 +171,8 @@ type orderedRules struct {
 	rules map[string]interface{}
 }
 
+// MarshalJSON encodes the rules as a JSON object in o.order, mapping each
+// name in that order to o.rules[name].
 func (o *orderedRules) MarshalJSON() ([]byte, error) {
 	// Build an ordered JSON object manually.
 	buf := []byte{'{'}
@@ -123,8 +196,81 @@ func (o *orderedRules) MarshalJSON() ([]byte, error) {
 	return buf, nil
 }
 
-// exportRule converts a Rule to its JSON representation as a map.
+// jsonObject is a JSON object whose keys keep the order of the text that
+// tree-sitter writes: "type" first, then the keys of the rule in the order its
+// JavaScript constructor sets them (ALIAS: content, named, value; the other
+// rules: name, value, content, members). A Go map marshals its keys sorted,
+// which puts "name" before "type".
+type jsonObject map[string]interface{}
+
+var jsonKeyOrder = []string{"type", "name", "value", "content", "members", "named"}
+var jsonAliasKeyOrder = []string{"type", "content", "named", "value"}
+var jsonReservedKeyOrder = []string{"type", "content", "context_name"}
+
+// MarshalJSON encodes o as a JSON object with its known keys in tree-sitter
+// order for its "type", then any remaining keys in sorted order.
+func (o jsonObject) MarshalJSON() ([]byte, error) {
+	order := jsonKeyOrder
+	switch o["type"] {
+	case "ALIAS":
+		order = jsonAliasKeyOrder
+	case "RESERVED":
+		order = jsonReservedKeyOrder
+	}
+	buf := []byte{'{'}
+	n := 0
+	emit := func(k string) error {
+		v, ok := o[k]
+		if !ok {
+			return nil
+		}
+		if n > 0 {
+			buf = append(buf, ',')
+		}
+		n++
+		key, err := json.Marshal(k)
+		if err != nil {
+			return err
+		}
+		val, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf = append(append(append(buf, key...), ':'), val...)
+		return nil
+	}
+	for _, k := range order {
+		if err := emit(k); err != nil {
+			return nil, err
+		}
+	}
+	// Any other key follows, sorted.
+	var rest []string
+	for k := range o {
+		known := false
+		for _, ok := range order {
+			known = known || ok == k
+		}
+		if !known {
+			rest = append(rest, k)
+		}
+	}
+	sort.Strings(rest)
+	for _, k := range rest {
+		if err := emit(k); err != nil {
+			return nil, err
+		}
+	}
+	return append(buf, '}'), nil
+}
+
+// exportRule converts a Rule to its JSON representation.
 func exportRule(r *Rule) interface{} {
+	return jsonObject(exportRuleMap(r))
+}
+
+// exportRuleMap converts a Rule to a map; exportRule orders its keys.
+func exportRuleMap(r *Rule) map[string]interface{} {
 	if r == nil {
 		return map[string]interface{}{"type": "BLANK"}
 	}
@@ -213,23 +359,35 @@ func exportRule(r *Rule) interface{} {
 		}
 
 	case RulePrec:
+		var val interface{} = r.Prec
+		if r.Value != "" {
+			val = r.Value
+		}
 		return map[string]interface{}{
 			"type":    "PREC",
-			"value":   r.Prec,
+			"value":   val,
 			"content": exportRule(childOrBlank(r)),
 		}
 
 	case RulePrecLeft:
+		var val interface{} = r.Prec
+		if r.Value != "" {
+			val = r.Value
+		}
 		return map[string]interface{}{
 			"type":    "PREC_LEFT",
-			"value":   r.Prec,
+			"value":   val,
 			"content": exportRule(childOrBlank(r)),
 		}
 
 	case RulePrecRight:
+		var val interface{} = r.Prec
+		if r.Value != "" {
+			val = r.Value
+		}
 		return map[string]interface{}{
 			"type":    "PREC_RIGHT",
-			"value":   r.Prec,
+			"value":   val,
 			"content": exportRule(childOrBlank(r)),
 		}
 
@@ -246,6 +404,13 @@ func exportRule(r *Rule) interface{} {
 			"value":   r.Value,
 			"named":   r.Named,
 			"content": exportRule(childOrBlank(r)),
+		}
+
+	case RuleReserved:
+		return map[string]interface{}{
+			"type":         "RESERVED",
+			"context_name": r.Value,
+			"content":      exportRule(childOrBlank(r)),
 		}
 
 	default:

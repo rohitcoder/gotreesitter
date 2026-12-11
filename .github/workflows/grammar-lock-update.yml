@@ -2,88 +2,71 @@ name: grammar-lock-update
 
 on:
   workflow_dispatch:
-    inputs:
-      max_updates:
-        description: "Max grammar updates to apply in one PR"
-        required: false
-        default: "10"
   schedule:
     - cron: "17 6 * * 1"
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  issues: write
+
+concurrency:
+  group: grammar-update-report
+  cancel-in-progress: false
+
+env:
+  GOWORK: "off"
 
 jobs:
-  update-lock:
+  report-updates:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
 
-      - name: Refresh lockfile pins
-        id: refresh
+      - name: Plan grammar updates
         run: |
           set -euo pipefail
-          MAX_UPDATES="${{ github.event.inputs.max_updates }}"
-          if [ -z "${MAX_UPDATES}" ]; then
-            MAX_UPDATES="10"
-          fi
-
           go run ./cmd/grammar_updater \
             -lock grammars/languages.lock \
             -allow-list grammars/update_tier1_core100.txt \
-            -max-updates "${MAX_UPDATES}" \
             -workers 8 \
-            -write \
-            -report grammars/grammar_updates.json \
+            -report grammars/grammar_updates.plan.json \
             -fail-on-error=true
 
-          if git diff --quiet -- grammars/languages.lock; then
-            echo "changed=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "changed=true" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Validate lock update
-        if: steps.refresh.outputs.changed == 'true'
+      - name: Check scanner-facing changes
         run: |
           set -euo pipefail
           go run ./cmd/grammar_update_guard \
-            -updates grammars/grammar_updates.json \
+            -updates grammars/grammar_updates.plan.json \
             -report grammars/grammar_scanner_update_report.json \
-            -fail-on-blocked=true
-          go test ./grammars -run '^TestTop50ParseSmokeNoErrors$|^TestSupportedLanguagesParseSmoke$' -count=1
-          go run ./cmd/parity_report > parity.log
+            -blocked-list grammars/grammar_held_back.txt \
+            -fail-on-blocked=false
+
+      - name: Report grammar updates in an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/render_grammar_update_issue.py \
+            --plan grammars/grammar_updates.plan.json \
+            --guard grammars/grammar_scanner_update_report.json \
+            --output grammar_update_issue.md
+          bash scripts/sync_grammar_update_issue.sh \
+            grammars/grammar_updates.plan.json grammar_update_issue.md
 
       - name: Upload update artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: grammar-lock-update-artifacts
           path: |
-            grammars/grammar_updates.json
+            grammars/grammar_updates.plan.json
+            grammars/grammar_held_back.txt
             grammars/grammar_scanner_update_report.json
-            parity.log
-
-      - name: Create pull request
-        if: steps.refresh.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v6
-        with:
-          branch: chore/grammar-lock-update
-          title: "chore(grammars): refresh pinned lock refs"
-          commit-message: "chore(grammars): refresh pinned lock refs"
-          body: |
-            Automated grammar lock refresh.
-
-            ## What changed
-            - Updated `grammars/languages.lock` refs using `cmd/grammar_updater`
-            - Scope limited by `grammars/update_tier1_core100.txt`
-            - Batched with `max_updates` limit
-
-            ## Artifacts
-            - `grammars/grammar_updates.json` (machine-readable delta)
-            - `parity.log` (parse support summary)
+            grammar_update_issue.md

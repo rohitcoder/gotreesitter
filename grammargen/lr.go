@@ -183,27 +183,52 @@ func sameSortedLR0CoreEntries(a, b []lr0CoreEntry) bool {
 
 // lrAction is a parse table action.
 type lrAction struct {
-	kind                 lrActionKind
-	state                int   // shift target / goto target
-	prodIdx              int   // reduce production index
-	prec                 int   // for shift: precedence of the item's production
-	hasPrec              bool  // production had an explicit compile-time precedence wrapper
-	assoc                Assoc // for shift: associativity of the item's production
-	lhsSym               int   // LHS nonterminal of the production (for conflict detection)
-	lhsSyms              []int // additional LHS symbols (when shifts from multiple rules merge)
-	shiftContributors    []lrShiftContributor
-	conflictContributors []lrShiftContributor
-	isExtra              bool  // true if this action comes from a nonterminal extra production
-	repeat               bool  // true if this shift continues a recursive repeat wrapper
-	repeatLHS            int   // generated repeat-helper LHS continued by this shift, or 0 when unknown
-	repeatLHSSyms        []int // additional generated repeat-helper LHS symbols for merged shifts
+	kind                      lrActionKind
+	state                     int   // shift target / goto target
+	prodIdx                   int   // reduce production index
+	prec                      int   // for shift: precedence of the item's production
+	hasPrec                   bool  // production had an explicit compile-time precedence wrapper
+	precIsNamed               bool  // production precedence came from a named STRING entry
+	assoc                     Assoc // for shift: associativity of the item's production
+	lhsSym                    int   // LHS nonterminal of the production (for conflict detection)
+	lhsSyms                   []int // additional LHS symbols (when shifts from multiple rules merge)
+	shiftContributors         []lrShiftContributor
+	conflictContributors      []lrShiftContributor
+	isExtra                   bool  // true if this action comes from a nonterminal extra production
+	repeat                    bool  // true if this shift continues a recursive repeat wrapper
+	repeatLHS                 int   // generated repeat-helper LHS continued by this shift, or 0 when unknown
+	repeatLHSSyms             []int // additional generated repeat-helper LHS symbols for merged shifts
+	templateAnnotationContext bool
 }
 
 type lrShiftContributor struct {
-	lhsSym  int
-	prec    int
-	hasPrec bool
-	assoc   Assoc
+	lhsSym      int
+	prec        int
+	hasPrec     bool
+	precIsNamed bool
+	// precInline reports that prec is not known to be the precedence at the
+	// item's dot: Production.PrecInline of the contributing item.
+	precInline bool
+	assoc      Assoc
+	// spliceGap marks an item at an inline splice gap of its production
+	// (Production.inlineSpliceGapAt). For tree-sitter the precedence of
+	// such an item is that of the spliced step before the dot, which is
+	// none. prec, hasPrec, precIsNamed and assoc stay those of the
+	// production, and every comparison of one number per shift reads them
+	// as before. The mark decides whether the rule for conflicts at a gap
+	// is asked (spliceGapConflictPreference) and how that rule compares
+	// the item (spliceGapAdvancedPrecedence). It is also part of the
+	// state-minimization signature of the shift. Nothing else reads it.
+	spliceGap bool
+	// spliceGapMixed adds that the production stands for two items there
+	// (Production.inlineSpliceGapMixedAt): the one at the gap, without a
+	// precedence, and one that has the precedence of the production.
+	spliceGapMixed bool
+	// precPlain is Production.precPlain of the contributing item: prec and
+	// assoc are what tree-sitter computes for its production.
+	// spliceGapConflictPreference reads it, and it is part of the
+	// state-minimization signature of the shift.
+	precPlain bool
 }
 
 func (a *lrAction) addRepeatLHS(lhs int) {
@@ -258,44 +283,75 @@ func (a *lrAction) ensureShiftContributors() {
 	if len(a.shiftContributors) > 0 {
 		return
 	}
-	a.addShiftContributor(a.lhsSym, a.prec, a.hasPrec, a.assoc)
+	a.addShiftContributorWithNamed(a.lhsSym, a.prec, a.hasPrec, a.precIsNamed, a.assoc)
 	for _, lhs := range a.lhsSyms {
-		a.addShiftContributor(lhs, a.prec, a.hasPrec, a.assoc)
+		a.addShiftContributorWithNamed(lhs, a.prec, a.hasPrec, a.precIsNamed, a.assoc)
 	}
 }
 
 func (a *lrAction) addShiftContributor(lhs, prec int, hasPrec bool, assoc Assoc) {
+	a.addShiftContributorWithNamed(lhs, prec, hasPrec, false, assoc)
+}
+
+func (a *lrAction) addShiftContributorWithNamed(lhs, prec int, hasPrec, precIsNamed bool, assoc Assoc) {
 	if a == nil || lhs <= 0 {
 		return
 	}
 	for _, existing := range a.shiftContributors {
-		if existing.lhsSym == lhs && existing.prec == prec && existing.hasPrec == hasPrec && existing.assoc == assoc {
+		if existing.lhsSym == lhs && existing.prec == prec && existing.hasPrec == hasPrec && existing.precIsNamed == precIsNamed && existing.assoc == assoc {
 			return
 		}
 	}
 	a.shiftContributors = append(a.shiftContributors, lrShiftContributor{
-		lhsSym:  lhs,
-		prec:    prec,
-		hasPrec: hasPrec,
-		assoc:   assoc,
+		lhsSym:      lhs,
+		prec:        prec,
+		hasPrec:     hasPrec,
+		precIsNamed: precIsNamed,
+		assoc:       assoc,
 	})
 }
 
 func (a *lrAction) addConflictContributor(lhs, prec int, hasPrec bool, assoc Assoc) {
-	if a == nil || lhs <= 0 {
+	a.addConflictContributorWithNamed(lhs, prec, hasPrec, false, assoc)
+}
+
+func (a *lrAction) addConflictContributorWithNamed(lhs, prec int, hasPrec, precIsNamed bool, assoc Assoc) {
+	a.addConflictContributorEntry(lrShiftContributor{
+		lhsSym:      lhs,
+		prec:        prec,
+		hasPrec:     hasPrec,
+		precIsNamed: precIsNamed,
+		assoc:       assoc,
+	})
+}
+
+// addConflictContributorFromProduction records the advanced item of prod with
+// the dot at position dot (dot > 0) as a conflict contributor, with the
+// precedence of prod and the marks for an inline splice gap at that dot.
+func (a *lrAction) addConflictContributorFromProduction(prod *Production, dot int) {
+	a.addConflictContributorEntry(lrShiftContributor{
+		lhsSym:         prod.LHS,
+		prec:           prod.Prec,
+		hasPrec:        prod.HasExplicitPrec,
+		precIsNamed:    prod.PrecIsNamed,
+		precInline:     prod.PrecInline,
+		assoc:          prod.Assoc,
+		spliceGap:      !prod.PrecInline && prod.inlineSpliceGapAt(dot),
+		spliceGapMixed: prod.inlineSpliceGapMixedAt(dot),
+		precPlain:      prod.precPlain,
+	})
+}
+
+func (a *lrAction) addConflictContributorEntry(entry lrShiftContributor) {
+	if a == nil || entry.lhsSym <= 0 {
 		return
 	}
 	for _, existing := range a.conflictContributors {
-		if existing.lhsSym == lhs && existing.prec == prec && existing.hasPrec == hasPrec && existing.assoc == assoc {
+		if existing == entry {
 			return
 		}
 	}
-	a.conflictContributors = append(a.conflictContributors, lrShiftContributor{
-		lhsSym:  lhs,
-		prec:    prec,
-		hasPrec: hasPrec,
-		assoc:   assoc,
-	})
+	a.conflictContributors = append(a.conflictContributors, entry)
 }
 
 func (a *lrAction) mergeShiftContributors(other lrAction) {
@@ -305,11 +361,12 @@ func (a *lrAction) mergeShiftContributors(other lrAction) {
 	a.ensureShiftContributors()
 	other.ensureShiftContributors()
 	for _, contributor := range other.shiftContributors {
-		a.addShiftContributor(contributor.lhsSym, contributor.prec, contributor.hasPrec, contributor.assoc)
+		a.addShiftContributorWithNamed(contributor.lhsSym, contributor.prec, contributor.hasPrec, contributor.precIsNamed, contributor.assoc)
 	}
 	for _, contributor := range other.conflictContributors {
-		a.addConflictContributor(contributor.lhsSym, contributor.prec, contributor.hasPrec, contributor.assoc)
+		a.addConflictContributorEntry(contributor)
 	}
+	a.templateAnnotationContext = a.templateAnnotationContext || other.templateAnnotationContext
 }
 
 type lrActionKind int
@@ -327,6 +384,9 @@ type LRTables struct {
 	GotoTable            map[int]map[int]int // [state][nonterminal] → target state
 	StateCount           int
 	ExtraChainStateStart int // first synthetic nonterminal-extra state, or -1 if none
+	// CompactCoreKeys are C-compatible state cores retained for optional
+	// post-resolution parser-state minimization.
+	CompactCoreKeys []string
 }
 
 // buildLRTables constructs LR(1) parse tables from a normalized grammar.
@@ -406,6 +466,8 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 		ctx.annotationDefSym = -1
 		ctx.annotationOpenParenSym = -1
 		ctx.annotationCloseParenSym = -1
+		ctx.annotationArgumentsSym = -1
+		ctx.appliedConstructorTypeSym = -1
 		ctx.bracedTemplateBodySym = -1
 		ctx.bracedTemplateBody1Sym = -1
 		ctx.bracedTemplateBody2Sym = -1
@@ -521,6 +583,10 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 				ctx.annotationOpenParenSym = i
 			case ")":
 				ctx.annotationCloseParenSym = i
+			case "arguments":
+				ctx.annotationArgumentsSym = i
+			case "applied_constructor_type":
+				ctx.appliedConstructorTypeSym = i
 			case "_braced_template_body":
 				ctx.bracedTemplateBodySym = i
 			case "_braced_template_body1":
@@ -620,7 +686,10 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 	} else {
 		itemSets = ctx.buildItemSets()
 		const maxRuntimeStateID = int(^uint16(0))
-		if usePreciseExternalBuilder && (ctx.preciseStateBudgetExceeded || len(itemSets) > maxRuntimeStateID) {
+		// Small grammars still use buildItemSets when the external-builder
+		// preference is false. Its state budget applies on that path too, so
+		// never publish the incomplete automaton returned after exhaustion.
+		if ctx.preciseStateBudgetExceeded || (usePreciseExternalBuilder && len(itemSets) > maxRuntimeStateID) {
 			ctx = newCtx()
 			itemSets = ctx.buildItemSetsLALR()
 		}
@@ -642,8 +711,8 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 
 	// StateID is uint32 in the runtime (expanded from uint16 to support large
 	// grammars like COBOL with 67K states). Cap at uint32 max.
-	const maxRuntimeStateID = int(^uint32(0))
-	if len(itemSets) > maxRuntimeStateID {
+	const maxRuntimeStateID = uint64(^uint32(0))
+	if uint64(len(itemSets)) > maxRuntimeStateID {
 		return nil, ctx, fmt.Errorf("parser state count %d exceeds max representable state id %d", len(itemSets), maxRuntimeStateID)
 	}
 
@@ -653,6 +722,9 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 		GotoTable:            make(map[int]map[int]int),
 		StateCount:           len(itemSets),
 		ExtraChainStateStart: -1,
+	}
+	if ng.CompactParseStates {
+		tables.CompactCoreKeys = buildCompactStateCoreKeys(ng, itemSets)
 	}
 
 	for stateIdx, itemSet := range itemSets {
@@ -683,22 +755,26 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 					// by propagateEntryShiftMetadata.
 					shiftPrec := prod.Prec
 					shiftAssoc := prod.Assoc
+					shiftPrecIsNamed := prod.PrecIsNamed
 					if ce.dot == 0 {
 						shiftPrec = 0
+						shiftPrecIsNamed = false
 						shiftAssoc = AssocNone
 					}
 					repeatLHSs := ctx.repetitionShiftHelperLHSSyms(stateIdx, nextSym, targetState)
 					action := lrAction{
-						kind:    lrShift,
-						state:   targetState,
-						prec:    shiftPrec,
-						hasPrec: prod.HasExplicitPrec,
-						assoc:   shiftAssoc,
-						lhsSym:  prod.LHS,
-						isExtra: prod.IsExtra,
+						kind:                      lrShift,
+						state:                     targetState,
+						prec:                      shiftPrec,
+						hasPrec:                   prod.HasExplicitPrec,
+						precIsNamed:               shiftPrecIsNamed,
+						assoc:                     shiftAssoc,
+						lhsSym:                    prod.LHS,
+						isExtra:                   prod.IsExtra,
+						templateAnnotationContext: itemSet.annotationArgTag&templateContextPendingTag != 0,
 					}
 					if ce.dot > 0 {
-						action.addConflictContributor(prod.LHS, prod.Prec, prod.HasExplicitPrec, prod.Assoc)
+						action.addConflictContributorFromProduction(prod, int(ce.dot))
 					}
 					for _, lhs := range repeatLHSs {
 						action.addRepeatLHS(lhs)
@@ -717,13 +793,14 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 					// Regular reduce — one action per lookahead terminal.
 					ce.lookaheads.forEach(func(la int) {
 						tables.addAction(stateIdx, la, lrAction{
-							kind:    lrReduce,
-							prodIdx: int(ce.prodIdx),
-							prec:    prod.Prec,
-							hasPrec: prod.HasExplicitPrec,
-							assoc:   prod.Assoc,
-							lhsSym:  prod.LHS,
-							isExtra: prod.IsExtra,
+							kind:        lrReduce,
+							prodIdx:     int(ce.prodIdx),
+							prec:        prod.Prec,
+							hasPrec:     prod.HasExplicitPrec,
+							precIsNamed: prod.PrecIsNamed,
+							assoc:       prod.Assoc,
+							lhsSym:      prod.LHS,
+							isExtra:     prod.IsExtra,
 						})
 					})
 				}
@@ -762,8 +839,21 @@ func propagateEntryShiftMetadata(tables *LRTables, itemSets []lrItemSet, ctx *lr
 			ctx.firstSets[nextSym].forEach(func(la int) {
 				acts := tables.ActionTable[stateIdx][la]
 				leading := leadingNonterminalsFrom(nextSym, tokenCount, ng, ctx, leadingCache, ce.dot > 0)
-				for _, act := range acts {
-					if act.kind != lrShift || !shiftMatchesEntrySymbol(act, nextSym, leading) {
+				for idx := range acts {
+					act := acts[idx]
+					if act.kind != lrShift {
+						continue
+					}
+					if !shiftMatchesEntrySymbol(act, nextSym, leading) {
+						// Mirror tree-sitter's StepIndex > 0 shift-precedence
+						// collection (internal/tablebuild/conflict.go): every
+						// advanced item whose FIRST(nextSym) contains la
+						// contributes to conflictContributors even when
+						// sub-nonterminal wrappers block full metadata
+						// propagation.
+						if ce.dot > 0 {
+							tables.ActionTable[stateIdx][la][idx].addConflictContributorFromProduction(prod, int(ce.dot))
+						}
 						continue
 					}
 					action := lrAction{
@@ -771,6 +861,7 @@ func propagateEntryShiftMetadata(tables *LRTables, itemSets []lrItemSet, ctx *lr
 						state:         act.state,
 						prec:          prod.Prec,
 						hasPrec:       prod.HasExplicitPrec,
+						precIsNamed:   prod.PrecIsNamed,
 						assoc:         prod.Assoc,
 						lhsSym:        prod.LHS,
 						isExtra:       prod.IsExtra,
@@ -779,7 +870,7 @@ func propagateEntryShiftMetadata(tables *LRTables, itemSets []lrItemSet, ctx *lr
 						repeatLHSSyms: append([]int(nil), act.repeatLHSSyms...),
 					}
 					if ce.dot > 0 {
-						action.addConflictContributor(prod.LHS, prod.Prec, prod.HasExplicitPrec, prod.Assoc)
+						action.addConflictContributorFromProduction(prod, int(ce.dot))
 					}
 					tables.addAction(stateIdx, la, action)
 				}
@@ -940,6 +1031,8 @@ func (t *LRTables) addAction(state, sym int, action lrAction) {
 				// for legacy callers, but retain per-LHS contributors so conflict
 				// resolution can compare the reduce against the local shift source.
 				if !a.isExtra && action.isExtra {
+					existing[i].templateAnnotationContext =
+						existing[i].templateAnnotationContext || action.templateAnnotationContext
 					return // existing non-extra wins
 				}
 				if a.isExtra && !action.isExtra {
@@ -950,12 +1043,16 @@ func (t *LRTables) addAction(state, sym int, action lrAction) {
 				if action.prec > a.prec {
 					existing[i].prec = action.prec
 					existing[i].hasPrec = action.hasPrec
+					existing[i].precIsNamed = action.precIsNamed
 					existing[i].assoc = action.assoc
 				} else if action.prec == a.prec && action.hasPrec && !existing[i].hasPrec {
 					existing[i].hasPrec = true
+					existing[i].precIsNamed = action.precIsNamed
 					if existing[i].assoc == AssocNone {
 						existing[i].assoc = action.assoc
 					}
+				} else if action.prec == a.prec && action.precIsNamed && !existing[i].precIsNamed {
+					existing[i].precIsNamed = true
 				}
 				// Accumulate all contributing LHS symbols for conflict detection.
 				if action.lhsSym != a.lhsSym && action.lhsSym != 0 {
@@ -993,7 +1090,6 @@ type lrContext struct {
 
 	// FIRST(β) cache: packed (prodIdx, dot) → first set + nullable flag
 	betaCache map[uint32]*betaResult
-
 	// Item set management
 	itemSets        []lrItemSet
 	lalrLR0ItemSets []lr0ItemSet
@@ -1037,6 +1133,8 @@ type lrContext struct {
 	annotationDefSym                int
 	annotationOpenParenSym          int
 	annotationCloseParenSym         int
+	annotationArgumentsSym          int
+	appliedConstructorTypeSym       int
 	bracedTemplateBodySym           int
 	bracedTemplateBody1Sym          int
 	bracedTemplateBody2Sym          int
@@ -1571,6 +1669,9 @@ type ExtraChainSyntheticStateBudgetError struct {
 	MainStateCount int    // main (non-extra) state count the budget was derived from
 }
 
+// Error describes the exceeded budget: the grammar and symbol (or <unknown>),
+// the synthetic state count, the cap, the main state count it came from, and
+// the environment variable that overrides the cap.
 func (e *ExtraChainSyntheticStateBudgetError) Error() string {
 	grammar := e.Grammar
 	if grammar == "" {
@@ -2707,6 +2808,35 @@ func (ctx *lrContext) conditionalTypeContextTagForTransition(sourceState, sym in
 	return 0
 }
 
+func (ctx *lrContext) isTemplateAnnotationTypeContinuationItem(prodIdx, dot int) bool {
+	if ctx == nil || ctx.ng == nil || prodIdx < 0 || prodIdx >= len(ctx.ng.Productions) ||
+		ctx.appliedConstructorTypeSym < 0 || ctx.annotationArgumentsSym < 0 {
+		return false
+	}
+	prod := &ctx.ng.Productions[prodIdx]
+	return prod.LHS == ctx.appliedConstructorTypeSym && dot == 1 && len(prod.RHS) == 2 &&
+		prod.RHS[1] == ctx.annotationArgumentsSym
+}
+
+func (ctx *lrContext) entersTemplateAnnotationTypeContinuation(sourceState, sym int) bool {
+	if ctx == nil || ctx.ng == nil || sourceState < 0 || sourceState >= len(ctx.itemSets) {
+		return false
+	}
+	for _, ce := range ctx.itemSets[sourceState].cores {
+		prodIdx := int(ce.prodIdx)
+		dot := int(ce.dot)
+		if prodIdx < 0 || prodIdx >= len(ctx.ng.Productions) {
+			continue
+		}
+		prod := &ctx.ng.Productions[prodIdx]
+		if dot < len(prod.RHS) && prod.RHS[dot] == sym &&
+			ctx.isTemplateAnnotationTypeContinuationItem(prodIdx, dot+1) {
+			return true
+		}
+	}
+	return false
+}
+
 func (ctx *lrContext) templateContextTagForTransition(sourceState, sym int, closedSet *lrItemSet) uint32 {
 	if os.Getenv("GOT_LR_DISABLE_CONTEXT_TAGS") == "1" {
 		return 0
@@ -2721,6 +2851,9 @@ func (ctx *lrContext) templateContextTagForTransition(sourceState, sym int, clos
 		ctx.isTemplateDefinitionCarrierSet(closedSet)
 
 	srcTag := ctx.itemSets[sourceState].annotationArgTag & templateContextTagMask
+	if srcTag == templateContextPendingTag && ctx.entersTemplateAnnotationTypeContinuation(sourceState, sym) {
+		return srcTag
+	}
 	if srcTag != 0 && ctx.isCompletedRepeatWrapperForSymbol(closedSet, sym) {
 		return srcTag
 	}
@@ -2984,6 +3117,25 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 	}
 	ctx.recordFreshState(0)
 
+	var semanticStates map[string]int
+	var representatives [][]uint32
+	if yamlReferenceScannerRows(ctx.ng) {
+		semanticStates = make(map[string]int)
+		ids := make(map[string]uint32)
+		dotKeys := buildCompactProductionDotKeys(ctx.ng)
+		representatives = make([][]uint32, len(dotKeys))
+		for production, keys := range dotKeys {
+			representatives[production] = make([]uint32, len(keys))
+			for dot, key := range keys {
+				id, found := ids[key]
+				if !found {
+					id = uint32(production)
+					ids[key] = id
+				}
+				representatives[production][dot] = id
+			}
+		}
+	}
 	worklist := []int{0}
 	inWorklist := map[int]bool{0: true}
 	worklistIter := 0
@@ -3019,6 +3171,12 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 			}
 		}
 
+		if representatives != nil {
+			// Allocate states in grammar symbol order. Symbol IDs put terminal
+			// successors before nonterminal successors.
+			sort.Ints(syms)
+		}
+
 		for _, sym := range syms {
 			// Compute GOTO(itemSet, sym): advance dot past sym.
 			advanced := ctx.gotoAdvancedScratch[:0]
@@ -3036,6 +3194,35 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 				continue
 			}
 
+			var semanticKey string
+			if representatives != nil {
+				// Use compact identities for reuse while retaining the first
+				// concrete item for the next advance. A later child can make
+				// previously consumed symbols relevant through inherited fields.
+				byKey := make(map[[2]uint32]int)
+				concrete := make([]coreEntry, 0, len(advanced))
+				for _, item := range advanced {
+					key := [2]uint32{representatives[item.prodIdx][item.dot], item.dot}
+					if index, found := byKey[key]; found {
+						concrete[index].lookaheads.unionWith(&item.lookaheads)
+						continue
+					}
+					byKey[key] = len(concrete)
+					item.lookaheads = item.lookaheads.clone()
+					concrete = append(concrete, item)
+				}
+				keys := make([]string, 0, len(byKey))
+				for key, index := range byKey {
+					keys = append(keys, fmt.Sprint(key, concrete[index].lookaheads.words))
+				}
+				sort.Strings(keys)
+				semanticKey = encodeStringList(keys)
+				if target, found := semanticStates[semanticKey]; found {
+					ctx.addTransition(stateIdx, sym, target)
+					continue
+				}
+				advanced = concrete
+			}
 			closedSet := ctx.closureToSet(advanced)
 			closedSet.annotationArgTag = ctx.annotationArgTagForTransition(stateIdx, &closedSet)
 			closedSet.annotationArgTag |= ctx.templateContextTagForTransition(stateIdx, sym, &closedSet)
@@ -3053,6 +3240,9 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 				&worklist, &inWorklist,
 			)
 
+			if representatives != nil {
+				semanticStates[semanticKey] = targetIdx
+			}
 			// Record transition for table construction.
 			ctx.addTransition(stateIdx, sym, targetIdx)
 			if preciseStateBudget > 0 && len(ctx.itemSets) > preciseStateBudget {
@@ -3299,10 +3489,6 @@ func resolveConflictsWithTrace(ctx context.Context, tables *LRTables, ng *Normal
 	}
 	finishActions()
 	return stats, nil
-}
-
-func augmentAdjacentRepeatElementReduceLookaheads(ctx context.Context, tables *LRTables, ng *NormalizedGrammar) (conflictResolutionStats, error) {
-	return augmentAdjacentRepeatElementReduceLookaheadsWithTrace(ctx, tables, ng, phaseTrace{})
 }
 
 func augmentAdjacentRepeatElementReduceLookaheadsWithTrace(ctx context.Context, tables *LRTables, ng *NormalizedGrammar, trace phaseTrace) (conflictResolutionStats, error) {
@@ -3587,6 +3773,33 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 
 	// Shift/reduce conflict.
 	if len(shifts) > 0 && len(reduces) > 0 {
+		// The rule for conflicts at an inline splice gap is asked only when
+		// the lookahead has one reduce before any reduce is filtered out.
+		// The filter below ranks reduces with this builder's reading of the
+		// precedence lists and can remove one that tree-sitter keeps. The
+		// rule would then judge the shift against the survivor alone, where
+		// tree-sitter judges it against both and can keep all three actions.
+		//
+		// It is not asked on an external token either. This builder adds
+		// and removes reduce lookaheads on external tokens by its own rules
+		// (pruneConditionalTypeQmarkLookaheads, the external reduce
+		// lookahead options of the grammar), so the reduces of such a
+		// lookahead need not be the ones that tree-sitter has.
+		gapPreference := func() ([]lrAction, bool) { return nil, false }
+		if len(reduces) == 1 && !ng.isExternalSymbol(lookaheadSym) {
+			gapPreference = func() ([]lrAction, bool) { return spliceGapConflictPreference(shifts, reduces, ng) }
+		}
+		if filtered, ok := highestStaticReducePrecedenceTie(reduces, ng, cache); ok {
+			reduces = filtered
+			filteredActions := make([]lrAction, 0, len(actions))
+			for _, action := range actions {
+				if action.kind == lrReduce && !lrActionListHasReduce(reduces, action.prodIdx) {
+					continue
+				}
+				filteredActions = append(filteredActions, action)
+			}
+			actions = filteredActions
+		}
 		if repeated, ok := repetitionShiftActions(lookaheadSym, shifts, reduces, ng, cache); ok {
 			return repeated, nil
 		}
@@ -3602,6 +3815,9 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 
 		shift := shifts[0]
 		reduce := reduces[0]
+		if preferred, ok := preferredMixedLeftAssociativeReduce(reduces, ng); ok {
+			reduce = preferred
+		}
 		prod := &ng.Productions[reduce.prodIdx]
 		shiftMeta := shiftMetadataForReduce(shift, prod.LHS, ng, cache)
 		reduceMeta := reduceMetadataForShiftConflict(reduce, shift, ng, cache)
@@ -3619,7 +3835,20 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 			return repeated, nil
 		}
 		if shouldPreserveDerivedKeywordIdentifierShiftReduce(lookaheadSym, reduces, ng) {
+			if ng.cCompatibleParseActions {
+				// An inferred ambiguity cannot override a strict precedence
+				// difference on the advanced items, such as new(T) in Go.
+				if preferred, ok := preferredAdvancedShiftPrecedence(shifts, reduces, ng); ok {
+					return preferred, nil
+				}
+			}
 			return actions, nil
+		}
+		if shouldPreferTemplateAnnotationTypeReduce(lookaheadSym, shifts, reduces, ng) {
+			if len(reduces) == 1 {
+				return []lrAction{reduces[0]}, nil
+			}
+			return resolveReduceReduceLegacy(lookaheadSym, reduces, ng, cache)
 		}
 		if preferred, ok := preferredVisibleSiblingAlternativeContinuationShift(lookaheadSym, shifts, reduces, ng, cache); ok {
 			return []lrAction{preferred}, nil
@@ -3669,9 +3898,6 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 		if preferred, ok := preferredClosureParametersReduce(shifts, reduces, ng); ok {
 			return preferred, nil
 		}
-		if preferred, ok := preferredAdvancedShiftPrecedence(shifts, reduces, ng); ok {
-			return preferred, nil
-		}
 
 		// Tree-sitter keeps S/R as GLR when the reduce LHS and a shift LHS
 		// are both in the same declared conflict group.
@@ -3685,6 +3911,9 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 			// represent genuine ambiguities declared by the grammar author.
 			sameLHS := shiftActionMatchesReduceLHSFamily(shift, prod.LHS, ng, cache)
 			if sameLHS {
+				if preferred, ok := gapPreference(); ok {
+					return preferred, nil
+				}
 				shiftP := shiftMeta.prec
 				reduceP := reduceMeta.prec
 				if (shiftP != 0 || reduceP != 0) && shiftP != reduceP {
@@ -3718,6 +3947,19 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 		if reduceLHSInAnyConflictGroup(reduces, ng, cache) {
 			shiftP := shiftMeta.prec
 			reduceP := reduceMeta.prec
+			// With an item at an inline splice gap in the conflict, the
+			// advanced items can keep the shift before any comparison of
+			// the shift's one number, the comparisons with the precedences
+			// table below included. Where the repeat continuation applies, the
+			// order below stays as it is: that heuristic comes before the
+			// advanced items and after the precedences table.
+			if shiftHasSpliceGapContributor(shift) {
+				if _, repeatContinues := preferredLoweredRepeatContinuationShift(lookaheadSym, shifts, reduces, ng, cache); !repeatContinues {
+					if preferred, ok := gapPreference(); ok {
+						return preferred, nil
+					}
+				}
+			}
 			// Consult precedences table for SYMBOL-level ordering before
 			// falling through to numeric prec comparison. This ensures
 			// that SYMBOL entries like update_expression can resolve
@@ -3796,6 +4038,27 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 
 		shiftPrec := shiftMeta.prec
 		reducePrec := reduceMeta.prec
+		// With an item at an inline splice gap in the conflict, shiftPrec
+		// is not the precedence that tree-sitter compares: it holds the
+		// precedence of the production for the item at the gap, which
+		// has none, and it can be that of an item with the dot at zero or
+		// that of the one item with the left-hand side of the reduce.
+		// There the advanced items can keep the shift, before any comparison
+		// of shiftPrec with a number or with the precedences table. Where
+		// the repeat continuation applies, the order below stays as it
+		// is: that heuristic comes before the advanced items and after
+		// the precedences table.
+		if shiftHasSpliceGapContributor(shift) {
+			repeatContinues := false
+			if reducePrec != 0 || shiftPrec != 0 || reduceMeta.assoc != AssocNone {
+				_, repeatContinues = preferredLoweredRepeatContinuationShift(lookaheadSym, shifts, reduces, ng, cache)
+			}
+			if !repeatContinues {
+				if preferred, ok := gapPreference(); ok {
+					return preferred, nil
+				}
+			}
+		}
 		// Consult the precedences table for SYMBOL-level ordering.
 		// Only apply when:
 		// 1. The reduce production's LHS is a SYMBOL entry in the table
@@ -3829,6 +4092,21 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 		if reducePrec != 0 || shiftPrec != 0 || reduceMeta.assoc != AssocNone {
 			if preferred, ok := preferredLoweredRepeatContinuationShift(lookaheadSym, shifts, reduces, ng, cache); ok {
 				return []lrAction{preferred}, nil
+			}
+			// Closure items at dot==0 can inflate shiftPrec (either clamping a
+			// negative advanced precedence up to 0, or propagating a high
+			// left-recursive closure precedence over an advanced negative-prec
+			// item). When every advanced (dot>0) item unanimously has lower
+			// numeric precedence than the reduce and no symbol-level
+			// PrecedenceOrder entry outranks the reduce, prefer the reduce
+			// (matching internal/tablebuild/conflict.go StepIndex > 0). This
+			// holds only for precedences that apply at the conflict point
+			// (advancedPrecedenceAppliesAtConflict).
+			if preferred, ok := preferredAdvancedShiftPrecedence(shifts, reduces, ng); ok &&
+				len(preferred) == 1 && preferred[0].kind == lrReduce &&
+				advancedPrecedenceAppliesAtConflict(shifts, reduces, ng) &&
+				!advancedShiftOutranksReduceInPrecedenceOrder(shift, prod.LHS, reducePrec, ng) {
+				return preferred, nil
 			}
 			if reducePrec > shiftPrec {
 				return []lrAction{reduce}, nil
@@ -3875,6 +4153,20 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 			return preferred, nil
 		}
 
+		// Last resort, only for conflicts with no declared-conflict group on
+		// either side (both retention branches above already returned) and
+		// that the ordinary precedence/associativity ladder above left
+		// unresolved (zero precedence, no associativity): prefer whichever
+		// side every advanced (dot>0) item unanimously outranks the other on
+		// precedence. This is the narrow signal issue #542 needs for Swift's
+		// optional-binding vs trailing-closure conflict; it must not run
+		// earlier or it mis-resolves ordinary undeclared conflicts that the
+		// ladder above already knows how to answer (for example JavaScript's
+		// update_expression vs binary_expression).
+		if preferred, ok := preferredAdvancedShiftPrecedence(shifts, reduces, ng); ok {
+			return preferred, nil
+		}
+
 		// Default: prefer shift.
 		return []lrAction{shift}, nil
 	}
@@ -3890,6 +4182,123 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 	}
 
 	return actions, nil
+}
+
+// shouldPreferTemplateAnnotationTypeReduce keeps annotation arguments as
+// siblings of their type. Constructor types outside annotation contexts keep
+// their ordinary argument shift.
+func shouldPreferTemplateAnnotationTypeReduce(lookaheadSym int, shifts, reduces []lrAction, ng *NormalizedGrammar) bool {
+	if ng == nil || len(shifts) != 1 || len(reduces) == 0 || !symbolIsParenthesisOpener(lookaheadSym, ng) {
+		return false
+	}
+	shift := shifts[0]
+	if !shift.templateAnnotationContext || !shiftLHSIncludesName(shift, ng, "arguments") {
+		return false
+	}
+	if shift.prec != 0 || shift.hasPrec || shift.assoc != AssocNone {
+		return false
+	}
+	for _, reduce := range reduces {
+		if reduce.kind != lrReduce || reduce.prodIdx < 0 || reduce.prodIdx >= len(ng.Productions) {
+			return false
+		}
+		lhs := ng.Productions[reduce.prodIdx].LHS
+		if lhs < 0 || lhs >= len(ng.Symbols) {
+			return false
+		}
+		name := ng.Symbols[lhs].Name
+		if name != "_simple_type" && name != "_type_identifier" {
+			return false
+		}
+	}
+	return true
+}
+
+// highestStaticReducePrecedenceTie removes lower static precedences before
+// shift and reduce arbitration. Numeric-only filtering requires two survivors.
+// A unique grammar-order winner is sufficient. The survivor guard preserves
+// ambiguities that this generator needs because it flattens repeat helpers.
+func highestStaticReducePrecedenceTie(reduces []lrAction, ng *NormalizedGrammar, cache *conflictResolutionCache) ([]lrAction, bool) {
+	if len(reduces) < 2 || ng == nil {
+		return reduces, false
+	}
+	if reduces[0].kind != lrReduce || reduces[0].prodIdx < 0 || reduces[0].prodIdx >= len(ng.Productions) {
+		return reduces, false
+	}
+	best := reduces[0]
+	for _, reduce := range reduces[1:] {
+		if reduce.kind != lrReduce || reduce.prodIdx < 0 || reduce.prodIdx >= len(ng.Productions) {
+			return reduces, false
+		}
+		if compareReduceStaticPrecedence(reduce, best, ng) > 0 {
+			best = reduce
+		}
+	}
+	filtered := make([]lrAction, 0, len(reduces))
+	for _, reduce := range reduces {
+		if compareReduceStaticPrecedence(reduce, best, ng) == 0 {
+			filtered = append(filtered, reduce)
+		} else if isRepeatHelperReduce(reduce, ng, cache) {
+			return reduces, false
+		}
+	}
+	if len(filtered) == 1 {
+		for _, reduce := range reduces {
+			if reduce.prodIdx != best.prodIdx && compareReduceGrammarPrecedence(best, reduce, ng) <= 0 {
+				return reduces, false
+			}
+		}
+	}
+	if len(filtered) == 0 || len(filtered) == len(reduces) {
+		return reduces, false
+	}
+	return filtered, true
+}
+
+func preferredMixedLeftAssociativeReduce(reduces []lrAction, ng *NormalizedGrammar) (lrAction, bool) {
+	if len(reduces) < 2 || ng == nil {
+		return lrAction{}, false
+	}
+	first := reduces[0]
+	if first.kind != lrReduce || first.prodIdx < 0 || first.prodIdx >= len(ng.Productions) {
+		return lrAction{}, false
+	}
+	base := &ng.Productions[first.prodIdx]
+	if base.Assoc != AssocLeft || len(base.RHS) == 0 {
+		return lrAction{}, false
+	}
+	best := first
+	uniqueLongest := true
+	for _, candidate := range reduces[1:] {
+		if candidate.kind != lrReduce || candidate.prodIdx < 0 || candidate.prodIdx >= len(ng.Productions) {
+			return lrAction{}, false
+		}
+		production := &ng.Productions[candidate.prodIdx]
+		if production.Prec != base.Prec || production.DynPrec != base.DynPrec || production.Assoc != AssocLeft || len(production.RHS) == 0 {
+			return lrAction{}, false
+		}
+		bestProduction := &ng.Productions[best.prodIdx]
+		if len(production.RHS) > len(bestProduction.RHS) {
+			best = candidate
+			uniqueLongest = true
+		} else if len(production.RHS) == len(bestProduction.RHS) {
+			uniqueLongest = false
+		}
+	}
+	if !uniqueLongest {
+		return lrAction{}, false
+	}
+	bestRHS := ng.Productions[best.prodIdx].RHS
+	for _, candidate := range reduces {
+		if candidate.prodIdx == best.prodIdx {
+			continue
+		}
+		candidateRHS := ng.Productions[candidate.prodIdx].RHS
+		if len(candidateRHS) >= len(bestRHS) || !rhsHasPrefix(bestRHS, candidateRHS) {
+			return lrAction{}, false
+		}
+	}
+	return best, true
 }
 
 func shiftActionMatchesReduceLHSFamily(shift lrAction, reduceLHS int, ng *NormalizedGrammar, cache *conflictResolutionCache) bool {
@@ -4139,6 +4548,12 @@ func preferredRightAssocFinalOperandContinuationShift(lookaheadSym int, shifts, 
 	if reduceProd.Assoc != AssocRight || len(reduceProd.RHS) == 0 {
 		return lrAction{}, false
 	}
+	if !symbolIsPostfixOpener(lookaheadSym, ng) {
+		shiftMeta := shiftMetadataForReduce(shift, reduceProd.LHS, ng, cache)
+		if reduceProd.Prec > shiftMeta.prec {
+			return lrAction{}, false
+		}
+	}
 	targets := shiftContinuationTargets(shift, len(ng.Symbols))
 	if len(targets) == 0 {
 		return lrAction{}, false
@@ -4349,6 +4764,12 @@ func repeatElementReduceActions(lookaheadSym int, actions, shifts, reduces []lrA
 			return nil, false
 		}
 		return actions, true
+	}
+	// A declared ambiguity may continue a different construct instead of the
+	// adjacent repeat. Let the ordinary conflict rules resolve precedence and
+	// retain that branch rather than closing the repeat unconditionally.
+	if shiftReduceInConflictGroup(shifts, reduces, ng, cache) {
+		return nil, false
 	}
 	return []lrAction{reduce}, true
 }
@@ -5090,6 +5511,12 @@ func visibleLoweredRepeatBodyContinuationActions(lookaheadSym int, actions, shif
 		repeatSym := candidate.RHS[len(prefix)]
 		if isStructurallyGeneratedRepeatHelper(repeatSym, ng, cache) &&
 			repeatHelperCanBeginSequence(repeatSym, unit, ng, cache) {
+			// Apply the visible production's right associativity after proving that
+			// the shift continues its lowered repeat.
+			shiftMeta := shiftMetadataForReduce(shift, prod.LHS, ng, cache)
+			if prod.Assoc == AssocRight && shiftMeta.prec == prod.Prec {
+				return []lrAction{shift}, true
+			}
 			return actions, true
 		}
 	}
@@ -5286,13 +5713,20 @@ func preferredAdvancedShiftPrecedence(shifts, reduces []lrAction, ng *Normalized
 	if reduce.prodIdx < 0 || reduce.prodIdx >= len(ng.Productions) {
 		return nil, false
 	}
+	reduceProd := ng.Productions[reduce.prodIdx]
+	if reduceProd.PrecIsNamed {
+		return nil, false
+	}
 	contributors := shifts[0].conflictContributors
 	if len(contributors) == 0 {
 		return nil, false
 	}
-	reducePrec := ng.Productions[reduce.prodIdx].Prec
+	reducePrec := reduceProd.Prec
 	direction := 0
 	for _, contributor := range contributors {
+		if contributor.precIsNamed {
+			return nil, false
+		}
 		cmp := 0
 		if contributor.prec < reducePrec {
 			cmp = -1
@@ -5314,6 +5748,270 @@ func preferredAdvancedShiftPrecedence(shifts, reduces []lrAction, ng *Normalized
 		return []lrAction{shifts[0]}, true
 	}
 	return nil, false
+}
+
+// spliceGapAdvancedPrecedence decides a conflict of one shift and one reduce
+// in which an item at an inline splice gap takes part
+// (lrShiftContributor.spliceGap), by the rule that tree-sitter applies to the
+// advanced items (internal/tablebuild/conflict.go, shiftIsLess, shiftIsEqual,
+// shiftIsMore). Each item is compared by compareAdvancedItemWithReduce; an
+// item at a gap is compared without a precedence, and where the production
+// stands for two items (spliceGapMixed) both are compared:
+//
+//   - An item above the reduce and none below: shift.
+//   - An item below the reduce and none above: reduce. If another item ties
+//     the reduce and the reduce is right-associative: shift.
+//   - Every item ties: a left-associative reduce wins, a right-associative
+//     one loses, and a reduce without associativity gets no answer.
+//   - An item above and an item below: no answer.
+//
+// Tree-sitter reports an unresolved conflict where this gives no answer.
+//
+// The numbers that the rest of resolveActionConflict compares do not know
+// the gap: the item has the precedence of its production there, as it had
+// before gaps were recorded. That is why this rule is asked first, through
+// spliceGapConflictPreference, which passes on only a shift answer.
+func spliceGapAdvancedPrecedence(shift, reduce lrAction, reduceProd *Production, ng *NormalizedGrammar) ([]lrAction, bool) {
+	lower, higher, equal := false, false, false
+	compare := func(item lrShiftContributor) {
+		switch compareAdvancedItemWithReduce(ng, item, reduceProd) {
+		case -1:
+			lower = true
+		case 1:
+			higher = true
+		default:
+			equal = true
+		}
+	}
+	for _, contributor := range shift.conflictContributors {
+		if !contributor.spliceGap {
+			compare(contributor)
+			continue
+		}
+		compare(lrShiftContributor{lhsSym: contributor.lhsSym})
+		if contributor.spliceGapMixed {
+			compare(contributor)
+		}
+	}
+	switch {
+	case lower && higher:
+		return nil, false
+	case higher:
+		return []lrAction{shift}, true
+	case lower:
+		if equal && reduceProd.Assoc == AssocRight {
+			return []lrAction{shift}, true
+		}
+		return []lrAction{reduce}, true
+	}
+	switch reduceProd.Assoc {
+	case AssocLeft:
+		return []lrAction{reduce}, true
+	case AssocRight:
+		return []lrAction{shift}, true
+	}
+	return nil, false
+}
+
+// compareAdvancedItemWithReduce is tree-sitter's comparison of the precedence
+// of an advanced item with that of a reduce
+// (internal/tablebuild/conflict.go comparePrecedence; build_parse_table.rs
+// compare_precedence), on the default builder's data. It returns -1, 0 or 1
+// when the item is below, level with or above the reduce.
+//
+// Two precedences that are not named compare as numbers when one of them is
+// not zero. Every other pair is ordered only by the grammar's precedence
+// lists: an entry that is a name stands for the side with that named
+// precedence, an entry that is a rule stands for the side whose production
+// belongs to that rule, and in the first list that holds an entry of each
+// side the earlier entry is the higher one. An entry that stands for both
+// sides counts for the item, as in tree-sitter.
+//
+// Normalization turns a named precedence into a number
+// (lowerRuleForLegacyNormalize); namedPrecedenceNames gives the name back. A
+// name that no list declares keeps the number 0 there, which is also the
+// number of the last declared name, so it compares as that name.
+// Tree-sitter rejects a grammar that uses an undeclared name.
+func compareAdvancedItemWithReduce(ng *NormalizedGrammar, item lrShiftContributor, reduceProd *Production) int {
+	if !item.precIsNamed && !reduceProd.PrecIsNamed && (item.prec != 0 || reduceProd.Prec != 0) {
+		switch {
+		case item.prec < reduceProd.Prec:
+			return -1
+		case item.prec > reduceProd.Prec:
+			return 1
+		}
+		return 0
+	}
+	if ng == nil || len(ng.precedenceOrderings) == 0 {
+		return 0
+	}
+	sideName := func(named bool, prec int) string {
+		if !named {
+			return ""
+		}
+		return ng.namedPrecedenceNames[prec]
+	}
+	itemName := sideName(item.precIsNamed, item.prec)
+	reduceName := sideName(reduceProd.PrecIsNamed, reduceProd.Prec)
+	entryMatches := func(entry PrecEntry, precName string, lhs int) bool {
+		if !entry.IsSymbol {
+			return precName != "" && precName == entry.Name
+		}
+		return lhs >= 0 && lhs < len(ng.Symbols) && ng.Symbols[lhs].Name == entry.Name
+	}
+	for _, list := range ng.precedenceOrderings {
+		sawItem, sawReduce := false, false
+		for _, entry := range list {
+			if entryMatches(entry, itemName, item.lhsSym) {
+				sawItem = true
+				if sawReduce {
+					return -1
+				}
+			} else if entryMatches(entry, reduceName, reduceProd.LHS) {
+				sawReduce = true
+				if sawItem {
+					return 1
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// spliceGapConflictPreference keeps the shift of a conflict of one shift and
+// one reduce in which an item at an inline splice gap takes part, when
+// spliceGapAdvancedPrecedence says that tree-sitter keeps it. The resolver
+// asks it before each place where it would compare one number per shift,
+// with another number or with an entry of the precedence lists: there the
+// item at the gap still has the precedence of its production, and a reduce
+// can win that tree-sitter does not choose.
+//
+// It gives no answer, and the conflict resolves as it did before gaps were
+// recorded, in every other case:
+//
+//   - The rule says reduce, or has no answer. A reduce answer is not passed
+//     on because this builder merges states that tree-sitter keeps apart
+//     (buildItemSets, completionFrontierItem): the reduce of a merged state
+//     carries the lookaheads of every context, so a reduce that is right
+//     where tree-sitter has the conflict drops a valid parse in a context
+//     where tree-sitter has none. Keeping the shift is right in every
+//     context: where the reduce is real, tree-sitter's rule keeps the
+//     shift, and where it is not, the shift is the only action.
+//   - A production in the conflict is not one whose precedence this builder
+//     and tree-sitter compute alike (Production.precPlain), or its number is
+//     not the one at the conflict (advancedPrecedenceAppliesAtConflict).
+//   - No item at a gap takes part, or the lookahead has more than one shift
+//     or reduce. resolveActionConflict also does not ask when the lookahead
+//     had more than one reduce before it filtered reduces (gapPreference).
+//
+// The reduce preference for conflicts without such an item also requires that
+// no rule of the shift outranks the reduce in the precedence lists
+// (advancedShiftOutranksReduceInPrecedenceOrder). That check is not made
+// here: compareAdvancedItemWithReduce already reads the lists for each item,
+// and the check also reads the rules of items with the dot at zero, which
+// tree-sitter does not compare.
+func spliceGapConflictPreference(shifts, reduces []lrAction, ng *NormalizedGrammar) ([]lrAction, bool) {
+	if len(shifts) != 1 || len(reduces) != 1 || ng == nil || !shiftHasSpliceGapContributor(shifts[0]) {
+		return nil, false
+	}
+	reduce := reduces[0]
+	if reduce.prodIdx < 0 || reduce.prodIdx >= len(ng.Productions) {
+		return nil, false
+	}
+	if !advancedPrecedenceAppliesAtConflict(shifts, reduces, ng) {
+		return nil, false
+	}
+	reduceProd := &ng.Productions[reduce.prodIdx]
+	if !reduceProd.precPlain {
+		return nil, false
+	}
+	for _, contributor := range shifts[0].conflictContributors {
+		if !contributor.precPlain {
+			return nil, false
+		}
+	}
+	preferred, ok := spliceGapAdvancedPrecedence(shifts[0], reduce, reduceProd, ng)
+	if !ok || len(preferred) != 1 || preferred[0].kind != lrShift {
+		return nil, false
+	}
+	return preferred, true
+}
+
+// isExternalSymbol reports whether sym is a token of the external scanner.
+func (ng *NormalizedGrammar) isExternalSymbol(sym int) bool {
+	if ng == nil {
+		return false
+	}
+	for _, external := range ng.ExternalSymbols {
+		if external == sym {
+			return true
+		}
+	}
+	return false
+}
+
+func shiftHasSpliceGapContributor(shift lrAction) bool {
+	for _, contributor := range shift.conflictContributors {
+		if contributor.spliceGap {
+			return true
+		}
+	}
+	return false
+}
+
+// advancedPrecedenceAppliesAtConflict reports whether the precedences that
+// preferredAdvancedShiftPrecedence compares are the ones tree-sitter compares
+// for this conflict: the precedence of each advanced item at its dot and the
+// precedence of the completed reduce production
+// (internal/tablebuild/conflict.go:328, item.go precedence). A production
+// whose precedence comes from an inline wrapper (Production.PrecInline) has
+// one scalar for all of its steps, so neither value is known for it. A
+// wrapper to the right of the dot must not lower the advanced item. An empty
+// production has no step, so tree-sitter gives its reduce no precedence; a
+// non-zero scalar on one is copied from a wrapper or from a sibling
+// alternative (flattenRule2) and is not compared here either.
+func advancedPrecedenceAppliesAtConflict(shifts, reduces []lrAction, ng *NormalizedGrammar) bool {
+	if len(shifts) != 1 || len(reduces) != 1 || ng == nil {
+		return false
+	}
+	reduce := reduces[0]
+	if reduce.prodIdx < 0 || reduce.prodIdx >= len(ng.Productions) {
+		return false
+	}
+	reduceProd := &ng.Productions[reduce.prodIdx]
+	if reduceProd.PrecInline || (len(reduceProd.RHS) == 0 && reduceProd.Prec != 0) {
+		return false
+	}
+	for _, contributor := range shifts[0].conflictContributors {
+		if contributor.precInline {
+			return false
+		}
+	}
+	return true
+}
+
+func advancedShiftOutranksReduceInPrecedenceOrder(shift lrAction, reduceLHS, reducePrec int, ng *NormalizedGrammar) bool {
+	if ng == nil || ng.PrecedenceOrder == nil {
+		return false
+	}
+	if reducePrec > 0 {
+		for _, contributor := range shift.conflictContributors {
+			if contributor.prec == 0 && contributor.lhsSym >= 0 && contributor.lhsSym < len(ng.Symbols) {
+				if ng.PrecedenceOrder.resolveSymbolVsNamedPrec(ng.Symbols[contributor.lhsSym].Name, reducePrec) > 0 {
+					return true
+				}
+			}
+		}
+		if resolveShiftLHSVsNamedPrec(shift, reducePrec, ng) > 0 {
+			return true
+		}
+	}
+	if reducePrec == 0 && reduceLHS >= 0 && reduceLHS < len(ng.Symbols) {
+		if resolveShiftLHSVsReduceLHSPrecedence(shift, reduceLHS, ng) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func reduceMetadataForShiftConflict(reduce lrAction, shift lrAction, ng *NormalizedGrammar, cache *conflictResolutionCache) lrConflictMetadata {
@@ -6721,6 +7419,44 @@ func hasDistinctVisibleReduceFamilies(reduces []lrAction, ng *NormalizedGrammar)
 }
 
 func compareReduceConflictRank(a, b lrAction, ng *NormalizedGrammar) int {
+	if cmp := compareReduceStaticPrecedence(a, b, ng); cmp != 0 {
+		return cmp
+	}
+	aProd := &ng.Productions[a.prodIdx]
+	bProd := &ng.Productions[b.prodIdx]
+	if aProd.DynPrec != bProd.DynPrec {
+		if aProd.DynPrec > bProd.DynPrec {
+			return 1
+		}
+		return -1
+	}
+	aExplicit := aProd.HasExplicitPrec || aProd.Assoc != AssocNone
+	bExplicit := bProd.HasExplicitPrec || bProd.Assoc != AssocNone
+	if aExplicit != bExplicit {
+		if aExplicit {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+func compareReduceStaticPrecedence(a, b lrAction, ng *NormalizedGrammar) int {
+	aProd := &ng.Productions[a.prodIdx]
+	bProd := &ng.Productions[b.prodIdx]
+	if cmp := compareReduceGrammarPrecedence(a, b, ng); cmp != 0 {
+		return cmp
+	}
+	if aProd.Prec != bProd.Prec {
+		if aProd.Prec > bProd.Prec {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+func compareReduceGrammarPrecedence(a, b lrAction, ng *NormalizedGrammar) int {
 	aProd := &ng.Productions[a.prodIdx]
 	bProd := &ng.Productions[b.prodIdx]
 	if ng.PrecedenceOrder != nil {
@@ -6744,26 +7480,6 @@ func compareReduceConflictRank(a, b lrAction, ng *NormalizedGrammar) int {
 				return cmp
 			}
 		}
-	}
-	if aProd.Prec != bProd.Prec {
-		if aProd.Prec > bProd.Prec {
-			return 1
-		}
-		return -1
-	}
-	if aProd.DynPrec != bProd.DynPrec {
-		if aProd.DynPrec > bProd.DynPrec {
-			return 1
-		}
-		return -1
-	}
-	aExplicit := aProd.HasExplicitPrec || aProd.Assoc != AssocNone
-	bExplicit := bProd.HasExplicitPrec || bProd.Assoc != AssocNone
-	if aExplicit != bExplicit {
-		if aExplicit {
-			return 1
-		}
-		return -1
 	}
 	return 0
 }

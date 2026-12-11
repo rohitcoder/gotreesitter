@@ -86,15 +86,13 @@ func TestJSONGenerateLanguage(t *testing.T) {
 	}
 }
 
-func TestGenerateLanguageCertifiesCRecoveryCostCompetitionByGenericSurface(t *testing.T) {
+func TestGenerateLanguageExternalLexStatesValid(t *testing.T) {
 	tests := []struct {
-		name           string
-		grammar        *Grammar
-		wantDefaultOn  bool
-		wantParserGate bool
+		name    string
+		grammar *Grammar
 	}{
-		{name: "json", grammar: JSONGrammar(), wantDefaultOn: true, wantParserGate: true},
-		{name: "external", grammar: ExtScannerGrammar(), wantDefaultOn: false, wantParserGate: false},
+		{name: "json", grammar: JSONGrammar()},
+		{name: "external", grammar: ExtScannerGrammar()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -105,18 +103,9 @@ func TestGenerateLanguageCertifiesCRecoveryCostCompetitionByGenericSurface(t *te
 			if !lang.GeneratedByGrammargen {
 				t.Fatal("GeneratedByGrammargen = false")
 			}
-			if !lang.CRecoveryCostCompetitionCapable {
-				t.Fatal("CRecoveryCostCompetitionCapable = false")
-			}
-			if got := lang.CRecoveryCostCompetitionEnabledByDefault; got != tt.wantDefaultOn {
-				t.Fatalf("CRecoveryCostCompetitionEnabledByDefault = %v, want %v", got, tt.wantDefaultOn)
-			}
-			if got := parserCRecoveryEnabledForTest(gotreesitter.NewParser(lang)); got != tt.wantParserGate {
-				t.Fatalf("parser C recovery gate = %v, want %v", got, tt.wantParserGate)
-			}
 			if len(lang.ExternalSymbols) > 0 {
 				if len(lang.ExternalLexStates) == 0 {
-					t.Fatal("external generated language was certified without ExternalLexStates")
+					t.Fatal("external generated language was built without ExternalLexStates")
 				}
 				for state := 0; state < int(lang.StateCount) && state < len(lang.LexModes); state++ {
 					if int(lang.LexModes[state].ExternalLexState) >= len(lang.ExternalLexStates) {
@@ -2125,91 +2114,6 @@ func TestGenerateHighlightQueryCalc(t *testing.T) {
 	if !strings.Contains(query, "@operator") {
 		t.Error("expected @operator captures")
 	}
-}
-
-// ============================================================
-// Grammar Diffing
-// ============================================================
-
-func TestDiffGrammars(t *testing.T) {
-	t.Run("identical grammars", func(t *testing.T) {
-		g := JSONGrammar()
-		diff := DiffGrammars(g, g)
-		if diff.HasChanges() {
-			t.Errorf("expected no changes, got: %s", diff.String())
-		}
-	})
-
-	t.Run("added rule", func(t *testing.T) {
-		old := NewGrammar("test")
-		old.Define("start", Str("hello"))
-
-		new_ := NewGrammar("test")
-		new_.Define("start", Str("hello"))
-		new_.Define("extra", Str("world"))
-
-		diff := DiffGrammars(old, new_)
-		if len(diff.AddedRules) != 1 || diff.AddedRules[0] != "extra" {
-			t.Errorf("expected added rule 'extra', got: %v", diff.AddedRules)
-		}
-		t.Logf("diff:\n%s", diff.String())
-	})
-
-	t.Run("removed rule", func(t *testing.T) {
-		old := NewGrammar("test")
-		old.Define("start", Str("hello"))
-		old.Define("removed", Str("bye"))
-
-		new_ := NewGrammar("test")
-		new_.Define("start", Str("hello"))
-
-		diff := DiffGrammars(old, new_)
-		if len(diff.RemovedRules) != 1 || diff.RemovedRules[0] != "removed" {
-			t.Errorf("expected removed rule 'removed', got: %v", diff.RemovedRules)
-		}
-	})
-
-	t.Run("modified rule", func(t *testing.T) {
-		old := NewGrammar("test")
-		old.Define("start", Str("hello"))
-
-		new_ := NewGrammar("test")
-		new_.Define("start", Str("world"))
-
-		diff := DiffGrammars(old, new_)
-		if len(diff.ModifiedRules) != 1 || diff.ModifiedRules[0] != "start" {
-			t.Errorf("expected modified rule 'start', got: %v", diff.ModifiedRules)
-		}
-	})
-
-	t.Run("extras changed", func(t *testing.T) {
-		old := NewGrammar("test")
-		old.Define("start", Str("x"))
-		old.SetExtras(Pat(`\s`))
-
-		new_ := NewGrammar("test")
-		new_.Define("start", Str("x"))
-		new_.SetExtras(Pat(`\s`), Pat(`//[^\n]*`))
-
-		diff := DiffGrammars(old, new_)
-		if !diff.ExtrasChanged {
-			t.Error("expected extras to be marked as changed")
-		}
-	})
-
-	t.Run("extend produces diff", func(t *testing.T) {
-		base := CalcGrammar()
-		extended := ExtendGrammar("calc_ext", base, func(g *Grammar) {
-			g.Define("modulo", PrecLeft(2, Seq(
-				Sym("expression"), Str("%"), Sym("expression"),
-			)))
-		})
-		diff := DiffGrammars(base, extended)
-		if len(diff.AddedRules) == 0 {
-			t.Error("expected added rules from extension")
-		}
-		t.Logf("diff:\n%s", diff.String())
-	})
 }
 
 // ============================================================

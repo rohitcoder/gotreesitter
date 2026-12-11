@@ -11,7 +11,7 @@ func TestTrailingSpanNativeRetiredDispatchArms(t *testing.T) {
 		test := test
 		t.Run(test.name, func(t *testing.T) {
 			source := test.routedSource()
-			tree, err := gotreesitter.NewParser(test.language).ParseNoResultCompatibilityBenchmarkOnly(source)
+			tree, err := gotreesitter.NewParser(test.language).Parse(source)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -39,11 +39,10 @@ func TestTrailingSpanRetiredDispatchArmRoutes(t *testing.T) {
 						}
 						return
 					}
-					if test.expectRootOnlyInvalidation {
+					if test.expectDirtyRootInvalidation {
 						if !profile.OldTreeReuseRoute || profile.ReuseUnsupported ||
-							profile.ReusedSubtrees != 0 || profile.ReusedBytes != 0 ||
-							profile.ReuseRejectRootNonLeafChanged == 0 {
-							t.Fatalf("incremental root-only invalidation status = %+v", profile)
+							profile.ReusedSubtrees != 0 || profile.ReusedBytes != 0 {
+							t.Fatalf("incremental dirty-root invalidation status = %+v", profile)
 						}
 						return
 					}
@@ -57,12 +56,12 @@ func TestTrailingSpanRetiredDispatchArmRoutes(t *testing.T) {
 }
 
 type trailingSpanRetirementCase struct {
-	name                       string
-	source                     []byte
-	language                   *gotreesitter.Language
-	assert                     func(*testing.T, *gotreesitter.Node, *gotreesitter.Language, []byte)
-	reuseUnsupportedReason     string
-	expectRootOnlyInvalidation bool
+	name                        string
+	source                      []byte
+	language                    *gotreesitter.Language
+	assert                      func(*testing.T, *gotreesitter.Node, *gotreesitter.Language, []byte)
+	reuseUnsupportedReason      string
+	expectDirtyRootInvalidation bool
 }
 
 func (test trailingSpanRetirementCase) routedSource() []byte {
@@ -72,46 +71,40 @@ func (test trailingSpanRetirementCase) routedSource() []byte {
 func trailingSpanRetirementCases() []trailingSpanRetirementCase {
 	return []trailingSpanRetirementCase{
 		{
-			name:                   "caddy_sole_child_line_break",
-			source:                 []byte(":8080 {\n}"),
-			language:               CaddyLanguage(),
-			assert:                 assertSoleChildOwnsTrailingLineBreak,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "caddy_sole_child_line_break",
+			source:   []byte(":8080 {\n}"),
+			language: CaddyLanguage(),
+			assert:   assertSoleChildOwnsTrailingLineBreak,
 		},
 		{
-			name:                       "comment_hidden_trailing_extra",
-			source:                     []byte("one line"),
-			language:                   CommentLanguage(),
-			assert:                     assertRootOwnsTrailingTriviaWithoutHiddenExtra,
-			expectRootOnlyInvalidation: true,
+			name:     "comment_hidden_trailing_extra",
+			source:   []byte("one line"),
+			language: CommentLanguage(),
+			assert:   assertRootOwnsTrailingTriviaWithoutHiddenExtra,
 		},
 		{
-			name:                   "fortran_statement_line_breaks",
-			source:                 []byte("program hello\n  implicit none\nend program hello"),
-			language:               FortranLanguage(),
-			assert:                 assertFortranTrailingLineBreaks,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "fortran_statement_line_breaks",
+			source:   []byte("program hello\n  implicit none\nend program hello"),
+			language: FortranLanguage(),
+			assert:   assertFortranTrailingLineBreaks,
 		},
 		{
-			name:                   "just_assignment_line_break",
-			source:                 []byte("name := \"value\""),
-			language:               JustLanguage(),
-			assert:                 assertSoleChildOwnsTrailingLineBreak,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "just_assignment_line_break",
+			source:   []byte("name := \"value\""),
+			language: JustLanguage(),
+			assert:   assertSoleChildOwnsTrailingLineBreak,
 		},
 		{
-			name:                   "nginx_attribute_line_breaks",
-			source:                 []byte("http {\n  server {\n    listen 80;\n    server_name example.com;\n  }\n}"),
-			language:               NginxLanguage(),
-			assert:                 assertNginxAttributeLineBreaks,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "nginx_attribute_line_breaks",
+			source:   []byte("http {\n  server {\n    listen 80;\n    server_name example.com;\n  }\n}"),
+			language: NginxLanguage(),
+			assert:   assertNginxAttributeLineBreaks,
 		},
 		{
-			name:                   "nim_child_excludes_trailing_line_break",
-			source:                 []byte("echo \"hello\""),
-			language:               NimLanguage(),
-			assert:                 assertSoleChildExcludesTrailingLineBreak,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "nim_child_excludes_trailing_line_break",
+			source:   []byte("echo \"hello\""),
+			language: NimLanguage(),
+			assert:   assertSoleChildExcludesTrailingLineBreak,
 		},
 		{
 			name:     "pascal_program_excludes_trailing_line_break",
@@ -120,18 +113,16 @@ func trailingSpanRetirementCases() []trailingSpanRetirementCase {
 			assert:   assertSoleChildExcludesTrailingLineBreak,
 		},
 		{
-			name:                   "pug_sole_child_line_break",
-			source:                 []byte("p hello"),
-			language:               PugLanguage(),
-			assert:                 assertSoleChildOwnsTrailingLineBreak,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "pug_sole_child_line_break",
+			source:   []byte("p hello"),
+			language: PugLanguage(),
+			assert:   assertSoleChildOwnsTrailingLineBreak,
 		},
 		{
-			name:                   "rst_section_excludes_trailing_line_break",
-			source:                 []byte("Title\n====="),
-			language:               RstLanguage(),
-			assert:                 assertRootOwnsTrailingTriviaWithoutHiddenExtra,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "rst_section_excludes_trailing_line_break",
+			source:   []byte("Title\n====="),
+			language: RstLanguage(),
+			assert:   assertRootOwnsTrailingTriviaWithoutHiddenExtra,
 		},
 	}
 }

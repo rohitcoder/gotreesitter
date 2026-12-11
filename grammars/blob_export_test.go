@@ -63,62 +63,6 @@ func TestLoadLanguageAttachesExternalScannerSupport(t *testing.T) {
 	if len(lang.ExternalLexStates) == 0 {
 		t.Fatal("LoadLanguage(python) did not attach external lex states")
 	}
-	if got := lang.ExternalScannerFullParseRetryPolicy; got != gotreesitter.ExternalScannerFullParseRetrySkipRepeat {
-		t.Fatalf("LoadLanguage(python) retry policy = %d, want certified skip-repeat policy", got)
-	}
-}
-
-func TestLoadLanguageAttachesCertifiedJavaRetryProfile(t *testing.T) {
-	blob := BlobByName("java")
-	if len(blob) == 0 {
-		t.Fatal("expected java blob")
-	}
-	lang, err := LoadLanguage("java", blob)
-	if err != nil {
-		t.Fatalf("LoadLanguage(java) error = %v", err)
-	}
-	want := gotreesitter.FullParseAcceptedErrorRetryProfile{
-		MinSourceBytes:      64 * 1024,
-		InitialStackCeiling: 14,
-	}
-	if got := lang.FullParseAcceptedErrorRetryProfile; got != want {
-		t.Fatalf("LoadLanguage(java) retry profile = %+v, want %+v", got, want)
-	}
-}
-
-func TestLoadLanguageAttachesCertifiedJavaScriptForestAllowance(t *testing.T) {
-	blob := BlobByName("javascript")
-	if len(blob) == 0 {
-		t.Fatal("expected javascript blob")
-	}
-	lang, err := LoadLanguage("javascript", blob)
-	if err != nil {
-		t.Fatalf("LoadLanguage(javascript) error = %v", err)
-	}
-	if got, want := lang.AutomaticForestMemoryAllowanceBytes, int64(128<<20); got != want {
-		t.Fatalf("LoadLanguage(javascript) automatic forest allowance = %d, want %d", got, want)
-	}
-}
-
-func TestJavaScriptForestAllowanceRequiresExactBuiltinBlobIdentity(t *testing.T) {
-	wrongSHA := [32]byte{1}
-	wrongIdentity := &gotreesitter.Language{Name: "javascript"}
-	if attachBuiltinLanguageRuntimeProfile("javascript", wrongSHA, wrongIdentity) {
-		t.Fatal("wrong blob identity unexpectedly attached a runtime profile")
-	}
-	if got := wrongIdentity.AutomaticForestMemoryAllowanceBytes; got != 0 {
-		t.Fatalf("wrong-identity allowance = %d, want zero", got)
-	}
-
-	blob := BlobByName("javascript")
-	custom, err := gotreesitter.LoadLanguage(blob)
-	if err != nil {
-		t.Fatalf("decode caller-owned javascript blob: %v", err)
-	}
-	custom.WantsForest = true
-	if got := custom.AutomaticForestMemoryAllowanceBytes; got != 0 {
-		t.Fatalf("caller-owned WantsForest allowance = %d, want zero/full-budget behavior", got)
-	}
 }
 
 func TestLoadLanguageAcceptsAliases(t *testing.T) {
@@ -158,6 +102,62 @@ func TestLuaBlobCarriesNonTerminalAliasMap(t *testing.T) {
 		}
 		if sym >= len(lang.NonTerminalAliasMap) || len(lang.NonTerminalAliasMap[sym]) == 0 {
 			t.Fatalf("lua alias map row for %q is missing or empty", name)
+		}
+	}
+}
+
+func TestTealBlobPreservesAliasedStringContentWrappers(t *testing.T) {
+	lang, err := gotreesitter.LoadLanguage(BlobByName("teal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"_short_string_content_repeat1", "_long_string_content_repeat1"} {
+		sym := -1
+		for i, got := range lang.SymbolNames {
+			if got == name {
+				sym = i
+				break
+			}
+		}
+		if sym < 0 || sym >= len(lang.NonTerminalAliasMap) {
+			t.Fatalf("missing alias map for %q", name)
+		}
+		aliases := lang.NonTerminalAliasMap[sym]
+		if len(aliases) != 2 || aliases[0] != gotreesitter.Symbol(sym) || lang.SymbolNames[aliases[1]] != "string_content" {
+			t.Fatalf("alias map for %q = %v, want self and string_content", name, aliases)
+		}
+	}
+}
+
+func TestOrgBlobPreservesAliasedExpressionWrappers(t *testing.T) {
+	lang, err := gotreesitter.LoadLanguage(BlobByName("org"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string][]string{
+		"_expr_line":      {"_expr_line", "value", "contents"},
+		"_multiline_text": {"_multiline_text", "description"},
+		"_immediate_expr": {"_immediate_expr", "expr"},
+		"_noc_expr":       {"_noc_expr", "tag", "expr"},
+	} {
+		sym := -1
+		for i, got := range lang.SymbolNames {
+			if got == name {
+				sym = i
+				break
+			}
+		}
+		if sym < 0 || sym >= len(lang.NonTerminalAliasMap) {
+			t.Fatalf("missing alias map for %q", name)
+		}
+		aliases := lang.NonTerminalAliasMap[sym]
+		if len(aliases) != len(want) {
+			t.Fatalf("alias map for %q = %v, want %v", name, aliases, want)
+		}
+		for i, alias := range aliases {
+			if got := lang.SymbolNames[alias]; got != want[i] {
+				t.Fatalf("alias map for %q at %d = %q, want %q", name, i, got, want[i])
+			}
 		}
 	}
 }

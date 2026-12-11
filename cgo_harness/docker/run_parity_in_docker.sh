@@ -2,7 +2,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./ownership_fixup.sh
+source "$SCRIPT_DIR/ownership_fixup.sh"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+WORKTREE_PATH_GUARD="$SCRIPT_DIR/../../scripts/validate_worktree_path.sh"
 OUT_ROOT="$REPO_ROOT/harness_out/docker"
 LABEL=""
 
@@ -22,13 +25,18 @@ GOMEMLIMIT_VALUE="${GOMEMLIMIT:-6GiB}"
 GOFLAGS_VALUE="${GOFLAGS:--p=1}"
 TEST_PARALLEL="1"
 TEST_TIMEOUT="20m"
+WALL_TIMEOUT=""
 PARITY_PARALLEL="0"
 C_REF_BUILD_JOBS="1"
 C_REF_BUILD_JOBS_SET="0"
+BUILD_ONLY=0
 PARITY_RUN='^TestParityFreshParse$|^TestParityIncrementalParse$|^TestParityHasNoErrors$|^TestParityIssue3Repros$|^TestParityGLRCanaryGo$|^TestParityGLRCanarySet$|^TestParityGLRCapPressureTopLanguages$|^TestParityHighlight$'
 STRICT_SCALA=0
 BUILD_IMAGE=1
 EXTRA_MOUNTS=()
+SKIP_CHOWN="${GTS_DOCKER_SKIP_CHOWN:-0}"
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
 
 # Ring-matrix scope: the top-50 value languages by default. The parser must
 # match tree-sitter C across this set for any parser-core change to merge.
@@ -60,14 +68,29 @@ Options:
   --goflags <value>      GOFLAGS inside container (default: -p=1)
   --test-parallel <n>    go test -parallel value (default: 1)
   --timeout <duration>   go test -timeout value (default: 20m)
+  --wall-timeout <duration>
+                         Stop the container after this wall time. Empty = no limit.
   --parity-parallel <n>  Enable GTS_PARITY_PARALLEL=1 and set -parallel n.
                          This is intentionally container-only.
   --c-ref-build-jobs <n> Concurrent C-reference parser builds (default: 1)
   --run <regex>          go test -run regex for default parity command
   --strict-scala         Also run strict Scala real-world parity probe
   --no-build             Skip docker build step
+  --build-only           Build (or retry-build) the image, then exit. Runs
+                         no container. Use this once per CI job that calls
+                         this script more than once, then pass --no-build
+                         on the later invocations in that job.
   --mount <src:dst[:ro]> Add an extra bind mount. Use this for external
                          corpus workspaces needed by custom commands.
+  --no-chown             Skip the full-tree ownership pass over the workspace
+                         and the --mount folders. By default the script
+                         returns every root-owned file there to the host user
+                         after the run. With this flag it still returns the
+                         root-owned entries the run created in each read-write
+                         --mount folder, so a shared Go cache that a lane
+                         mounts stays usable by non-root builds. It leaves
+                         the workspace alone.
+                         GTS_DOCKER_SKIP_CHOWN=1 has the same effect.
   -h, --help             Show this help
 
 Ring-matrix scope (GTS_PARITY_MODE, default: top50):
@@ -84,12 +107,8 @@ Environment passthrough (if set):
     GOT_GLR_FORCE_CONFLICT_WIDTH, GOT_C_RECOVERY,
     GOT_FAITHFUL_CONDENSE
   Parity controls:
-    GTS_PARITY_MODE, GTS_PARITY_SKIP_LANGS, GTS_PARITY_C_REF_BUILD_CACHE
-  Wringer controls:
-    GTS_WRINGER_* documented by run_grammar_integrity_wringer.sh
-  Tier scan controls:
-    GTS_TIER_SCAN_* documented by run_tier_scan.sh and
-    run_tier_scan_parallel.sh
+    GTS_PARITY_MODE, GTS_PARITY_SKIP_LANGS, GTS_PARITY_C_REF_BUILD_CACHE,
+    GTS_PARITY_COMPARE_HAS_ERROR
 
 GTS_CORPUS_DIR is intentionally not passed through. When using --mount for an
 external corpus, set GTS_CORPUS_DIR in the custom command to the container path
@@ -157,6 +176,10 @@ while [[ $# -gt 0 ]]; do
       TEST_TIMEOUT="$2"
       shift 2
       ;;
+    --wall-timeout)
+      WALL_TIMEOUT="$2"
+      shift 2
+      ;;
     --parity-parallel)
       PARITY_PARALLEL="1"
       TEST_PARALLEL="$2"
@@ -182,6 +205,14 @@ while [[ $# -gt 0 ]]; do
       BUILD_IMAGE=0
       shift
       ;;
+    --no-chown)
+      SKIP_CHOWN=1
+      shift
+      ;;
+    --build-only)
+      BUILD_ONLY=1
+      shift
+      ;;
     --mount)
       EXTRA_MOUNTS+=("$2")
       shift 2
@@ -203,13 +234,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-REPO_ROOT="$(cd "$REPO_ROOT" && pwd)"
+if [[ ! -x "$WORKTREE_PATH_GUARD" ]]; then
+  echo "worktree path guard is not executable: $WORKTREE_PATH_GUARD" >&2
+  exit 2
+fi
+if ! REPO_ROOT="$("$WORKTREE_PATH_GUARD" "$REPO_ROOT")"; then
+  exit 2
+fi
 OUT_ROOT="${OUT_ROOT/#\~/$HOME}"
 if [[ ! -d "$REPO_ROOT" ]]; then
   echo "repo root does not exist: $REPO_ROOT" >&2
   exit 2
 fi
-mkdir -p "$OUT_ROOT"
+mkdir -p -- "$OUT_ROOT"
 
 require_positive_int() {
   local name="$1"
@@ -223,6 +260,11 @@ require_positive_int() {
 require_positive_int "--test-parallel" "$TEST_PARALLEL"
 require_positive_int "--c-ref-build-jobs" "$C_REF_BUILD_JOBS"
 require_positive_int "--pids" "$PIDS_LIMIT"
+
+if [[ "$BUILD_ONLY" == "1" && "$BUILD_IMAGE" == "0" ]]; then
+  echo "--build-only and --no-build are mutually exclusive" >&2
+  exit 2
+fi
 
 sanitize_label() {
   local in="$1"
@@ -239,8 +281,53 @@ if [[ -n "$LABEL" ]]; then
   LABEL_SLUG="$(sanitize_label "$LABEL")"
 fi
 
+# build_image_with_retry retries a docker build only when the failure output
+# matches a known transient-network class (registry auth/token fetch resets,
+# TLS handshake drops, DNS/metadata resolution timeouts, and rate-limit or
+# service-unavailable responses). Any other failure (bad Dockerfile, failed
+# RUN step, disk space) exits at once so it is not masked by a retry loop.
+BUILD_RETRY_MAX_ATTEMPTS=3
+BUILD_RETRY_BACKOFFS=(10 30)
+BUILD_NETWORK_FLAKE_PATTERN='connection reset|TLS handshake|failed to resolve source metadata|i/o timeout|\b503\b|\b429\b'
+
+build_image_with_retry() {
+  local attempt=1
+  local log
+  log="$(mktemp "${TMPDIR:-/tmp}/gotreesitter-docker-build.XXXXXX")"
+  while true; do
+    set +e
+    docker build -t "$IMAGE_TAG" "$SCRIPT_DIR" >"$log" 2>&1
+    local status=$?
+    set -e
+    cat "$log"
+    if [[ "$status" -eq 0 ]]; then
+      rm -f "$log"
+      return 0
+    fi
+    if [[ "$attempt" -ge "$BUILD_RETRY_MAX_ATTEMPTS" ]]; then
+      echo "docker build failed after $attempt attempt(s); giving up" >&2
+      rm -f "$log"
+      return "$status"
+    fi
+    if ! grep -Eiq "$BUILD_NETWORK_FLAKE_PATTERN" "$log"; then
+      echo "docker build failed with a non-network error; not retrying" >&2
+      rm -f "$log"
+      return "$status"
+    fi
+    local backoff="${BUILD_RETRY_BACKOFFS[$((attempt - 1))]}"
+    echo "docker build hit a transient network failure (attempt $attempt/$BUILD_RETRY_MAX_ATTEMPTS); retrying in ${backoff}s" >&2
+    sleep "$backoff"
+    attempt=$((attempt + 1))
+  done
+}
+
 if [[ "$BUILD_IMAGE" == "1" ]]; then
-  docker build -t "$IMAGE_TAG" "$SCRIPT_DIR"
+  build_image_with_retry
+fi
+
+if [[ "$BUILD_ONLY" == "1" ]]; then
+  echo "image built: $IMAGE_TAG"
+  exit 0
 fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -286,53 +373,7 @@ PASSTHROUGH_VARS=(
   GTS_PARITY_MODE
   GTS_PARITY_SKIP_LANGS
   GTS_PARITY_C_REF_BUILD_CACHE
-  GTS_WRINGER_N
-  GTS_WRINGER_ROUNDS
-  GTS_WRINGER_TIMEOUT
-  GTS_WRINGER_KILL_AFTER
-  GTS_WRINGER_HEARTBEAT
-  GTS_WRINGER_MODE
-  GTS_WRINGER_FULL
-  GTS_WRINGER_PROFILE
-  GTS_WRINGER_PLAN_ONLY
-  GTS_WRINGER_ASSERTS
-  GTS_WRINGER_REUSE_BASELINE
-  GTS_WRINGER_STAGES
-  GTS_WRINGER_VARIANT_SCOPE
-  GTS_WRINGER_VARIANTS
-  GTS_WRINGER_BASELINE_FRAMES
-  GTS_WRINGER_VARIANT_FRAMES
-  GTS_WRINGER_FIRSTDIFF_FRAMES
-  GTS_WRINGER_FRAMES
-  GTS_WRINGER_CLEAR_FRAMES
-  GTS_WRINGER_MAX_SUSPICIOUS
-  GTS_WRINGER_MAX_DIAG_FILES
-  GTS_WRINGER_DIAG_TIMEOUT
-  GTS_WRINGER_GLR_TRACE
-  GTS_WRINGER_DEBUG_DFA
-  GTS_WRINGER_PARSE_PROGRESS
-  GTS_WRINGER_PARSE_PROGRESS_INTERVAL_MS
-  GTS_WRINGER_PARALLELISM
-  GTS_WRINGER_PARALLEL_DRY_RUN
-  GTS_WRINGER_START_AFTER
-  GTS_WRINGER_LIMIT
-  GTS_WRINGER_ALL_FILES
-  GTS_TIER_SCAN_N
-  GTS_TIER_SCAN_ROUNDS
-  GTS_TIER_SCAN_TIMEOUT
-  GTS_TIER_SCAN_KILL_AFTER
-  GTS_TIER_SCAN_PLAN_ONLY
-  GTS_TIER_SCAN_LANGS
-  GTS_TIER_SCAN_START_AFTER
-  GTS_TIER_SCAN_LIMIT
-  GTS_TIER_SCAN_ALL_FILES
-  GTS_TIER_SCAN_HEARTBEAT
-  GTS_TIER_SCAN_ISOLATE_FILES
-  GTS_TIER_SCAN_FRAMES
-  GTS_TIER_SCAN_SKIP_TIER_PUBLISH
-  GTS_TIER_SCAN_PARALLELISM
-  GTS_TIER_SCAN_SHARDS
-  GTS_TIER_SCAN_PARALLEL_DRY_RUN
+  GTS_PARITY_COMPARE_HAS_ERROR
 )
 for var in "${PASSTHROUGH_VARS[@]}"; do
   if [[ -n "${!var:-}" ]]; then
@@ -364,8 +405,14 @@ fi
 
 RUN_START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RUN_START_NS="$(date +%s%N)"
+# Marks the start of the run for the ownership repair of --no-chown mode.
+OWNERSHIP_STAMP="$OUT_DIR/.ownership-stamp"
+gts_fixup_stamp "$OWNERSHIP_STAMP"
 
 EXTRA_MOUNT_ARGS=()
+# The read-write --mount folders, for the ownership repair after the run.
+EXTRA_RW_MOUNT_ARGS=()
+EXTRA_RW_PATHS=()
 for spec in "${EXTRA_MOUNTS[@]}"; do
   IFS=':' read -r mount_src mount_dst mount_mode extra <<< "$spec"
   if [[ -z "${mount_src:-}" || -z "${mount_dst:-}" || -n "${extra:-}" ]]; then
@@ -385,7 +432,10 @@ for spec in "${EXTRA_MOUNTS[@]}"; do
   mount_arg="type=bind,src=$mount_src,dst=$mount_dst"
   case "${mount_mode:-rw}" in
     ro|readonly) mount_arg="$mount_arg,readonly" ;;
-    rw|"") ;;
+    rw|"")
+      EXTRA_RW_MOUNT_ARGS+=(--mount "$mount_arg")
+      EXTRA_RW_PATHS+=("$mount_dst")
+      ;;
     *)
       echo "invalid --mount mode in $spec" >&2
       exit 2
@@ -412,11 +462,69 @@ CID="$(docker create \
   bash -c "$INNER_CMD")"
 
 docker start "$CID" >/dev/null
-docker logs -f "$CID" 2>&1 | tee "$OUT_DIR/container.log"
-EXIT_CODE="$(docker wait "$CID")"
+WALL_TIMED_OUT="false"
+LOG_EXIT_CODE="0"
+if [[ -n "$WALL_TIMEOUT" ]]; then
+  set +e
+  timeout --signal=TERM --kill-after=15s "$WALL_TIMEOUT" \
+    docker logs -f "$CID" 2>&1 | tee "$OUT_DIR/container.log"
+  LOG_EXIT_CODE="${PIPESTATUS[0]}"
+  set -e
+  if [[ "$LOG_EXIT_CODE" == "124" ]]; then
+    WALL_TIMED_OUT="true"
+    echo "docker wall timeout reached after $WALL_TIMEOUT" | tee -a "$OUT_DIR/container.log"
+    docker stop --time 10 "$CID" >/dev/null 2>&1 || docker kill "$CID" >/dev/null 2>&1 || true
+  elif [[ "$LOG_EXIT_CODE" != "0" ]]; then
+    docker stop --time 10 "$CID" >/dev/null 2>&1 || docker kill "$CID" >/dev/null 2>&1 || true
+  fi
+else
+  docker logs -f "$CID" 2>&1 | tee "$OUT_DIR/container.log"
+fi
+CONTAINER_EXIT_CODE="$(docker wait "$CID")"
+EXIT_CODE="$CONTAINER_EXIT_CODE"
+if [[ "$WALL_TIMED_OUT" == "true" ]]; then
+  EXIT_CODE="124"
+elif [[ "$LOG_EXIT_CODE" != "0" ]]; then
+  EXIT_CODE="$LOG_EXIT_CODE"
+fi
 RUN_END_NS="$(date +%s%N)"
 RUN_END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 docker inspect "$CID" >"$OUT_DIR/inspect.json"
+
+# The container runs as root, so the files it writes under the bind-mounted
+# workspace (for example harness_out/parity_c_ref_cache) belong to root on
+# the host. Return them to the host user after every run, on every exit path,
+# so later git and cleanup commands on the host do not fail. The walk skips
+# .git/objects and the nested .claude worktrees, which the container never
+# writes.
+OWNERSHIP_FIXUP="skipped"
+if [[ "$HOST_UID" != "0" ]]; then
+  # Without --no-chown the pass covers the workspace and every read-write
+  # --mount folder in full. With --no-chown it covers only the read-write
+  # --mount folders and only the entries this run created, which keeps it
+  # short on a large shared cache and still leaves no root-owned entries there.
+  # shellcheck disable=SC2034 # read by gts_fixup_ownership
+  GTS_FIXUP_MOUNT_ARGS=("${EXTRA_RW_MOUNT_ARGS[@]}")
+  # shellcheck disable=SC2034 # read by gts_fixup_ownership
+  GTS_FIXUP_PATHS=("${EXTRA_RW_PATHS[@]}")
+  fixup_stamp="$OWNERSHIP_STAMP"
+  if [[ "$SKIP_CHOWN" != "1" ]]; then
+    GTS_FIXUP_MOUNT_ARGS+=(--mount "type=bind,src=$REPO_ROOT,dst=/workspace")
+    GTS_FIXUP_PATHS+=(/workspace)
+    fixup_stamp=""
+  fi
+  fixup_status=0
+  gts_fixup_ownership "$IMAGE_TAG" "$HOST_UID" "$HOST_GID" \
+    "$OUT_DIR/ownership_fixup.log" "$fixup_stamp" || fixup_status=$?
+  case "$fixup_status" in
+    0) OWNERSHIP_FIXUP="ok" ;;
+    3) ;;
+    *)
+      OWNERSHIP_FIXUP="failed"
+      echo "ownership fixup failed; see $OUT_DIR/ownership_fixup.log" >&2
+      ;;
+  esac
+fi
 
 OOM_KILLED="$(docker inspect -f '{{.State.OOMKilled}}' "$CID")"
 STATE_ERROR="$(docker inspect -f '{{.State.Error}}' "$CID")"
@@ -434,12 +542,18 @@ STATE_ERROR="$(docker inspect -f '{{.State.Error}}' "$CID")"
   echo "goflags=$GOFLAGS_VALUE"
   echo "test_parallel=$TEST_PARALLEL"
   echo "test_timeout=$TEST_TIMEOUT"
+  echo "wall_timeout=$WALL_TIMEOUT"
+  echo "wall_timed_out=$WALL_TIMED_OUT"
+  echo "log_exit_code=$LOG_EXIT_CODE"
+  echo "container_exit_code=$CONTAINER_EXIT_CODE"
   echo "parity_parallel=$PARITY_PARALLEL"
   echo "c_ref_build_jobs=$C_REF_BUILD_JOBS"
   echo "strict_scala=$STRICT_SCALA"
   echo "exit_code=$EXIT_CODE"
   echo "oom_killed=$OOM_KILLED"
   echo "state_error=$STATE_ERROR"
+  echo "ownership_fixup=$OWNERSHIP_FIXUP"
+  echo "host_uid_gid=$HOST_UID:$HOST_GID"
   echo "run_start_utc=$RUN_START_UTC"
   echo "run_end_utc=$RUN_END_UTC"
   echo "run_start_ns=$RUN_START_NS"
@@ -458,6 +572,7 @@ echo "docker parity run complete"
 echo "artifacts: $OUT_DIR"
 echo "exit_code: $EXIT_CODE"
 echo "oom_killed: $OOM_KILLED"
+echo "wall_timed_out: $WALL_TIMED_OUT"
 if [[ -n "$STATE_ERROR" ]]; then
   echo "docker_state_error: $STATE_ERROR"
 fi

@@ -2,6 +2,7 @@ package grammargen
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -76,14 +77,18 @@ func (p *grammarParser) parse() (*Grammar, error) {
 			continue
 		}
 
-		if strings.HasPrefix(line, "word") {
+		if line == "word" || strings.HasPrefix(line, "word ") || strings.HasPrefix(line, "word\t") || strings.HasPrefix(line, "word=") {
 			g.Word = p.parseAssignedString(line, "word")
 			p.pos++
 			continue
 		}
 
 		if strings.HasPrefix(line, "supertypes") {
-			g.Supertypes = p.parseAssignedStringArray(line, "supertypes")
+			supertypes, err := p.parseAssignedStringArray(line, "supertypes")
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", p.pos+1, err)
+			}
+			g.Supertypes = supertypes
 			p.pos++
 			continue
 		}
@@ -123,25 +128,31 @@ func (p *grammarParser) parseAssignedString(line, key string) string {
 }
 
 // parseAssignedStringArray parses: key = [ name1, name2 ]
-func (p *grammarParser) parseAssignedStringArray(line, key string) []string {
+func (p *grammarParser) parseAssignedStringArray(line, key string) ([]string, error) {
 	rest := strings.TrimPrefix(line, key)
 	rest = strings.TrimSpace(rest)
 	rest = strings.TrimPrefix(rest, "=")
 	rest = strings.TrimSpace(rest)
-	rest = strings.Trim(rest, "[]")
+	if len(rest) < 2 || rest[0] != '[' || rest[len(rest)-1] != ']' {
+		return nil, fmt.Errorf("%s value must be a bracketed list, got %q", key, rest)
+	}
+	rest = rest[1 : len(rest)-1]
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
-		return nil
+		return nil, nil
 	}
 	parts := strings.Split(rest, ",")
 	var result []string
 	for _, part := range parts {
 		s := strings.TrimSpace(part)
+		if strings.ContainsAny(s, "[]") {
+			return nil, fmt.Errorf("%s list item %q has an unmatched bracket", key, s)
+		}
 		if s != "" {
 			result = append(result, s)
 		}
 	}
-	return result
+	return result, nil
 }
 
 // parseAssignedRuleArray parses: key = [ rule1, rule2 ]
@@ -150,7 +161,10 @@ func (p *grammarParser) parseAssignedRuleArray(line, key string) ([]*Rule, error
 	rest = strings.TrimSpace(rest)
 	rest = strings.TrimPrefix(rest, "=")
 	rest = strings.TrimSpace(rest)
-	rest = strings.Trim(rest, "[]")
+	if len(rest) < 2 || rest[0] != '[' || rest[len(rest)-1] != ']' {
+		return nil, fmt.Errorf("%s value must be a bracketed list, got %q", key, rest)
+	}
+	rest = rest[1 : len(rest)-1]
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
 		return nil, nil
@@ -162,6 +176,9 @@ func (p *grammarParser) parseAssignedRuleArray(line, key string) ([]*Rule, error
 		expr = strings.TrimSpace(expr)
 		if expr == "" {
 			continue
+		}
+		if hasBareBracket(expr) {
+			return nil, fmt.Errorf("%s list item %q has an unmatched bracket", key, expr)
 		}
 		r, err := parseRuleExpr(expr)
 		if err != nil {
@@ -329,7 +346,13 @@ func parseCallExpr(fnName, argsStr string) (*Rule, error) {
 			return nil, fmt.Errorf("field expects 2 args")
 		}
 		name := strings.TrimSpace(args[0])
-		name = strings.Trim(name, `"`)
+		if len(name) < 2 || name[0] != '"' || name[len(name)-1] != '"' || strings.ContainsRune(name[1:len(name)-1], '"') {
+			return nil, fmt.Errorf("field name must be a quoted string, got %q", name)
+		}
+		name = name[1 : len(name)-1]
+		if name == "" {
+			return nil, fmt.Errorf("field name must not be empty")
+		}
 		child, err := parseRuleExpr(args[1])
 		if err != nil {
 			return nil, err
@@ -349,7 +372,7 @@ func parseCallExpr(fnName, argsStr string) (*Rule, error) {
 		return parsePrecArgs(args, PrecDynamic)
 
 	case "alias":
-		if len(args) < 2 {
+		if len(args) != 2 {
 			return nil, fmt.Errorf("alias expects 2 args")
 		}
 		child, err := parseRuleExpr(args[0])
@@ -374,8 +397,10 @@ func parsePrecArgs(args []string, make_ func(int, *Rule) *Rule) (*Rule, error) {
 		return nil, fmt.Errorf("prec expects 2 args (precedence, rule)")
 	}
 	precStr := strings.TrimSpace(args[0])
-	prec := 0
-	fmt.Sscanf(precStr, "%d", &prec)
+	prec, err := strconv.Atoi(precStr)
+	if err != nil {
+		return nil, fmt.Errorf("prec expects an integer precedence, got %q", precStr)
+	}
 	child, err := parseRuleExpr(args[1])
 	if err != nil {
 		return nil, err
@@ -443,6 +468,40 @@ func splitTopLevel(s string, sep byte) []string {
 		result = append(result, s[start:])
 	}
 	return result
+}
+
+// hasBareBracket reports whether s contains '[' or ']' outside a string or
+// regex literal. Rule expressions never use brackets there, so one is left
+// over from an unmatched list bracket such as `[[node]`.
+func hasBareBracket(s string) bool {
+	inStr := false
+	strChar := byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if c == strChar {
+				inStr = false
+			} else if c == '\\' {
+				i++
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inStr = true
+			strChar = c
+			continue
+		}
+		if c == '/' && i+1 < len(s) {
+			if end := strings.IndexByte(s[i+1:], '/'); end >= 0 {
+				i += end + 1
+				continue
+			}
+		}
+		if c == '[' || c == ']' {
+			return true
+		}
+	}
+	return false
 }
 
 // findTopLevelParen finds the first top-level '(' not inside strings/regex.

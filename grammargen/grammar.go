@@ -24,15 +24,26 @@ const (
 	RulePrecDynamic                 // dynamic precedence: prec.dynamic(n, a)
 	RuleBlank                       // epsilon / empty
 	RuleAlias                       // alias: alias(a, "name")
+	RuleReserved                    // reserved-word context override: reserved("ctx", a)
 )
 
 // Rule is a node in the grammar rule tree.
 type Rule struct {
 	Kind     RuleKind
-	Value    string  // literal/pattern/symbol/field name
+	Value    string  // literal/pattern/symbol/field/alias/reserved context/named prec
 	Children []*Rule // sub-rules
-	Prec     int     // precedence value
+	Prec     int     // precedence value (used when Value == "" on prec rules)
 	Named    bool    // for alias: whether the alias is a named node
+
+	// inlineSplice is non-zero on every node of a rule body that SetInline
+	// expansion put in place of a reference: the id of that substitution. A
+	// node of a nested substitution keeps the id of its own, innermost,
+	// substitution. inlineCopy tells apart the copies that a later pass
+	// makes of one spliced body (reinstanceInlineSplices,
+	// inlinePassthroughRefsCtxSeen). Production.spliceGaps is computed from
+	// both.
+	inlineSplice int
+	inlineCopy   int
 }
 
 // TestCase is an embedded grammar test case.
@@ -70,10 +81,19 @@ type Grammar struct {
 	Inline                                     []string
 	Word                                       string
 	ReservedWordSets                           []ReservedWordSet
+	EmptyReserved                              bool // grammar.json holds an empty "reserved" object; ExportGrammarJSON writes it back
 	Supertypes                                 []string
 	Tests                                      []TestCase    // embedded test cases
+	EffectiveProductionMetadata                bool          // Intern effective aliases and inherited fields by first completed LR item.
+	ExternalLexerOnly                          bool          // the external scanner owns tokens and whitespace, leaving unconditional builtin end
+	ExplicitLexerEOF                           bool          // encode C-style EOF transitions and treat a bare NUL terminal as a byte
+	CCompatibleParseActions                    bool          // order shifts last and honor precedence in derived keyword conflicts
+	AllExternalTokensInRecovery                bool          // enable every external scanner token in the error lexer state
+	SeparateErrorLexMode                       bool          // emit an error-state lexer with non-initial fixed terminals
+	RecoveryLookaheadTokens                    []string      // additional terminals allowed by reduce-follow and missing-token lookahead analysis
 	EnableLRSplitting                          bool          // opt-in: attempt LR(1) state splitting for merge pathology
 	BinaryRepeatMode                           bool          // use tree-sitter's binary repeat helper shape (aux→seq(aux,aux)|inner)
+	BinaryRepeatForParents                     []string      // use binary repeats only for these parent rules when BinaryRepeatMode is off
 	FlattenGeneratedRepeatAux                  bool          // allow generated repeat helpers to participate in hidden-choice flattening
 	ReuseRepeatAuxForParents                   []string      // parent rule names whose repeat helpers may be shared by canonical body
 	PreserveKeywordIdentifierConflicts         bool          // keep keyword-as-identifier S/R ambiguity for grammars like Fortran
@@ -82,13 +102,18 @@ type Grammar struct {
 	PreferRemoteCallOperatorReduces            bool          // prefer completed remote calls before Elixir-style binary operator shifts
 	PreferStabClauseLeftArrowReduces           bool          // prefer completed stab-clause left operands before Elixir-style -> shifts
 	PreferPreciseExternalLexStates             bool          // prefer LR(1)-precise external lex rows when merged rows lose scanner context
+	CompactParseStates                         bool          // minimize equivalent parser states after conflict resolution
 	ExactPrefixStates                          int           // keep this many LR(1) states exact before merge compaction
 	Precedences                                [][]PrecEntry // ordered precedence levels (each level: earlier = higher prec)
 	ChoiceLiftThreshold                        int           // if >0, lift inline CHOICE nodes with more alternatives than this into auxiliary nonterminals to prevent production explosion
 	SuppressEquivalentExternalReduceLookaheads bool          // suppress external scanner validity for duplicate reduce-only lookaheads
 	ExternalReduceFollowLookaheads             []string      // external token names that may be valid after reducing in the current state
 	PriorityInlinePatterns                     []string      // anonymous pattern terminals that should win same-length ties against named tokens
+	DefaultAliasDisplays                       []string      // hidden rule names whose single alias remains visible on recovery nodes
 	PreserveHiddenChoicePassthrough            []string      // hidden choice rules whose single-symbol reductions must not be flattened away
+	Version                                    [3]uint8      // the grammar's semantic version (major, minor, patch; tree-sitter.json); the tree-sitter table builder writes it into the Language
+	TableBuilder                               string        // "" builds tables with the legacy passes; TableBuilderTreeSitter builds them with internal/tablebuild
+	TableBuilderExactEOF                       bool          // with TableBuilderTreeSitter, set each lex state's EOF edge from exact C OnEOF (including ADVANCE_MAP(0, ...))
 	WantsForest                                bool          // opt this grammar's assembled Language into the GSS-forest GLR fast path (see gotreesitter.Language.WantsForest)
 }
 
@@ -224,14 +249,29 @@ func Prec(n int, rule *Rule) *Rule {
 	return &Rule{Kind: RulePrec, Prec: n, Children: []*Rule{rule}}
 }
 
+// PrecNamed sets a named precedence (resolved via Grammar.Precedences) on a rule.
+func PrecNamed(name string, rule *Rule) *Rule {
+	return &Rule{Kind: RulePrec, Value: name, Children: []*Rule{rule}}
+}
+
 // PrecLeft sets left-associative precedence on a rule.
 func PrecLeft(n int, rule *Rule) *Rule {
 	return &Rule{Kind: RulePrecLeft, Prec: n, Children: []*Rule{rule}}
 }
 
+// PrecLeftNamed sets a named left-associative precedence on a rule.
+func PrecLeftNamed(name string, rule *Rule) *Rule {
+	return &Rule{Kind: RulePrecLeft, Value: name, Children: []*Rule{rule}}
+}
+
 // PrecRight sets right-associative precedence on a rule.
 func PrecRight(n int, rule *Rule) *Rule {
 	return &Rule{Kind: RulePrecRight, Prec: n, Children: []*Rule{rule}}
+}
+
+// PrecRightNamed sets a named right-associative precedence on a rule.
+func PrecRightNamed(name string, rule *Rule) *Rule {
+	return &Rule{Kind: RulePrecRight, Value: name, Children: []*Rule{rule}}
 }
 
 // PrecDynamic sets dynamic precedence on a rule.
@@ -242,6 +282,12 @@ func PrecDynamic(n int, rule *Rule) *Rule {
 // Alias aliases a rule to a different name.
 func Alias(rule *Rule, name string, named bool) *Rule {
 	return &Rule{Kind: RuleAlias, Value: name, Named: named, Children: []*Rule{rule}}
+}
+
+// Reserved applies a named reserved-word context (from Grammar.ReservedWordSets)
+// to a rule.
+func Reserved(contextName string, rule *Rule) *Rule {
+	return &Rule{Kind: RuleReserved, Value: contextName, Children: []*Rule{rule}}
 }
 
 // Test adds an embedded test case. Input is parsed and the resulting tree
@@ -330,10 +376,22 @@ func ExtendGrammar(name string, base *Grammar, customize func(g *Grammar)) *Gram
 		Inline:                             make([]string, len(base.Inline)),
 		Word:                               base.Word,
 		ReservedWordSets:                   cloneReservedWordSets(base.ReservedWordSets),
+		EmptyReserved:                      base.EmptyReserved,
 		Supertypes:                         make([]string, len(base.Supertypes)),
 		Tests:                              make([]TestCase, len(base.Tests)),
+		EffectiveProductionMetadata:        base.EffectiveProductionMetadata,
+		ExternalLexerOnly:                  base.ExternalLexerOnly,
+		ExplicitLexerEOF:                   base.ExplicitLexerEOF,
+		CCompatibleParseActions:            base.CCompatibleParseActions,
+		AllExternalTokensInRecovery:        base.AllExternalTokensInRecovery,
+		SeparateErrorLexMode:               base.SeparateErrorLexMode,
+		RecoveryLookaheadTokens:            append([]string(nil), base.RecoveryLookaheadTokens...),
 		EnableLRSplitting:                  base.EnableLRSplitting,
 		BinaryRepeatMode:                   base.BinaryRepeatMode,
+		BinaryRepeatForParents:             append([]string(nil), base.BinaryRepeatForParents...),
+		TableBuilder:                       base.TableBuilder,
+		TableBuilderExactEOF:               base.TableBuilderExactEOF,
+		Version:                            base.Version,
 		FlattenGeneratedRepeatAux:          base.FlattenGeneratedRepeatAux,
 		ReuseRepeatAuxForParents:           make([]string, len(base.ReuseRepeatAuxForParents)),
 		PreserveKeywordIdentifierConflicts: base.PreserveKeywordIdentifierConflicts,
@@ -342,12 +400,14 @@ func ExtendGrammar(name string, base *Grammar, customize func(g *Grammar)) *Gram
 		PreferRemoteCallOperatorReduces:            base.PreferRemoteCallOperatorReduces,
 		PreferStabClauseLeftArrowReduces:           base.PreferStabClauseLeftArrowReduces,
 		PreferPreciseExternalLexStates:             base.PreferPreciseExternalLexStates,
+		CompactParseStates:                         base.CompactParseStates,
 		ExactPrefixStates:                          base.ExactPrefixStates,
 		Precedences:                                clonePrecedenceLevels(base.Precedences),
 		ChoiceLiftThreshold:                        base.ChoiceLiftThreshold,
 		SuppressEquivalentExternalReduceLookaheads: base.SuppressEquivalentExternalReduceLookaheads,
 		ExternalReduceFollowLookaheads:             append([]string(nil), base.ExternalReduceFollowLookaheads...),
 		PriorityInlinePatterns:                     append([]string(nil), base.PriorityInlinePatterns...),
+		DefaultAliasDisplays:                       append([]string(nil), base.DefaultAliasDisplays...),
 		PreserveHiddenChoicePassthrough:            append([]string(nil), base.PreserveHiddenChoicePassthrough...),
 		WantsForest:                                base.WantsForest,
 	}

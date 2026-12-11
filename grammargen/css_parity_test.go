@@ -33,6 +33,7 @@ func TestCSSFunctionValueParity(t *testing.T) {
 		"body { text-shadow: 0 1px 0 rgba(255, 255, 255, 0.9); }",
 		"body { box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.2); }",
 		"body { color: hsla(0, 0%, 100%, 0.5); }",
+		`body { padding-right: 8px\9; }`,
 	}
 
 	genParser := gotreesitter.NewParser(genLang)
@@ -47,14 +48,6 @@ func TestCSSFunctionValueParity(t *testing.T) {
 		genSexp := genRoot.SExpr(genLang)
 		refSexp := refRoot.SExpr(refLang)
 		if genSexp != refSexp {
-			if os.Getenv("GTS_CSS_DEBUG_DFA") == "1" {
-				gotreesitter.DebugDFA.Store(true)
-				debugTree, _ := gotreesitter.NewParser(genLang).Parse([]byte(sample))
-				gotreesitter.DebugDFA.Store(false)
-				if debugTree != nil {
-					t.Logf("debug gen sexpr: %s", debugTree.RootNode().SExpr(genLang))
-				}
-			}
 			t.Fatalf("SExpr mismatch for %q\nGEN: %s\nREF: %s", sample, genSexp, refSexp)
 		}
 

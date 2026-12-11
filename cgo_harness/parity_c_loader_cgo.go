@@ -43,6 +43,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -57,6 +58,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/odvcencio/gotreesitter/internal/grammarpatch"
 	sitter "github.com/tree-sitter/go-tree-sitter"
 )
 
@@ -68,9 +70,33 @@ type parityLockEntry struct {
 }
 
 type parityCRef struct {
-	lang   *sitter.Language
-	handle unsafe.Pointer
-	soPath string
+	lang       *sitter.Language
+	raw        unsafe.Pointer // the TSLanguage the shared object returned
+	handle     unsafe.Pointer
+	soPath     string
+	freshProof *COracleFreshSourceProof
+}
+
+// COracleFreshSourceProof is available only from a qualifying cold build.
+type COracleFreshSourceProof struct {
+	Schema         string            `json:"schema"`
+	Mode           string            `json:"mode"`
+	Language       string            `json:"language"`
+	Repo           string            `json:"repo"`
+	Commit         string            `json:"commit"`
+	Subdir         string            `json:"subdir"`
+	ExpectedParser string            `json:"expected_parser"`
+	ActualParser   string            `json:"actual_parser"`
+	ParserSHA256   string            `json:"parser_sha256"`
+	ABI            int               `json:"abi"`
+	Sources        map[string]string `json:"sources"`
+	ArtifactSHA256 string            `json:"artifact_sha256"`
+}
+
+type paritySourceCapture struct {
+	srcDir, parserPath string
+	sources            []string
+	regenerated        bool
 }
 
 const (
@@ -80,20 +106,23 @@ const (
 	parityRepoRootEnv        = "GTS_PARITY_REPO_ROOT"
 	parityCBuildCacheEnv     = "GTS_PARITY_C_REF_BUILD_CACHE"
 	parityCBuildJobsEnv      = "GTS_PARITY_C_REF_BUILD_JOBS"
+	parityExtraLockEnv       = "GTS_PARITY_EXTRA_LOCK"
 )
 
 // The C oracle contract is intentionally explicit. The Go binding release is
-// pinned by cgo_harness/go.mod; its repository commit pins the upstream
-// tree-sitter runtime submodule below. Grammar commits come from
+// pinned by commit and replaced with harness-local sources in go.mod.
+// The independently pinned runtime and binding patch are authenticated by
+// internal/coracle/upstream.json. Grammar commits come from
 // grammars/languages.lock.
 const (
 	COracleContractVersion = "tree-sitter-c-v1"
 	COracleBindingModule   = "github.com/tree-sitter/go-tree-sitter"
 	COracleBindingVersion  = "v0.25.0"
 	COracleBindingCommit   = "adc13ffd8b2c0b01b878fda9f7c422ce0df5fad3"
-	COracleRuntimeVersion  = "0.25.1"
-	COracleRuntimeCommit   = "f5afe475deb7c0bae6407fb776c76824f717bb61"
-	COracleGrammarCFlags   = "-std=c11 -fPIC -O2 -I ."
+	COracleRuntimeVersion  = "0.27.1"
+	COracleRuntimeCommit   = "10eb5ac119eec9cb4267a8e035066473983f5f3a"
+	COracleWorkCountPatch  = "tree_sitter_v0_27_1.patch"
+	COracleGrammarCFlags   = "-std=c11 -fPIC -O2 -fno-strict-aliasing -fsigned-char -I ."
 )
 
 // COracleBuildIdentity describes the in-process cgo parity transport. The
@@ -110,9 +139,12 @@ type COracleBuildIdentity struct {
 	RuntimeVersion        string `json:"runtime_version"`
 	RuntimeCommit         string `json:"runtime_commit"`
 	RuntimeLinkage        string `json:"runtime_linkage"`
+	SourcesManifestSHA256 string `json:"sources_manifest_sha256"`
 	Language              string `json:"language"`
 	GrammarRepo           string `json:"grammar_repo"`
 	GrammarCommit         string `json:"grammar_commit"`
+	GrammarSubdir         string `json:"grammar_subdir"`
+	GrammarPatchIdentity  string `json:"grammar_patch_identity"`
 	GrammarLinkage        string `json:"grammar_linkage"`
 	GrammarCompileFlags   string `json:"grammar_compile_flags"`
 	CompilerPath          string `json:"compiler_path"`
@@ -143,8 +175,9 @@ var parityCRefState = struct {
 }{}
 
 // COracleLanguage loads a C reference language compiled from the pinned
-// grammars/languages.lock commit. It is the single in-process binding used by
-// both treesitter_c_parity and treesitter_c_bench.
+// grammars/languages.lock commit. An optional extra lock can add opt-in
+// grammars without changing the default grammar lock. It is the single
+// in-process binding used by both treesitter_c_parity and treesitter_c_bench.
 func COracleLanguage(name string) (*sitter.Language, error) {
 	parityCRefState.once.Do(func() {
 		lockPath, err := findParityLockPath()
@@ -156,6 +189,20 @@ func COracleLanguage(name string) (*sitter.Language, error) {
 		if err != nil {
 			parityCRefState.err = err
 			return
+		}
+		if extraLockPath := strings.TrimSpace(os.Getenv(parityExtraLockEnv)); extraLockPath != "" {
+			extraLock, err := loadParityLock(extraLockPath)
+			if err != nil {
+				parityCRefState.err = fmt.Errorf("load extra parity lock: %w", err)
+				return
+			}
+			for name, entry := range extraLock {
+				if _, exists := lock[name]; exists {
+					parityCRefState.err = fmt.Errorf("extra parity lock duplicates %q", name)
+					return
+				}
+				lock[name] = entry
+			}
 		}
 		rootDir, err := os.MkdirTemp("", "gotreesitter-parity-c-*")
 		if err != nil {
@@ -232,6 +279,19 @@ func ParityCLanguage(name string) (*sitter.Language, error) {
 // runtime, grammar, compiler and grammar-artifact identity used by the cgo
 // transport.
 func COracleIdentity(name string) (COracleBuildIdentity, error) {
+	manifest := sitter.SourceManifest()
+	var provenance struct {
+		Pins map[string]string `json:"pins"`
+	}
+	if err := json.Unmarshal(manifest, &provenance); err != nil {
+		return COracleBuildIdentity{}, fmt.Errorf("decode compiled oracle provenance: %w", err)
+	}
+	for key, want := range map[string]string{"BindingCommit": COracleBindingCommit, "BindingVersion": COracleBindingVersion, "RuntimeCommit": COracleRuntimeCommit, "RuntimeVersion": COracleRuntimeVersion} {
+		if provenance.Pins[key] != want {
+			return COracleBuildIdentity{}, fmt.Errorf("compiled C oracle %s=%s, contract requires %s", key, provenance.Pins[key], want)
+		}
+	}
+	manifestSHA := sha256.Sum256(manifest)
 	if _, err := COracleLanguage(name); err != nil {
 		return COracleBuildIdentity{}, err
 	}
@@ -249,6 +309,10 @@ func COracleIdentity(name string) (COracleBuildIdentity, error) {
 		return COracleBuildIdentity{}, fmt.Errorf("hash C oracle grammar artifact: %w", err)
 	}
 	compilerPath, compilerVersion := cOracleCompilerIdentity()
+	patchIdentity, err := cOraclePatchIdentity(entry)
+	if err != nil {
+		return COracleBuildIdentity{}, err
+	}
 	return COracleBuildIdentity{
 		Contract:              COracleContractVersion,
 		Transport:             "cgo_parity_binding",
@@ -257,10 +321,13 @@ func COracleIdentity(name string) (COracleBuildIdentity, error) {
 		BindingCommit:         COracleBindingCommit,
 		RuntimeVersion:        COracleRuntimeVersion,
 		RuntimeCommit:         COracleRuntimeCommit,
+		SourcesManifestSHA256: hex.EncodeToString(manifestSHA[:]),
 		RuntimeLinkage:        "static_cgo_test_binary",
 		Language:              name,
 		GrammarRepo:           entry.RepoURL,
 		GrammarCommit:         entry.Commit,
+		GrammarSubdir:         entry.Subdir,
+		GrammarPatchIdentity:  patchIdentity,
 		GrammarLinkage:        "shared_dlopen",
 		GrammarCompileFlags:   COracleGrammarCFlags,
 		CompilerPath:          compilerPath,
@@ -268,6 +335,42 @@ func COracleIdentity(name string) (COracleBuildIdentity, error) {
 		GrammarArtifactPath:   ref.soPath,
 		GrammarArtifactSHA256: artifactSHA,
 	}, nil
+}
+
+// COracleFreshProof returns no proof for cache hits or unqualified cold builds.
+// The returned data is independent of the loader's retained state.
+func COracleFreshProof(name string) *COracleFreshSourceProof {
+	parityCRefState.mu.Lock()
+	defer parityCRefState.mu.Unlock()
+	ref := parityCRefState.refs[name]
+	if ref == nil || ref.freshProof == nil {
+		return nil
+	}
+	p := *ref.freshProof
+	p.Sources = make(map[string]string, len(ref.freshProof.Sources))
+	for k, v := range ref.freshProof.Sources {
+		p.Sources[k] = v
+	}
+	return &p
+}
+
+// cOraclePatchIdentity binds the effective per-language patch configuration and
+// contents, not unrelated changes elsewhere in the grammar lock or patch tree.
+func cOraclePatchIdentity(entry parityLockEntry) (string, error) {
+	spec, ok := grammarpatch.Lookup(entry.Name)
+	if !ok {
+		return "none", nil
+	}
+	patches, err := parityGrammarPatches(spec, spec.File)
+	if err != nil {
+		return "", err
+	}
+	config, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append(append(config, 0), parityPatchDigests(patches)...))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // COracleDeepDigest returns the gts-deep-tree-v1 structural digest emitted by the
@@ -417,6 +520,17 @@ func buildParityCRef(rootDir, cacheDir string, entry parityLockEntry) (*parityCR
 	if err := verifyPinnedRepo(repoDir, entry.Commit); err != nil {
 		return nil, fmt.Errorf("%s: %s %s rejected: %w", entry.Name, repoKind, repoDir, err)
 	}
+	var candidate *COracleFreshSourceProof
+	if os.Getenv("GTS_W5_PRIVATE_ORACLE_PREPARE") != "" {
+		candidate = freshParserCandidate(repoDir, entry)
+	}
+	if localRepo && parityLocalRepoNeedsWritableStage(entry, repoDir) {
+		stagedDir := filepath.Join(rootDir, "repos", paritySafeName(entry.Name))
+		if err := grammarpatch.StageWritableCopy(repoDir, stagedDir); err != nil {
+			return nil, fmt.Errorf("%s: stage writable copy from %s: %w", entry.Name, repoDir, err)
+		}
+		repoDir = stagedDir
+	}
 	if err := applyParityGrammarPatch(entry, repoDir); err != nil {
 		return nil, fmt.Errorf("%s: apply grammar patch: %w", entry.Name, err)
 	}
@@ -426,7 +540,8 @@ func buildParityCRef(rootDir, cacheDir string, entry parityLockEntry) (*parityCR
 		return nil, fmt.Errorf("%s: mkdir build dir: %w", entry.Name, err)
 	}
 	soPath := filepath.Join(buildDir, "parser.so")
-	if err := compileParserShared(entry, repoDir, soPath, buildDir); err != nil {
+	var capture paritySourceCapture
+	if err := compileParserShared(entry, repoDir, soPath, buildDir, &capture); err != nil {
 		return nil, fmt.Errorf("%s: compile parser shared library: %w", entry.Name, err)
 	}
 
@@ -434,12 +549,111 @@ func buildParityCRef(rootDir, cacheDir string, entry parityLockEntry) (*parityCR
 	for _, symbol := range parityLanguageSymbols(entry) {
 		ref, err := loadParitySharedLanguage(soPath, symbol)
 		if err == nil {
+			ref.freshProof = finishFreshParserProof(repoDir, entry, soPath, candidate, capture)
 			storeCachedParityCRef(cacheDir, entry, soPath)
 			return ref, nil
 		}
 		loadErrs = append(loadErrs, fmt.Sprintf("%s: %v", symbol, err))
 	}
 	return nil, fmt.Errorf("%s: load language symbol failed: %s", entry.Name, strings.Join(loadErrs, "; "))
+}
+
+// pinnedSourceDigest rejects symlinks, paths outside the checkout, untracked
+// files, and bytes that differ from the pinned tree, including filter changes.
+func pinnedSourceDigest(repoDir, path string) (string, string, bool) {
+	rel, err := filepath.Rel(repoDir, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", "", false
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || filepath.Clean(resolved) != filepath.Clean(path) {
+		return "", "", false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", false
+	}
+	rel = filepath.ToSlash(rel)
+	tree, err := parityGitStdout(repoDir, "ls-tree", "-z", "HEAD", "--", rel)
+	if err != nil {
+		return "", "", false
+	}
+	parts := strings.SplitN(strings.TrimSuffix(tree, "\x00"), "\t", 2)
+	if len(parts) != 2 || parts[1] != rel {
+		return "", "", false
+	}
+	fields := strings.Fields(parts[0])
+	if len(fields) != 3 || fields[1] != "blob" || !pinnedRepoModeMatches(fields[0], info.Mode()) {
+		return "", "", false
+	}
+	blob, err := parityGitStdout(repoDir, "hash-object", "--no-filters", "--", rel)
+	if err != nil || strings.TrimSpace(blob) != fields[2] {
+		return "", "", false
+	}
+	hash, err := fileSHA256(path)
+	return rel, hash, err == nil
+}
+
+func freshParserCandidate(repoDir string, entry parityLockEntry) *COracleFreshSourceProof {
+	if _, patched := grammarpatch.Lookup(entry.Name); patched {
+		return nil
+	}
+	path := filepath.Join(repoDir, entry.Subdir, "parser.c")
+	rel, hash, ok := pinnedSourceDigest(repoDir, path)
+	if !ok {
+		return nil
+	}
+	abi, ok := readParserLanguageVersion(path)
+	if !ok || abi < parityMinLanguageVersion || abi > parityMaxLanguageVersion {
+		return nil
+	}
+	return &COracleFreshSourceProof{Schema: "w5-fresh-source-v1", Mode: "committed-parser-no-patch-no-regeneration", Language: entry.Name, Repo: entry.RepoURL, Commit: entry.Commit, Subdir: entry.Subdir, ExpectedParser: rel, ParserSHA256: hash, ABI: abi}
+}
+
+func finishFreshParserProof(repoDir string, entry parityLockEntry, soPath string, candidate *COracleFreshSourceProof, capture paritySourceCapture) *COracleFreshSourceProof {
+	if candidate == nil || capture.regenerated || capture.parserPath != filepath.Join(repoDir, entry.Subdir, "parser.c") || capture.srcDir != filepath.Join(repoDir, entry.Subdir) {
+		return nil
+	}
+	if err := verifyPinnedRepo(repoDir, entry.Commit); err != nil {
+		return nil
+	}
+	ignored, err := parityGitStdout(repoDir, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+	if err != nil || ignored != "" {
+		return nil
+	}
+	tracked, err := parityGitStdout(repoDir, "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil
+	}
+	for _, record := range strings.Split(tracked, "\x00") {
+		if record != "" && !strings.HasPrefix(record, "100644 ") && !strings.HasPrefix(record, "100755 ") {
+			return nil
+		}
+	}
+	sources := make(map[string]string, len(capture.sources))
+	for _, path := range capture.sources {
+		rel, hash, ok := pinnedSourceDigest(repoDir, path)
+		if !ok {
+			return nil
+		}
+		sources[rel] = hash
+	}
+	if sources[candidate.ExpectedParser] != candidate.ParserSHA256 {
+		return nil
+	}
+	abi, ok := readParserLanguageVersion(capture.parserPath)
+	if !ok || abi != candidate.ABI {
+		return nil
+	}
+	artifact, err := fileSHA256(soPath)
+	if err != nil {
+		return nil
+	}
+	proof := *candidate
+	proof.ActualParser = candidate.ExpectedParser
+	proof.Sources = sources
+	proof.ArtifactSHA256 = artifact
+	return &proof
 }
 
 func parityCBuildJobs() int {
@@ -485,6 +699,7 @@ func parityCachedSOPath(cacheDir string, entry parityLockEntry) string {
 		entry.Commit,
 		entry.Subdir,
 		parityGrammarPatchIdentity(entry),
+		parityPinnedGenerators[entry.Name],
 		COracleGrammarCFlags,
 		compilerPath,
 		compilerVersion,
@@ -498,71 +713,176 @@ func parityCachedSOPath(cacheDir string, entry parityLockEntry) string {
 	return filepath.Join(cacheDir, paritySafeName(entry.Name)+"-"+hex.EncodeToString(sum[:])[:16]+".so")
 }
 
-func parityGrammarPatchPath(entry parityLockEntry) string {
-	if entry.Name != "typescript" && entry.Name != "tsx" {
-		return ""
+type parityGrammarPatch struct {
+	name   string
+	path   string
+	digest string
+}
+
+func parityGrammarPatches(spec any, primary string) ([]parityGrammarPatch, error) {
+	names := []string{primary}
+	// The paired harness is built against the root modules of both revisions.
+	if multi, ok := spec.(interface{ PatchFiles() []string }); ok {
+		names = multi.PatchFiles()
 	}
-	for _, path := range []string{
-		filepath.Join("grammars", "patches", "tree-sitter-typescript-import-type.patch"),
-		filepath.Join("..", "grammars", "patches", "tree-sitter-typescript-import-type.patch"),
-	} {
-		if _, err := os.Stat(path); err == nil {
-			abs, err := filepath.Abs(path)
-			if err == nil {
-				return abs
-			}
-			return path
+	patches := make([]parityGrammarPatch, 0, len(names))
+	for _, name := range names {
+		rel := filepath.Join("grammars", "patches", name)
+		path := rel
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			path = filepath.Join("..", rel)
 		}
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("find grammar patch %s: %w", name, err)
+		}
+		digest, err := fileSHA256(absolute)
+		if err != nil {
+			return nil, fmt.Errorf("read grammar patch %s: %w", name, err)
+		}
+		patches = append(patches, parityGrammarPatch{name: name, path: absolute, digest: digest})
 	}
-	return ""
+	return patches, nil
+}
+
+func parityPatchDigests(patches []parityGrammarPatch) string {
+	hashes := make([]string, len(patches))
+	for i, patch := range patches {
+		hashes[i] = patch.digest
+	}
+	return strings.Join(hashes, "\x00")
 }
 
 func parityGrammarPatchIdentity(entry parityLockEntry) string {
-	patchPath := parityGrammarPatchPath(entry)
-	if patchPath == "" {
-		if entry.Name == "typescript" || entry.Name == "tsx" {
-			return "missing-typescript-import-type-patch"
-		}
+	spec, ok := grammarpatch.Lookup(entry.Name)
+	if !ok {
 		return "none"
 	}
-	sum, err := fileSHA256(patchPath)
+	patches, err := parityGrammarPatches(spec, spec.File)
 	if err != nil {
-		return "unreadable:" + patchPath
+		return "unavailable-" + spec.File
 	}
-	return sum
+	hashes := parityPatchDigests(patches)
+	if len(patches) == 1 {
+		return hashes
+	}
+	sum := sha256.Sum256([]byte(hashes))
+	return hex.EncodeToString(sum[:])
+}
+
+func parityLocalRepoNeedsWritableStage(entry parityLockEntry, repoDir string) bool {
+	if _, hasPatch := grammarpatch.Lookup(entry.Name); hasPatch {
+		return true
+	}
+	if _, pinned := parityPinnedGenerators[entry.Name]; pinned {
+		return true
+	}
+	parserPath := filepath.Join(repoDir, entry.Subdir, "parser.c")
+	if _, err := os.Stat(parserPath); err != nil {
+		return true
+	}
+	if version, ok := readParserLanguageVersion(parserPath); ok &&
+		(version < parityMinLanguageVersion || version > parityMaxLanguageVersion) {
+		return true
+	}
+	return false
 }
 
 func applyParityGrammarPatch(entry parityLockEntry, repoDir string) error {
-	patchPath := parityGrammarPatchPath(entry)
-	if patchPath == "" {
-		if entry.Name == "typescript" || entry.Name == "tsx" {
-			return errors.New("missing tree-sitter-typescript import_type patch")
-		}
+	spec, hasPatch := grammarpatch.Lookup(entry.Name)
+	if !hasPatch {
 		return nil
 	}
-	for _, args := range [][]string{{"apply", "--check", patchPath}, {"apply", patchPath}} {
-		if err := runCommand(repoDir, "git", args...); err != nil {
-			return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	patches, err := parityGrammarPatches(spec, spec.File)
+	if err != nil {
+		return err
+	}
+	for _, patch := range patches {
+		for _, args := range [][]string{{"apply", "--check", patch.path}, {"apply", patch.path}} {
+			if err := runCommand(repoDir, "git", args...); err != nil {
+				return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+			}
 		}
 	}
-	if err := regeneratePatchedTypeScriptCParser(repoDir, entry.Subdir); err != nil {
-		return err
+	if spec.RegenerateParser {
+		return regenerateParityGrammar(repoDir, entry.Subdir, spec)
 	}
 	return nil
 }
 
-func regeneratePatchedTypeScriptCParser(repoDir, subdir string) error {
-	// tree-sitter-cli's executable is installed by its package lifecycle
-	// scripts, so this must remain a normal lockfile-pinned install.
-	install := exec.Command("npm", "ci")
-	install.Dir = repoDir
-	if out, err := install.CombinedOutput(); err != nil {
-		return fmt.Errorf("npm ci: %v: %s", err, strings.TrimSpace(string(out)))
+const parityNPMCIMaxAttempts = 4
+
+var (
+	parityNPMCIRetryBaseDelay = 2 * time.Second
+	parityNPMCIRetrySleep     = time.Sleep
+	parityTransientHTTPCodeRe = regexp.MustCompile(`(?i)\b(?:status(?:\s+code)?|http(?:\s+status)?|response\s+code)[:\s]+(?:408|429|[56]\d\d)\b|\b(?:e408|e429|e[56]\d\d)\b`)
+)
+
+func isTransientParityNPMCIError(output string) bool {
+	if parityTransientHTTPCodeRe.MatchString(output) {
+		return true
+	}
+	lower := strings.ToLower(output)
+	for _, needle := range []string{
+		"download failed",
+		"econnreset",
+		"etimedout",
+		"eai_again",
+		"enotfound",
+		"epipe",
+		"econnrefused",
+		"ehostunreach",
+		"enetunreach",
+		"socket hang up",
+		"fetch failed",
+		"network timeout",
+		"premature close",
+		"unexpected end of file",
+		"unexpected eof",
+		"eintegrity",
+		"z_buf_error",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func runParityNPMCIWithRetry(repoDir string) error {
+	delay := parityNPMCIRetryBaseDelay
+	for attempt := 1; attempt <= parityNPMCIMaxAttempts; attempt++ {
+		install := exec.Command("npm", "ci")
+		install.Dir = repoDir
+		out, err := install.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		trimmed := strings.TrimSpace(string(out))
+		if attempt == parityNPMCIMaxAttempts || !isTransientParityNPMCIError(trimmed) {
+			if attempt > 1 {
+				return fmt.Errorf("npm ci (after %d attempts): %v: %s", attempt, err, trimmed)
+			}
+			return fmt.Errorf("npm ci: %v: %s", err, trimmed)
+		}
+		parityNPMCIRetrySleep(delay)
+		delay *= 2
+	}
+	return nil
+}
+
+// regenerateParityGrammar must also compile against older root revisions: W5
+// uses the current oracle harness with both baseline and candidate modules.
+func regenerateParityGrammar(repoDir, subdir string, spec any) error {
+	if generator, ok := spec.(interface{ RegenerateForHarness(string, string) error }); ok {
+		return generator.RegenerateForHarness(repoDir, subdir)
+	}
+	// Older baseline modules predate the shared generator and use npm ci.
+	if err := runParityNPMCIWithRetry(repoDir); err != nil {
+		return err
 	}
 	generator := filepath.Join(repoDir, "node_modules", ".bin", "tree-sitter")
 	generate := exec.Command(generator, "generate")
-	// The lock points to generated parser.c under <grammar>/src, while
-	// tree-sitter generate reads grammar.js from the parent grammar directory.
 	generate.Dir = filepath.Join(repoDir, filepath.Dir(subdir))
 	if out, err := generate.CombinedOutput(); err != nil {
 		return fmt.Errorf("tree-sitter generate: %v: %s", err, strings.TrimSpace(string(out)))
@@ -908,22 +1228,61 @@ func parityGitOutput(repoDir string, args ...string) (string, error) {
 	return "", fmt.Errorf("git %s: %s", strings.Join(gitArgs, " "), msg)
 }
 
+// parityCloneRetryPause is the wait before the one extra clone attempt.
+var parityCloneRetryPause = 2 * time.Second
+
+// clonePinnedRepo clones repoURL into dest. A clone that fails part-way leaves
+// a non-empty dest, which would make every later clone into it fail with
+// "already exists and is not an empty directory", so dest is removed after each
+// failed attempt. A failed clone is tried once more after a short pause.
 func clonePinnedRepo(repoURL, commit, dest string) error {
-	if err := runCommandRetry("", 4, "git", "clone", "--depth=1", repoURL, dest); err != nil {
-		// Fallback to a full clone if shallow clone repeatedly fails with a
-		// transient GitHub transport error.
-		if retryableCommandError(err) {
-			if fullErr := runCommandRetry("", 2, "git", "clone", repoURL, dest); fullErr == nil {
-				goto checkout
-			} else {
-				return fullErr
-			}
-		}
+	err := clonePinnedRepoOnce(repoURL, dest)
+	if err != nil {
+		time.Sleep(parityCloneRetryPause)
+		err = clonePinnedRepoOnce(repoURL, dest)
+	}
+	if err != nil {
 		return err
 	}
-
-checkout:
 	return clonePinnedCheckout(commit, dest)
+}
+
+func clonePinnedRepoOnce(repoURL, dest string) error {
+	err := runCloneRetry(dest, 4, "clone", "--depth=1", repoURL, dest)
+	if err != nil && retryableCommandError(err) {
+		// Fall back to a full clone if shallow clone repeatedly fails with a
+		// transient GitHub transport error.
+		err = runCloneRetry(dest, 2, "clone", repoURL, dest)
+	}
+	return err
+}
+
+// runCloneRetry runs git with args like runCommandRetry and removes dest after
+// every failed attempt.
+func runCloneRetry(dest string, attempts int, args ...string) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		err := runCommand("", "git", args...)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if rmErr := os.RemoveAll(dest); rmErr != nil {
+			return fmt.Errorf("%w (and removing %s failed: %v)", err, dest, rmErr)
+		}
+		if !retryableCommandError(err) || i == attempts-1 {
+			break
+		}
+		delay := time.Duration(i+1) * time.Second
+		if delay > 5*time.Second {
+			delay = 5 * time.Second
+		}
+		time.Sleep(delay)
+	}
+	return lastErr
 }
 
 func clonePinnedCheckout(commit, dest string) error {
@@ -939,8 +1298,27 @@ func clonePinnedCheckout(commit, dest string) error {
 	return runCommandRetry("", 2, "git", "-C", dest, "checkout", "--detach", "FETCH_HEAD")
 }
 
-func compileParserShared(entry parityLockEntry, repoDir, outSO, objDir string) error {
-	srcDir, parserPath, err := resolveParserSource(entry, repoDir)
+// parityGrammarCCompileArgs returns the arguments for compiling one C source of a grammar oracle.
+// The first seven match COracleGrammarCFlags (a test checks this). -fsigned-char makes the oracle
+// the pinned C source compiled with signed char on every architecture (char is unsigned by default
+// on linux/arm64, so a scanner that compares or widens char values could answer differently there).
+// -fno-strict-aliasing is part of
+// them because tree-sitter's array.h casts a scanner's own array structs to its Array type; a
+// compiler that assumes strict aliasing may then keep a stale "contents" pointer across the
+// growing realloc and write an element into the freed block (tree-sitter-haskell scanner.c:651).
+// Upstream's own builds do not pass the flag, so an oracle must not depend on the compiler's
+// choice there.
+func parityGrammarCCompileArgs(sourceName, obj string) []string {
+	return []string{"-std=c11", "-fPIC", "-O2", "-fno-strict-aliasing", "-fsigned-char", "-I", ".", "-c", sourceName, "-o", obj}
+}
+
+// parityGrammarCXXCompileArgs is the same for a C++ scanner.
+func parityGrammarCXXCompileArgs(sourceName, obj string) []string {
+	return []string{"-std=c++17", "-fPIC", "-O2", "-fno-strict-aliasing", "-fsigned-char", "-I", ".", "-c", sourceName, "-o", obj}
+}
+
+func compileParserShared(entry parityLockEntry, repoDir, outSO, objDir string, capture *paritySourceCapture) error {
+	srcDir, parserPath, regenerated, err := resolveParserSourceWithCapture(entry, repoDir)
 	if err != nil {
 		return err
 	}
@@ -951,6 +1329,9 @@ func compileParserShared(entry parityLockEntry, repoDir, outSO, objDir string) e
 		if _, err := os.Stat(scannerPath); err == nil {
 			sources = append(sources, scannerPath)
 		}
+	}
+	if capture != nil {
+		*capture = paritySourceCapture{srcDir: srcDir, parserPath: parserPath, sources: append([]string(nil), sources...), regenerated: regenerated}
 	}
 
 	var (
@@ -965,35 +1346,11 @@ func compileParserShared(entry parityLockEntry, repoDir, outSO, objDir string) e
 		switch ext {
 		case ".cc", ".cpp", ".cxx":
 			hasCXX = true
-			if err := runCommand(
-				srcDir,
-				"c++",
-				"-std=c++17",
-				"-fPIC",
-				"-O2",
-				"-I",
-				".",
-				"-c",
-				sourceName,
-				"-o",
-				obj,
-			); err != nil {
+			if err := runCommand(srcDir, "c++", parityGrammarCXXCompileArgs(sourceName, obj)...); err != nil {
 				return err
 			}
 		default:
-			if err := runCommand(
-				srcDir,
-				"cc",
-				"-std=c11",
-				"-fPIC",
-				"-O2",
-				"-I",
-				".",
-				"-c",
-				sourceName,
-				"-o",
-				obj,
-			); err != nil {
+			if err := runCommand(srcDir, "cc", parityGrammarCCompileArgs(sourceName, obj)...); err != nil {
 				return err
 			}
 		}
@@ -1010,17 +1367,34 @@ func compileParserShared(entry parityLockEntry, repoDir, outSO, objDir string) e
 }
 
 func resolveParserSource(entry parityLockEntry, repoDir string) (string, string, error) {
+	srcDir, parserPath, _, err := resolveParserSourceWithCapture(entry, repoDir)
+	return srcDir, parserPath, err
+}
+
+func resolveParserSourceWithCapture(entry parityLockEntry, repoDir string) (string, string, bool, error) {
 	srcDir := filepath.Join(repoDir, entry.Subdir)
 	parserPath := filepath.Join(srcDir, "parser.c")
+	regenerated := false
 
-	if _, err := os.Stat(parserPath); err != nil {
+	if version, ok := parityPinnedGenerators[entry.Name]; ok {
+		// Grammars owned via internal/tablebuild (or lacking a committed
+		// parser.c) build their C oracle from the pinned src/grammar.json using
+		// the matching unmodified tree-sitter generator release. No fallback to
+		// the generator on PATH: a parser.c from another version would be a
+		// different oracle.
+		regenerated = true
+		if err := generateParserWithPinnedCLI(repoDir, srcDir, version); err != nil {
+			return "", "", regenerated, err
+		}
+	} else if _, err := os.Stat(parserPath); err != nil {
 		// Some repos don't commit parser.c. Try regenerating first, then fall
 		// back to a repo-wide search.
+		regenerated = true
 		_ = regenerateParserSource(repoDir, srcDir)
 		if _, err := os.Stat(parserPath); err != nil {
 			found, findErr := findParserC(repoDir)
 			if findErr != nil {
-				return "", "", fmt.Errorf("parser.c not found in %s", repoDir)
+				return "", "", regenerated, fmt.Errorf("parser.c not found in %s", repoDir)
 			}
 			parserPath = found
 			srcDir = filepath.Dir(found)
@@ -1029,8 +1403,9 @@ func resolveParserSource(entry parityLockEntry, repoDir string) (string, string,
 
 	if version, ok := readParserLanguageVersion(parserPath); ok &&
 		(version < parityMinLanguageVersion || version > parityMaxLanguageVersion) {
+		regenerated = true
 		if err := regenerateParserSource(repoDir, srcDir); err != nil {
-			return "", "", fmt.Errorf(
+			return "", "", regenerated, fmt.Errorf(
 				"parser.c ABI %d incompatible (need %d..%d) and regeneration failed: %w",
 				version, parityMinLanguageVersion, parityMaxLanguageVersion, err,
 			)
@@ -1038,21 +1413,57 @@ func resolveParserSource(entry parityLockEntry, repoDir string) (string, string,
 		if _, err := os.Stat(parserPath); err != nil {
 			found, findErr := findParserC(repoDir)
 			if findErr != nil {
-				return "", "", fmt.Errorf("parser.c not found after regeneration in %s", repoDir)
+				return "", "", regenerated, fmt.Errorf("parser.c not found after regeneration in %s", repoDir)
 			}
 			parserPath = found
 			srcDir = filepath.Dir(found)
 		}
 		if regeneratedVersion, ok := readParserLanguageVersion(parserPath); ok &&
 			(regeneratedVersion < parityMinLanguageVersion || regeneratedVersion > parityMaxLanguageVersion) {
-			return "", "", fmt.Errorf(
+			return "", "", regenerated, fmt.Errorf(
 				"parser.c ABI %d still incompatible after regeneration (need %d..%d)",
 				regeneratedVersion, parityMinLanguageVersion, parityMaxLanguageVersion,
 			)
 		}
 	}
 
-	return srcDir, parserPath, nil
+	return srcDir, parserPath, regenerated, nil
+}
+
+// parityPinnedGenerators names the grammars whose C oracle is written from the
+// pinned src/grammar.json by one release of the unmodified tree-sitter
+// generator: either because the pinned commit holds no parser.c (swift) or
+// because the grammar is grammargen-owned via internal/tablebuild (v0.27.1,
+// ABI 15) and its upstream commit holds an older ABI-14 parser.c (http,
+// hurl, liquid). The release is built into the parity image under
+// /opt/tree-sitter-cli/<version> (cgo_harness/docker/Dockerfile).
+var parityPinnedGenerators = map[string]string{
+	"http":   "0.27.1",
+	"hurl":   "0.27.1",
+	"liquid": "0.27.1",
+	"swift":  "0.27.2",
+}
+
+// generateParserWithPinnedCLI writes parser.c and tree_sitter/parser.h into
+// srcDir from srcDir/grammar.json with the generator release `version`, at
+// the newest ABI the harness reads.
+func generateParserWithPinnedCLI(repoDir, srcDir, version string) error {
+	root := os.Getenv("PARITY_TREE_SITTER_ROOT")
+	if root == "" {
+		root = "/opt/tree-sitter-cli"
+	}
+	bin := filepath.Join(root, version, "bin", "tree-sitter")
+	if _, err := os.Stat(bin); err != nil {
+		return fmt.Errorf("tree-sitter %s is not installed at %s (rebuild the parity image): %w", version, bin, err)
+	}
+	grammarRoot, err := findGrammarRoot(repoDir, srcDir)
+	if err != nil {
+		grammarRoot = filepath.Dir(srcDir)
+	}
+	if out, err := exec.Command(bin, "--version").CombinedOutput(); err != nil || !strings.Contains(string(out), "tree-sitter "+version) {
+		return fmt.Errorf("%s --version = %q (%v), want tree-sitter %s", bin, strings.TrimSpace(string(out)), err, version)
+	}
+	return runCommand(grammarRoot, bin, "generate", "--abi", strconv.Itoa(parityGenerateABI), "-o", srcDir, filepath.Join(srcDir, "grammar.json"))
 }
 
 func regenerateParserSource(repoDir, hintDir string) error {
@@ -1186,9 +1597,25 @@ func loadParitySharedLanguage(soPath, symbol string) (*parityCRef, error) {
 
 	return &parityCRef{
 		lang:   lang,
+		raw:    unsafe.Pointer(langPtr),
 		handle: handle,
 		soPath: soPath,
 	}, nil
+}
+
+// cOracleRawLanguage returns the TSLanguage pointer of a loaded C oracle
+// grammar for direct runtime calls the binding does not expose.
+func cOracleRawLanguage(name string) (unsafe.Pointer, error) {
+	if _, err := COracleLanguage(name); err != nil {
+		return nil, err
+	}
+	parityCRefState.mu.Lock()
+	ref := parityCRefState.refs[name]
+	parityCRefState.mu.Unlock()
+	if ref == nil || ref.raw == nil {
+		return nil, fmt.Errorf("C oracle %q has no loaded reference", name)
+	}
+	return ref.raw, nil
 }
 
 func parityDLError() string {

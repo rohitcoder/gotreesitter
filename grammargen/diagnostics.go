@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,12 +17,12 @@ import (
 // recognized even when parsing inside a production like image_name where
 // "AS" isn't directly valid but becomes valid after reducing.
 
-func buildLexModeFollowTokensFunc(tables *LRTables, tokenCount int, ng *NormalizedGrammar, keywordSymbols map[int]bool) func(int) []int {
+func buildLexModeFollowTokensFunc(tables *LRTables, tokenCount int, ng *NormalizedGrammar, keywordSymbols map[int]bool, additional ...string) func(int) []int {
 	follow := buildFollowTokensFunc(tables, tokenCount)
 	if follow == nil {
 		return nil
 	}
-	allowed := lexModeFollowTokenSet(ng, tokenCount, keywordSymbols)
+	allowed := lexModeFollowTokenSet(ng, tokenCount, keywordSymbols, additional...)
 	if len(allowed) == 0 {
 		return nil
 	}
@@ -46,7 +47,7 @@ func buildLexModeFollowTokensFunc(tables *LRTables, tokenCount int, ng *Normaliz
 	}
 }
 
-func lexModeFollowTokenSet(ng *NormalizedGrammar, tokenCount int, keywordSymbols map[int]bool) map[int]bool {
+func lexModeFollowTokenSet(ng *NormalizedGrammar, tokenCount int, keywordSymbols map[int]bool, additional ...string) map[int]bool {
 	allowed := make(map[int]bool, len(keywordSymbols)+8)
 	for sym := range keywordSymbols {
 		if sym > 0 && sym < tokenCount {
@@ -61,7 +62,7 @@ func lexModeFollowTokenSet(ng *NormalizedGrammar, tokenCount int, keywordSymbols
 		limit = len(ng.Symbols)
 	}
 	for sym := 1; sym < limit; sym++ {
-		if lexModeFollowTokenName(ng.Symbols[sym].Name) {
+		if lexModeFollowTokenName(ng.Symbols[sym].Name) || slices.Contains(additional, ng.Symbols[sym].Name) {
 			allowed[sym] = true
 		}
 	}
@@ -81,7 +82,8 @@ func lexModeFollowTokenName(name string) bool {
 // buildMissingRecoveryTokensFuncWithContext's raw (unrestricted) recovery
 // lookaheads with the same narrow "safe to widen with" allowlist already
 // used for reduce-follow widening (see buildLexModeFollowTokensFunc):
-// closing/terminator punctuation and keywords. Missing-token recovery's own
+// closing/terminator punctuation and keywords, plus grammar-selected terminals.
+// Missing-token recovery's own
 // BFS over reachable reduce-chains is, by construction, close to unique per
 // LR state (every state's reachable-reduce graph differs), so admitting its
 // FULL raw result into every state's lex mode multiplies the number of
@@ -98,7 +100,7 @@ func lexModeFollowTokenName(name string) bool {
 // benefit.
 //
 // KNOWN GAP: because the allowlist admits only closing/terminator
-// punctuation and keywords, missing-token recovery can no longer see
+// punctuation and keywords by default, missing-token recovery can no longer see
 // expression-start lookaheads (identifiers, literals, prefix operators) that
 // the raw BFS would otherwise have surfaced. An incomplete-expression tail
 // with NO trailing closing punctuation at all is therefore not flagged as an
@@ -118,12 +120,12 @@ func lexModeFollowTokenName(name string) bool {
 // Evaluate this as a dedicated experiment in the blob-consolidation round —
 // both swift and go consume this function, so any change here re-triggers a
 // full regen+reverify of both blobs.
-func buildLexModeMissingRecoveryTokensFunc(ctx context.Context, tables *LRTables, tokenCount int, terminalPatterns []TerminalPattern, skipExtras map[int]bool, ng *NormalizedGrammar, keywordSymbols map[int]bool) func(int) []int {
+func buildLexModeMissingRecoveryTokensFunc(ctx context.Context, tables *LRTables, tokenCount int, terminalPatterns []TerminalPattern, skipExtras map[int]bool, ng *NormalizedGrammar, keywordSymbols map[int]bool, additional ...string) func(int) []int {
 	raw := buildMissingRecoveryTokensFuncWithContext(ctx, tables, tokenCount, terminalPatterns, skipExtras)
 	if raw == nil {
 		return nil
 	}
-	allowed := lexModeFollowTokenSet(ng, tokenCount, keywordSymbols)
+	allowed := lexModeFollowTokenSet(ng, tokenCount, keywordSymbols, additional...)
 	if len(allowed) == 0 {
 		return raw
 	}
@@ -684,8 +686,20 @@ type ConflictDiag struct {
 	Resolution    string     // how it was resolved (or "GLR" if kept)
 	IsMergedState bool       // was this state produced by LALR merging?
 	MergeCount    int        // how many merge origins this state has
+
+	// noPrecShift records that a shift won with neither precedence above
+	// zero and no right associativity: the condition the LR-split oracle
+	// uses to pick candidates. It is kept apart from Resolution so that a
+	// more precise message does not change which states are split.
+	noPrecShift bool
 }
 
+// String formats the conflict as multi-line text for a report. It gives the
+// kind, the state and the lookahead symbol, then one line per conflicting
+// action (a shift target, or a reduced production with its precedence and, for
+// shift/reduce conflicts, its associativity), then the Resolution. Symbol names
+// come from ng; a symbol id outside ng.Symbols prints as sym_N. Every reduce
+// action's production index must be valid in ng.Productions.
 func (d *ConflictDiag) String(ng *NormalizedGrammar) string {
 	var b strings.Builder
 	symName := func(id int) string {
@@ -875,24 +889,15 @@ func resolveConflictsWithDiagAndTrace(ctx context.Context, tables *LRTables, ng 
 					for _, a := range acts {
 						if a.kind == lrReduce {
 							p := &ng.Productions[a.prodIdx]
-							if p.Prec > 0 || resolved[0].prec > 0 {
-								diag.Resolution = fmt.Sprintf("shift wins (prec %d > %d)", resolved[0].prec, p.Prec)
-							} else if p.Assoc == AssocRight {
-								diag.Resolution = "shift wins (right-associative)"
-							} else {
-								diag.Resolution = "shift wins (default yacc behavior)"
-							}
+							diag.Resolution = shiftWinsResolution(resolved[0].prec, p)
+							diag.noPrecShift = p.Prec <= 0 && resolved[0].prec <= 0 && p.Assoc != AssocRight
 							break
 						}
 					}
 				}
 			case len(resolved) == 1 && resolved[0].kind == lrReduce:
 				prod := &ng.Productions[resolved[0].prodIdx]
-				if prod.Assoc == AssocLeft {
-					diag.Resolution = "reduce wins (left-associative)"
-				} else {
-					diag.Resolution = fmt.Sprintf("reduce wins (prec %d)", prod.Prec)
-				}
+				diag.Resolution = reduceWinsResolution(prod, acts, hasShift)
 			case len(resolved) == 0:
 				diag.Resolution = "error (non-associative)"
 			}
@@ -933,6 +938,14 @@ func Validate(g *Grammar) []string {
 		for _, ref := range refs {
 			if !defined[ref] {
 				warnings = append(warnings, fmt.Sprintf("rule %q references undefined symbol %q", name, ref))
+			}
+		}
+	}
+	// Check extras references.
+	for _, extra := range g.Extras {
+		for _, ref := range collectSymbolRefs(extra) {
+			if !defined[ref] {
+				warnings = append(warnings, fmt.Sprintf("extras references undefined symbol %q", ref))
 			}
 		}
 	}
@@ -1045,8 +1058,9 @@ func RunTests(g *Grammar) error {
 			continue
 		}
 
-		sexp := tree.RootNode().SExpr(lang)
-		hasError := strings.Contains(sexp, "ERROR")
+		root := tree.RootNode()
+		sexp := root.SExpr(lang)
+		hasError := root == nil || root.HasErrorOrMissing() || tree.ParseStoppedEarly()
 
 		if tc.ExpectError {
 			if !hasError {
@@ -1103,6 +1117,9 @@ func GenerateWithReport(g *Grammar) (*GenerateReport, error) {
 func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOptions) (*GenerateReport, error) {
 	if opts.disableLexStateMinimize {
 		bgCtx = withLexMinimizeDisabled(bgCtx)
+	}
+	if g.TableBuilder != "" {
+		return generateWithTableBuilder(bgCtx, g, opts)
 	}
 	report := &GenerateReport{}
 	trace := newPhaseTrace(g)
@@ -1198,7 +1215,11 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 					splitCount, sr.NewStatesAdded, splitErr)
 			}
 
-			diagsAfter, _, _ := resolveConflictsWithDiag(bgCtx, tables, ng, prov)
+			diagsAfter, _, resolveErr := resolveConflictsWithDiag(bgCtx, tables, ng, prov)
+			if resolveErr != nil {
+				endPhase(map[string]any{"enabled": g.EnableLRSplitting, "error": true})
+				return nil, fmt.Errorf("resolve conflicts after LR split: %w", resolveErr)
+			}
 			sr.ConflictsAfter = len(diagsAfter)
 
 			glrAfter := 0
@@ -1214,7 +1235,7 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 				(extTokenCandidates > 0 && splitCount > 0)
 
 			if !keepSplit {
-				tables, err = buildLRTables(ng)
+				tables, _, err = buildLRTablesInternal(bgCtx, ng, false)
 				if err != nil {
 					endPhase(map[string]any{"enabled": g.EnableLRSplitting, "error": true})
 					return nil, fmt.Errorf("rebuild LR tables after split rollback: %w", err)
@@ -1226,6 +1247,7 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 				sr.StatesSplit = 0
 				sr.NewStatesAdded = 0
 				sr.ConflictsAfter = sr.ConflictsBefore
+				sr.GLRAfter = sr.GLRBefore
 				sr.Error = fmt.Errorf("rollback: conflicts %d -> %d, GLR conflicts %d -> %d (not reduced)",
 					len(diags), len(diagsAfter), glrBefore, glrAfter)
 			} else if opts.includeDiagnostics {
@@ -1259,6 +1281,12 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 		endPhase(endFields)
 	}
 
+	if ng.CompactParseStates {
+		endPhase = trace.start("minimize_parse_states", trace.lrCounters(tables))
+		minimizeParseStates(tables, ng)
+		endPhase(trace.lrCounters(tables))
+	}
+
 	endPhase = trace.start("add_nonterminal_extra_chains", trace.lrCounters(tables))
 	if err := addNonterminalExtraChainsGuarded(tables, ng, lrCtx); err != nil {
 		endPhase(map[string]any{"error": true})
@@ -1270,6 +1298,9 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 	}
 	endPhase(endFields)
 
+	if ng.effectiveMetadata {
+		ng.collectCompletedProductionOrder(lrCtx)
+	}
 	lrCtx.releaseScratch()
 	prov = nil
 	lrCtx = nil
@@ -1317,7 +1348,7 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 				allSyms[e] = true
 			}
 		}
-		lexModes = []lexModeSpec{{validSymbols: allSyms, skipWhitespace: true}}
+		lexModes = []lexModeSpec{{validSymbols: allSyms, skipWhitespace: true, explicitEOF: g.ExplicitLexerEOF, acceptEnd: g.ExplicitLexerEOF}}
 		stateToMode = make([]int, tables.StateCount)
 	} else {
 		lexModes, stateToMode, afterWSModes, err = computeLexModesWithContext(bgCtx,
@@ -1339,16 +1370,25 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 			ng.WordSymbolID,
 			keywordSet,
 			termPatSyms,
-			buildLexModeFollowTokensFunc(tables, tokenCount, ng, keywordSet),
-			buildLexModeMissingRecoveryTokensFunc(bgCtx, tables, tokenCount, ng.Terminals, skipExtras, ng, keywordSet),
+			buildLexModeFollowTokensFunc(tables, tokenCount, ng, keywordSet, g.RecoveryLookaheadTokens...),
+			buildLexModeMissingRecoveryTokensFunc(bgCtx, tables, tokenCount, ng.Terminals, skipExtras, ng, keywordSet, g.RecoveryLookaheadTokens...),
 			suppressAfterWhitespaceSymbols(g, ng),
 			patternSyms,
 			zeroWidthSyms,
+			g.ExplicitLexerEOF,
 		)
 		if err != nil {
 			endPhase(map[string]any{"error": true})
 			return nil, fmt.Errorf("compute lex modes: %w", err)
 		}
+	}
+	// Recovery has no valid parser context. Keep its fixed terminals separate
+	// from ordinary modes: making '=' available in a block-start mode, for
+	// example, changes which missing-token recovery the parser can attempt.
+	errorModeIndex := -1
+	if g.SeparateErrorLexMode {
+		errorModeIndex = len(lexModes)
+		lexModes = append(lexModes, errorRecoveryLexMode(lexModes[stateToMode[0]], ng.Terminals))
 	}
 	endPhase(map[string]any{
 		"lex_modes":       len(lexModes),
@@ -1358,7 +1398,21 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 	})
 
 	endPhase = trace.start("build_lex_dfa", map[string]any{"lex_modes": len(lexModes), "terminals": len(ng.Terminals), "extras": len(ng.ExtraSymbols)})
-	lexStates, lexModeOffsets, err := buildLexDFA(bgCtx, ng.Terminals, ng.ExtraSymbols, skipExtras, lexModes)
+	var lexStates []gotreesitter.LexState
+	var lexModeOffsets []int
+	if g.ExternalLexerOnly {
+		if len(ng.ExternalSymbols) == 0 || ng.TokenCount() != len(ng.ExternalSymbols)+1 ||
+			len(ng.Terminals) != 0 || len(ng.KeywordEntries) != 0 {
+			endPhase(map[string]any{"error": true})
+			return nil, fmt.Errorf("external-only lexer requires only external terminals and builtin end")
+		}
+		// All modes delegate whitespace to the scanner. Once it declines,
+		// the empty internal lexer accepts the builtin end token.
+		lexStates = []gotreesitter.LexState{{Default: -1, EOF: -1}}
+		lexModeOffsets = make([]int, len(lexModes))
+	} else {
+		lexStates, lexModeOffsets, err = buildLexDFA(bgCtx, ng.Terminals, ng.ExtraSymbols, skipExtras, lexModes)
+	}
 	if err != nil {
 		endPhase(map[string]any{"error": true})
 		return nil, fmt.Errorf("build lex DFA: %w", err)
@@ -1381,13 +1435,42 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 	endPhase(map[string]any{"keyword_lex_states": len(keywordLexStates)})
 
 	endPhase = trace.start("assemble", map[string]any{"states": tables.StateCount, "lex_states": len(lexStates)})
-	lang, err := assemble(ng, tables, lexStates, stateToMode, lexModeOffsets, afterWSModes)
+	lang, err := assemble(ng, tables, lexStates, stateToMode, lexModeOffsets, afterWSModes, errorModeIndex)
 	if err != nil {
 		endPhase(map[string]any{"error": true})
 		return nil, fmt.Errorf("assemble: %w", err)
 	}
+	if g.ExternalLexerOnly {
+		if err := lang.SetLexerEndStates([]uint32{0}); err != nil {
+			endPhase(map[string]any{"error": true})
+			return nil, fmt.Errorf("assemble external-only lexer: %w", err)
+		}
+	}
+	if g.CCompatibleParseActions {
+		// The C action loop stops at a shift. Keep reduction order and
+		// existing table group indices while moving each shift to the end.
+		for _, entry := range lang.ParseActions {
+			actions := entry.Actions
+			sort.SliceStable(actions, func(i, j int) bool {
+				return actions[i].Type != gotreesitter.ParseActionShift && actions[j].Type == gotreesitter.ParseActionShift
+			})
+		}
+	}
+	if g.ExplicitLexerEOF {
+		for _, terminal := range ng.Terminals {
+			if !isBareNUL(terminal.Rule) {
+				continue
+			}
+			id := terminal.SymbolID
+			lang.ZeroWidthTokens[id] = false
+			if lang.SymbolNames[id] == "\x00" {
+				// C exposes the anonymous NUL terminal as an empty C string.
+				lang.SymbolNames[id] = ""
+				lang.SymbolMetadata[id].Name = ""
+			}
+		}
+	}
 	lang.Name = g.Name
-	lang.WantsForest = g.WantsForest
 
 	repairGeneratedCompatibilitySymbols(lang)
 
@@ -1433,4 +1516,44 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 // conflicts, split metadata, warnings, and final table counts.
 func generateDiagnosticsReport(g *Grammar) (*GenerateReport, error) {
 	return generateWithReport(g, reportBuildOptions{includeDiagnostics: true})
+}
+
+// shiftWinsResolution names the rule that let a shift win against the
+// reduce of production p. A shift with higher precedence wins on precedence,
+// including a shift at precedence 0 against a negative-precedence reduce.
+// Equal precedence with a right-associative production wins on associativity.
+// Equal zero precedence is the default yacc rule. Any other outcome came from
+// a conflict heuristic in resolveActionConflict.
+func shiftWinsResolution(shiftPrec int, p *Production) string {
+	switch {
+	case shiftPrec > p.Prec:
+		return fmt.Sprintf("shift wins (prec %d > %d)", shiftPrec, p.Prec)
+	case shiftPrec == p.Prec && p.Assoc == AssocRight:
+		return "shift wins (right-associative)"
+	case shiftPrec == 0 && p.Prec == 0:
+		return "shift wins (default yacc behavior)"
+	default:
+		return fmt.Sprintf("shift wins (conflict heuristic; prec %d vs %d)", shiftPrec, p.Prec)
+	}
+}
+
+// reduceWinsResolution names the rule that let the reduce of prod win. Left
+// associativity decides only when the shift has the same precedence; a
+// reduce with higher precedence wins on precedence.
+func reduceWinsResolution(prod *Production, acts []lrAction, hasShift bool) string {
+	if hasShift {
+		for _, a := range acts {
+			if a.kind != lrShift {
+				continue
+			}
+			switch {
+			case prod.Prec > a.prec:
+				return fmt.Sprintf("reduce wins (prec %d > %d)", prod.Prec, a.prec)
+			case prod.Prec == a.prec && prod.Assoc == AssocLeft:
+				return "reduce wins (left-associative)"
+			}
+			break
+		}
+	}
+	return fmt.Sprintf("reduce wins (prec %d)", prod.Prec)
 }

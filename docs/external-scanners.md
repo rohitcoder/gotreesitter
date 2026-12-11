@@ -106,7 +106,7 @@ type ExternalScanner interface {
 ```
 
 Here is the lifecycle, as the runtime actually drives it
-(`parser_dfa_token_source.go`):
+(`ccore_scanner.go` and `internal/ccore`):
 
 - The runtime calls `Create` when it initializes a token source for a
   parse; the returned payload is passed to every other method. Use a
@@ -122,8 +122,9 @@ Here is the lifecycle, as the runtime actually drives it
   empty snapshot as a reset to initial state.
 - `Scan` returns true if it recognized a token. On true, the runtime reads
   the result from the lexer (symbol + span). On false, the runtime
-  discards position effects (it does not discard state effects — see
-  `FailurePreservingExternalScanner` below).
+  discards position effects and restores the serialized start state by
+  default. Implement `FailureStateRetainingExternalScanner` only when the
+  failed-scan state change is required by the next scan.
 
 ### The dual numbering contract (differs from C!)
 
@@ -140,26 +141,27 @@ space — unlike C, where `result_symbol` takes the same enum used to index
   ID** — that is, `lang.ExternalSymbols[i]`, not `i`.
 
 Every scanner in this repo therefore keeps two constant sets (see
-`grammars/svelte_scanner.go` for the pattern): token indexes for gating,
+`grammars/runtime/svelte_scanner.go` and `grammars/runtime/svelte_scanner_c.go` for the pattern): token indexes for gating,
 and symbol IDs for results. Resolve the symbols from the Language at
 construction time, rather than hard-coding them.
 
 ### The lexer API
 
-From `external_lexer.go`, with C equivalents:
+From `internal/scanner/external_lexer.go`, with C equivalents:
 
 | Go | C | Semantics |
 |---|---|---|
 | `Lookahead() rune` | `lexer->lookahead` | Current rune; `0` at EOF. |
+| `EOF() bool` | `lexer->eof(lexer)` | True at the end of the input. `Lookahead() == 0` is also true for a NUL byte inside the input; use `EOF` where the C scanner calls `eof`. |
 | `Advance(skip bool)` | `lexer->advance(lexer, skip)` | Consume one rune. `skip=true` moves the token *start* forward (whitespace exclusion) and — exactly like C — does **not** move the token end; `MarkEnd` is the only way to set the end. |
 | `MarkEnd()` | `lexer->mark_end(lexer)` | Set token end = current position. |
 | `SetResultSymbol(sym Symbol)` | `lexer->result_symbol = ...` | See numbering contract above. |
-| `Column() uint32` | `lexer->get_column(lexer)` | 0-based column at the cursor. |
+| `Column() uint32` | `lexer->get_column(lexer)` | Code points since the start of the current line (0-based). A leading byte order mark does not count. Token `StartPoint`/`EndPoint` columns stay byte offsets; only `Column()` counts code points. |
 | `HasPreviousBytes(text string) bool` | (no C equivalent) | True if the bytes immediately before the cursor equal `text`; used to guard content tokens when merged parser states expose them too broadly. |
 | `AdvanceSpaces(skip bool) int`, `AdvanceUntilNewline(skip bool) int` | (helpers) | Bulk equivalents of repeated `Advance` for ASCII-space runs / to-end-of-line runs. |
 
 You must not reinvent these span rules — they mirror C `ts_lexer` exactly,
-and the comments in `external_lexer.go` document why:
+and the comments in `internal/scanner/external_lexer.go` document why:
 
 - If `Scan` returns true and you never called `MarkEnd`, the end defaults
   to the current cursor, including cursor movement from `Advance(true)`.
@@ -304,7 +306,8 @@ numbering, use the public remapper:
   declare true only if reusing subtrees across edits is safe for your
   state. Stateless scanners: yes. Returning false is an explicit opt-out;
   not implementing the interface is also treated as uncertified and fails
-  closed. Python, Mojo, and Starlark currently return false.
+  closed. Python returns true after complete checkpoint restoration; Mojo and
+  Starlark still return false.
 - `CheckpointedExternalScanner` (`UsesExternalScannerCheckpoints() bool`):
   declare true only when every non-empty `Serialize` result is a complete,
   collision-free encoding of the payload values that can affect a later scan.
@@ -312,11 +315,24 @@ numbering, use the public remapper:
   zero means "checkpoint absent" and reuse fails closed at that boundary. The
   empty payload itself must have a non-empty encoding so it is distinguishable
   from absence. Reuse compares the live start state and restores the recorded
-  end state. SQL, CMake, and HTML use this route; Python, Mojo, and Starlark
-  record checkpoints but still opt out of reuse. The shared HTML-family tag
-  encoding is exact and fails closed when depth, custom-name length, or buffer
-  capacity cannot represent the complete state; Svelte still opts out pending
-  certification of its additional raw-text and expression-block behavior.
+  end state. SQL, CMake, HTML, Vue, Svelte, and Python use this route; Mojo and
+  Starlark record checkpoints but still opt out of reuse. The shared HTML-family
+  tag encoding is exact and fails closed when depth, custom-name length, or
+  buffer capacity cannot represent the complete state. Vue and Svelte were
+  compared with their pinned C scanners call by call (`cmd/scannercert`, the
+  scandiff harness) before they opted in, including Svelte's raw-text and
+  expression-block scans.
+  Python counts indentation with the `uint16` counter used by the locked
+  `tree-sitter-python` commit `26855eabccb19c6abf499fbc5b8dc7cc9ab8bc64`.
+  Its checkpoint bytes are ephemeral snapshots; compact materialization copies
+  them into tree sidecars before the parser-core store is released. Do not
+  retain checkpoint IDs or buffer pointers across that boundary.
+- `IncrementalPrefixFrontierExternalScanner`
+  (`RequiresIncrementalPrefixFrontierProof() bool`): require a fresh parse
+  after a changed-length or changed-point edit before the second top-level
+  sibling. Use this only when scanner state depends on the old reduction
+  frontier. Python enables it for indentation ownership. Other certified
+  checkpoint scanners keep their existing reuse contracts.
 - `ErrorTreeIncrementalReuseExternalScanner`
   (`SupportsIncrementalReuseFromErrorTree() bool`): an optional narrower gate
   for a scanner whose clean-tree checkpoints are certified but whose recovery
@@ -330,258 +346,45 @@ numbering, use the public remapper:
 - `FailurePreservingExternalScanner` (`PreservesStateOnScanFailure() bool`):
   declare true if `Scan` returning false never mutated the payload — this
   lets the runtime skip defensive state snapshots on the hot path.
+- `FailureStateRetainingExternalScanner` (`RetainsStateOnScanFailure() bool`):
+  declare true only when a failed scan changes serialized state that the next
+  scan must read. The runtime records that actual end state at an internal
+  token boundary. No built-in scanner uses this route now (Swift's earlier port
+  did, for a carried trivia rune that the pinned C scanner does not have).
+  Retention takes precedence if a scanner reports both failure capabilities. Each
+  alternate retry starts from the original snapshot. If all retries fail, only
+  the terminal failed attempt remains live.
 
-### Incremental-reuse certification matrix
+### Incremental reuse
 
-This matrix records the production contract for every external scanner in
-the built-in registry. It is derived from the registration files under
-`grammars/z_subset_scanner_register_*.go` and the runtime gate in
-`languageSupportsIncrementalReuse`:
-
-- **certified reuse** means the registered scanner implements
-  `IncrementalReuseExternalScanner` and returns true. A changed edit may
-  enter old-tree subtree reuse, subject to the normal dirty-span,
-  fragility, byte-equality, and scanner-boundary gates.
-- **bounded reuse** records a narrower certified route. Dart is source-bounded
-  to 256 KiB; larger sources fall back with
-  `dart_large_external_scanner_unsupported`. HTML is clean-old-tree bounded;
-  error-bearing old trees fall back with
-  `external_scanner_error_tree_unsupported`.
-- **fallback (explicit opt-out)** means the scanner implements the
-  interface and returns false.
-- **fallback (uncertified)** means the scanner does not implement the
-  interface. For either fallback status, once the preliminary
-  token-invariant leaf fast path declines, `ParseIncremental` ignores the
-  old tree and runs the same production full-parse and retry path as
-  `Parse`. `ParseIncrementalProfiled` reports `ReuseUnsupported=true`,
-  `ReuseUnsupportedReason="external_scanner_unsupported"`, no old-tree
-  reuse route, and no reused bytes or subtrees.
-
-The token-invariant leaf exception is intentionally narrow: on a production
-tree, a same-length edit that independently reauthenticates the same leaf
-token may return before the scanner gate. That is not certification for
-general scanner-dependent subtree reuse. Likewise, scanner checkpoints do
-not certify a scanner by themselves: CMake, SQL, and HTML opt in, while Python,
-Mojo, Starlark, and Svelte explicitly opt out. Custom
-`TokenSource` implementations have their own
-`IncrementalReuseTokenSource` contract and are outside this registry matrix.
-The registered Markdown and Markdown Inline scanners remain uncertified, so
-changed-token or shape-changing edits take the production full-parse fallback
-rather than scanner-dependent reuse.
-
-PowerShell's scanner is stateless: it recognizes one zero-width statement
-terminator from the current lookahead and valid-symbol set, carries no payload,
-and has no stateful here-string handling. It therefore uses the same stateless
-quiescence proof as Go rather than the checkpoint route. Its focused
-certification crosses changed-length edits at multiple positions and requires
-incremental trees to match fresh production parses. The representative 137 KiB
-near-top insert currently ratchets a conservative 5% reused-byte floor: scanner
-admission is solved, but source-wide non-leaf ownership and stale-boundary
-rejections remain a separate performance frontier rather than an O(edit)
-claim.
-
-The same capability proof now applies to Cue, D, Elixir, and Erlang. Each
-scanner has a nil payload, empty serialization, and reads only local lookahead
-plus parser-provided valid symbols. Their shared fresh-oracle matrix covers
-changed-length insert/delete/replace edits at the start, middle, and end of a
-4 KiB clean corpus, plus a 137 KiB macro witness with measured reuse floors.
-Because that wave exposed stale top-level reduction ownership in Cue, newly
-admitted stateless scanners additionally require an exact recorded pre-goto
-frontier before whole-sibling transfer; legacy scanner lanes retain their
-existing measured contract until the broader ownership proof is complete.
-
-The next stateless wave admits Gleam, Move, Tcl, and WGSL through the same
-matrix and ownership gate. Their 137 KiB witnesses ratchet conservative reuse
-floors of 3%, 5%, 32 bytes, and 45%, respectively; these are correctness and
-admission floors, not claims that the remaining ownership rejection frontier
-is performant.
-
-AWK, KDL, Nix, Squirrel, and Uxntal now exercise the same scanner proof through
-the GSS forest route. Forest reuse no longer has a language-name admission
-list: clean forest trees must have a quiescence-proven scanner class, and every
-top-level transfer must match the exact `PreGotoState` that owned the original
-reduction. The focused matrix crosses three changed-length edit classes at the
-start, middle, and end of 4 KiB fixtures plus a 137 KiB witness, comparing full
-incremental tree serialization with a fresh parse.
-
-Stateful forest admission uses the same capability rule rather than a second
-language list: the scanner must opt into both incremental reuse and complete
-checkpoints. Forest tokenization requires a non-empty start and end snapshot at
-every reachable non-EOF token boundary. If either serialization is absent, the
-forest declines with `scanner_checkpoint_unavailable`; automatic routing falls
-back to production and the diagnostic forest entry point returns the decline.
-The checkpoint store independently rejects one-sided records, so two
-unrepresentable states can never authenticate by comparing equal empty byte
-slices. A length-changing HTML witness proves useful old-tree reuse and deep
-fresh-tree equality, while a synthetic checkpoint scanner that always returns
-an absent snapshot proves the generalized route fails closed.
-
-The same proof and matrix also admit EditorConfig, Fennel, Fish, GN, Janet,
-Julia, Less, Liquid, Pkl, Racket, TableGen, and Yuck. Their macro witnesses
-carry measured floors from 20% to 90% where ownership reuse is broad;
-Fish retains a 32-byte floor because its scanner is certified but top-level
-ownership rejection still dominates. The low floor is recorded as a parser
-performance residual, not inflated into a scanner-safety blocker.
-
-Comment, Dhall, DTD, Foam, Godot Resource, Kconfig, Odin, and RON complete the
-next stateless certification wave. Their scanners carry nil payloads, emit
-empty checkpoints, and base every scan solely on local lookahead and the
-parser-provided valid-symbol set. The shared fresh-tree matrix covers
-insert/delete/changed-length replacement at three positions in clean 4 KiB
-fixtures plus a representative 137 KiB edit. Macro reuse floors are 3%, 60%,
-90%, 10%, 15%, 16 bytes, 10%, and 70%, respectively. Kconfig's low floor is a
-parser ownership/performance residual; it is not a scanner-safety exception.
-
-SQL's state proof is explicit: the payload is either empty or exactly one
-active PostgreSQL dollar-quote tag. The empty state has a one-byte marker;
-representable non-empty states serialize as the tag plus a trailing NUL. A tag
-larger than the runtime's 4096-byte checkpoint buffer remains valid SQL and is
-accepted during full parsing, but serializes to zero so any affected reuse
-boundary fails closed. Failed scans do not mutate the tag. The certification
-matrix is exercised at roughly 20 KiB and 137 KiB across clean/recovered
-inputs, three changed-length edit classes, and three positions, with an opt-in
-1 MiB catastrophe lane. That lane proves fresh equality, accepted EOF, and
-source-linear resource ceilings; it does not claim O(edit). The latest 1 MiB
-run reached about 1.07 GiB maximum RSS (an earlier run reached about 1.39 GiB),
-so allocation/RSS scaling remains an open performance residual rather than
-part of #430's sound-admission closure.
-
-HTML's state proof is the complete open-tag stack. The inherited wire format
-retains its two-count header, but serialization now preflights the entire state
-and returns zero instead of truncating excessive depth, custom names longer
-than 255 bytes, or a stack that exceeds the 4096-byte checkpoint buffer.
-Deserialization rejects unequal counts, invalid tag types, truncated entries,
-and trailing bytes. Failed scans preserve the tag stack. Clean-tree
-certification crosses insert/delete/changed-length replace edits at the start,
-middle, and end of a roughly 4 KiB stateful document plus a representative
-137 KiB edit, requiring actual old-tree reuse and deep equality with a fresh
-parse. A recovery witness exposed unresolved error-tree ownership, so that
-route explicitly fails closed pending its own certification rather than
-silently widening HTML admission.
-
-| Language | Changed-edit contract |
-|---|---|
-| `agda` | fallback (uncertified) |
-| `angular` | fallback (uncertified) |
-| `arduino` | fallback (uncertified) |
-| `astro` | fallback (uncertified) |
-| `awk` | certified reuse |
-| `bash` | fallback (uncertified) |
-| `beancount` | fallback (uncertified) |
-| `bicep` | fallback (uncertified) |
-| `bitbake` | fallback (uncertified) |
-| `blade` | fallback (uncertified) |
-| `c_sharp` | fallback (uncertified) |
-| `caddy` | fallback (uncertified) |
-| `cairo` | fallback (uncertified) |
-| `cmake` | certified reuse |
-| `cobol` | fallback (uncertified) |
-| `comment` | certified reuse |
-| `cooklang` | fallback (uncertified) |
-| `cpp` | fallback (uncertified) |
-| `crystal` | fallback (uncertified) |
-| `css` | certified reuse |
-| `cuda` | fallback (uncertified) |
-| `cue` | certified reuse |
-| `d` | certified reuse |
-| `dart` | bounded reuse (up to 256 KiB) |
-| `dhall` | certified reuse |
-| `disassembly` | fallback (uncertified) |
-| `djot` | fallback (uncertified) |
-| `dockerfile` | fallback (uncertified) |
-| `doxygen` | fallback (uncertified) |
-| `dtd` | certified reuse |
-| `earthfile` | fallback (uncertified) |
-| `editorconfig` | certified reuse |
-| `elixir` | certified reuse |
-| `elm` | fallback (uncertified) |
-| `erlang` | certified reuse |
-| `fennel` | certified reuse |
-| `firrtl` | fallback (uncertified) |
-| `fish` | certified reuse |
-| `foam` | certified reuse |
-| `fortran` | fallback (uncertified) |
-| `fsharp` | fallback (uncertified) |
-| `gdscript` | fallback (uncertified) |
-| `gitcommit` | fallback (uncertified) |
-| `gleam` | certified reuse |
-| `gn` | certified reuse |
-| `go` | certified reuse |
-| `godot_resource` | certified reuse |
-| `hack` | fallback (uncertified) |
-| `haskell` | fallback (uncertified) |
-| `haxe` | fallback (uncertified) |
-| `hcl` | fallback (uncertified) |
-| `hlsl` | fallback (uncertified) |
-| `html` | bounded reuse (clean old trees) |
-| `janet` | certified reuse |
-| `javascript` | certified reuse |
-| `jsdoc` | fallback (uncertified) |
-| `jsonnet` | fallback (uncertified) |
-| `julia` | certified reuse |
-| `just` | fallback (uncertified) |
-| `kconfig` | certified reuse |
-| `kdl` | certified reuse |
-| `kotlin` | fallback (uncertified) |
-| `less` | certified reuse |
-| `liquid` | certified reuse |
-| `lua` | fallback (uncertified) |
-| `luau` | fallback (uncertified) |
-| `markdown` | certified reuse |
-| `markdown_inline` | fallback (uncertified) |
-| `matlab` | fallback (uncertified) |
-| `mojo` | fallback (explicit opt-out) |
-| `move` | certified reuse |
-| `nginx` | fallback (uncertified) |
-| `nickel` | fallback (uncertified) |
-| `nim` | fallback (uncertified) |
-| `nix` | certified reuse |
-| `norg` | fallback (uncertified) |
-| `nushell` | fallback (uncertified) |
-| `ocaml` | fallback (uncertified) |
-| `odin` | certified reuse |
-| `org` | fallback (uncertified) |
-| `perl` | fallback (uncertified) |
-| `php` | fallback (uncertified) |
-| `pkl` | certified reuse |
-| `powershell` | certified reuse |
-| `properties` | fallback (uncertified) |
-| `pug` | fallback (uncertified) |
-| `purescript` | fallback (uncertified) |
-| `python` | fallback (explicit opt-out) |
-| `r` | fallback (uncertified) |
-| `racket` | certified reuse |
-| `rescript` | fallback (uncertified) |
-| `ron` | certified reuse |
-| `rst` | fallback (uncertified) |
-| `ruby` | fallback (uncertified) |
-| `rust` | fallback (uncertified) |
-| `scala` | fallback (uncertified) |
-| `scss` | certified reuse |
-| `sql` | certified reuse |
-| `squirrel` | certified reuse |
-| `starlark` | fallback (explicit opt-out) |
-| `svelte` | fallback (explicit opt-out) |
-| `swift` | fallback (uncertified) |
-| `tablegen` | certified reuse |
-| `tcl` | certified reuse |
-| `teal` | fallback (uncertified) |
-| `templ` | fallback (uncertified) |
-| `tlaplus` | fallback (uncertified) |
-| `toml` | certified reuse |
-| `tsx` | certified reuse |
-| `typescript` | certified reuse |
-| `typst` | fallback (uncertified) |
-| `uxntal` | certified reuse |
-| `vhdl` | fallback (uncertified) |
-| `vue` | fallback (uncertified) |
-| `wgsl` | certified reuse |
-| `wolfram` | fallback (uncertified) |
-| `xml` | fallback (uncertified) |
-| `yaml` | fallback (uncertified) |
-| `yuck` | certified reuse |
+On `internal/ccore`, all **206/206** built-in grammars (including all **118**
+with external scanners) use C-faithful serialized scanner checkpoints for
+incremental reuse — see
+[Registering a port for the C-faithful core](#registering-a-port-for-the-c-faithful-core),
+`testdata/ccore_certificates.json`, and [grammar-dashboard.md](grammar-dashboard.md).
 
 ## Hard-learned behavioral contracts
+
+### Unreleased byte-equivalence contract
+
+`ASCIIEquivalenceExternalScanner` declares interchangeable ASCII bytes for
+bounded token-invariant reuse. Zero means unknown. Equal nonzero classes certify
+substitutions in every surrounding source, at every scan origin.
+
+For every payload and valid-symbol mask, substitutions must preserve:
+
+- Scan success and failure.
+- Cursor positions, marks, and result symbols.
+- Final scanner state, including state absent from serialization.
+- The maximum examined source position.
+
+The classification must remain pure and immutable for each scanner binding.
+Return zero for non-ASCII bytes. This contract does not certify statelessness
+or general subtree reuse. The parser also authenticates internal lexer reads
+and source-sensitive parser rules before it permits token-invariant reuse.
+Unknown custom token-source coverage requires reparsing.
+
+### Token-source behavior
 
 These four contracts came out of this project's C-parity work. They apply
 mainly when you implement a **full custom `TokenSource`** (parser_api.go:
@@ -618,21 +421,18 @@ true there is correct only for genuine zero-width EOF-terminator tokens
 frontier with the most permissive lex mode — `LexModes[0]`, the
 ERROR_STATE mode — and the faithful C recovery port expects the same:
 after `SetParserState(0)`, tokens should carry error-mode identity. The
-built-in DFA token source honors this. The runtime discovers the
-capability through the `errorModeLexingTokenSource` interface in
-`parser_api.go` (`lexesErrorModeAtErrorState() bool`), but state this
-honestly: that method name is unexported, so **an out-of-tree token source
-cannot currently declare the capability**, even if it implements the
-behavior (Go's unexported interface methods are package-scoped). Here is
-what happens instead (`parser_recover_c.go`,
-`cRecoverCustomSourceEligibleFor`): if your source supports `SkipToByte`,
-the grammar has usable lex tables, **and it has no external
-scanner/symbols**, the engine substitutes its own DFA in error mode and
-resyncs your source afterward. Otherwise recovery decisions can diverge
-from C on error-bearing inputs. Until the marker is exported, implement
-`SetParserState(0)` to mean most-permissive lexing anyway (it is the
-correct behavior), support `SkipToByte`, and test error inputs against
-the C oracle rather than assuming they behave correctly.
+built-in DFA token source honors this.
+
+A caller `TokenSource` is handled by `ccoreStreamAdapter` in
+`internal/engine/ccore_bind.go`. The core does not lex for a stream: it skips
+its own DFA, external scanner, keyword promotion, and error skip
+(`streamLex` in `internal/ccore/lexer.go`). In error recovery the core asks
+the stream for a token at parse state 0, and the adapter forwards that state
+through `SetParserState(0)` before it calls `Next`. The engine does not
+substitute its own DFA, so your source alone decides what error-mode lexing
+returns. Implement `SetParserState(0)` to mean most-permissive lexing, support
+`SkipToByte`, and test error inputs against the C oracle. Recovery can diverge
+from C on error-bearing inputs if your source lexes state 0 differently.
 
 **(d) Parser-state plumbing for TokenSource implementers.** The parser
 feeds context through optional, structurally matched methods (all
@@ -655,8 +455,10 @@ exported names, so out-of-tree types satisfy them):
   offset N and then calling `Next` repeatedly must yield the same stream
   as `Next`-ing from the start past N.
 - If the parse uses `Parser.SetIncludedRanges`, an included-range filter
-  wraps your source and forwards `SetParserState`/`SetGLRStates`/
-  `SkipToByte`/error-mode queries to you (`included_ranges.go`).
+  wraps your source (`includedRangeTokenSource` in
+  `internal/engine/parser_api.go`) and forwards `SetParserState`,
+  `SetGLRStates`, `Reset`, `Close`, `SkipToByte`, and `SkipToByteWithPoint`
+  to you. `Next` and the skip methods filter out tokens outside the ranges.
   Implement the methods on the base source, and the wrapper composes for
   free.
 
@@ -679,3 +481,22 @@ exported names, so out-of-tree types satisfy them):
       but hitting the cap means your validity gating is wrong).
 - [ ] Gate every `Scan` branch on `validSymbols`; never return a symbol
       whose index was not valid.
+
+## Registering a port for the C-faithful core
+
+`internal/ccore` serves a grammar with an external scanner only when the port is registered with `scanmode.RegisterScanner` (see the `init` functions in `grammars/runtime/*_scanner.go`). All **118** built-in grammars with external scanners are now registered and certified on `internal/ccore`: `TestEveryRegisteredLanguageBinds` in `internal/ccore/bind/bindall` enforces that every registered built-in language binds (`206 / 206` bound, `0` refused in default builds; `202 / 202` bound, `0` refused with `-tags gotreesitter_no_copyleft`) while a synthetic unregistered scanner is still refused fail-closed.
+
+Register any new or updated port only after the scanner differential test shows that it does what the pinned C scanner does, call by call. The test compiles the C scanner with the C runtime's own lexer and drives both scanners with the same calls:
+
+```sh
+bash cgo_harness/docker/run_parity_in_docker.sh --label scandiff-<language> -- \
+  "bash /workspace/cgo_harness/docker/scandiff.sh <language> 200000 <seed>"
+```
+
+The gate runs 200,000 calls per seed. Run seed 1 and seed 2 with generated saved states, and run seed 1 with `SCANDIFF_HOSTILE=off`. Each run must exit 0 with no differences in gated categories and no unexcused C crashes.
+
+The gate can excuse a C crash if the driver records it inside `deserialize` and the pinned C serializer could never emit the supplied bytes. The harness checks the state layout against the exact grammar commit and scanner patch for Scala, C#, YAML, PHP, Elm, Doxygen, Cairo, Hack, TLA+, and Typst (`cgo_harness/scandiff_test.go`). A state that fits the layout remains subject to the crash check, even if the harness changed its bytes or truncated it. Unreviewed grammar revisions and patches fail the crash check until their format is established. Coverage builds compile a separate scanner object and count its crashes in the gate. This implements the owner's decision of 28 Nov 2026.
+
+The summary reports all C crashes as `c_crashes` and the excused subset as `c_deser_aborts`. Any nonzero signal counts as a crash. The gate fails if there are crashes outside the excused subset. Record the C fault as a reproducer in the scanner's comment or test.
+
+Fix each difference in the port, cite the C `file:line`, and add a no-cgo reproducer test in `grammars/runtime/<language>_scanner_cparity_test.go` that fails on the old port.

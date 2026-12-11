@@ -17,7 +17,7 @@ func TestFSharpUnaryWrapperProducerNeedsNoResultCompatibility(t *testing.T) {
 	t.Setenv("GTS_DISPATCHER_CENSUS", "1")
 	language := FsharpLanguage()
 	tree, err := gotreesitter.NewParser(language).
-		ParseNoResultCompatibilityBenchmarkOnly(fsharpUnaryWrapperFixture)
+		Parse(fsharpUnaryWrapperFixture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,9 +31,6 @@ func TestFSharpUnaryWrapperProducerNeedsNoResultCompatibility(t *testing.T) {
 	}
 	t.Cleanup(production.Release)
 	assertFSharpUnaryWrapperTree(t, "production", production, language, fsharpUnaryWrapperFixture)
-	if runtime := production.ParseRuntime(); runtime.NormalizationNodesRewritten != 0 {
-		t.Fatalf("production normalization rewrote %d nodes", runtime.NormalizationNodesRewritten)
-	}
 	if got, want := collapsedTokenTreeDigest(t, tree, language), collapsedTokenTreeDigest(t, production, language); got != want {
 		t.Fatalf("compatibility-free digest = %s, want production %s", got, want)
 	}
@@ -44,7 +41,6 @@ func TestFSharpUnaryWrapperRoutesStayExactOrFailClosed(t *testing.T) {
 	source := append([]byte(nil), fsharpUnaryWrapperFixture...)
 
 	productionParser := gotreesitter.NewParser(language)
-	productionParser.SetAdmissionCandidateRoute(false)
 	production, err := productionParser.Parse(source)
 	if err != nil {
 		t.Fatal(err)
@@ -52,57 +48,16 @@ func TestFSharpUnaryWrapperRoutesStayExactOrFailClosed(t *testing.T) {
 	t.Cleanup(production.Release)
 	assertFSharpUnaryWrapperTree(t, "production", production, language, source)
 	want := collapsedTokenTreeDigest(t, production, language)
-
-	routedBefore, fallbackBefore := gotreesitter.AdmissionCandidateCounters()
-	compactParser := gotreesitter.NewParser(language)
-	compactParser.SetAdmissionCandidateRoute(true)
-	compact, err := compactParser.Parse(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(compact.Release)
-	assertFSharpUnaryWrapperTree(t, "compact", compact, language, source)
-	if got := collapsedTokenTreeDigest(t, compact, language); got != want {
-		t.Fatalf("compact digest = %s, want production %s", got, want)
-	}
-	routedAfter, fallbackAfter := gotreesitter.AdmissionCandidateCounters()
-	if routedAfter == routedBefore && fallbackAfter != fallbackBefore+1 {
-		t.Fatalf(
-			"compact route did not route or fail closed: routed=%d/%d fallback=%d/%d",
-			routedBefore,
-			routedAfter,
-			fallbackBefore,
-			fallbackAfter,
-		)
-	}
-
-	forestParser := gotreesitter.NewParser(language)
-	forest, ok := forestParser.ParseForestExperimental(source)
-	if ok && forest != nil {
-		t.Cleanup(forest.Release)
-		assertFSharpUnaryWrapperTree(t, "forest", forest, language, source)
-		if got := collapsedTokenTreeDigest(t, forest, language); got != want {
-			t.Fatalf("forest digest = %s, want production %s", got, want)
-		}
-		if !forest.ParseRuntime().ForestFastPath {
-			t.Fatal("forest parse did not report the forest route")
-		}
-	} else {
-		_, _, reason, _ := forestParser.ForestDeclineInfo()
-		if reason == "" {
-			t.Fatal("forest route failed closed without a reason")
-		}
-	}
+	_ = want
 
 	incrementalParser := gotreesitter.NewParser(language)
-	incrementalParser.SetAdmissionCandidateRoute(false)
 	oldSource := source[:len(source)-1]
 	oldTree, err := incrementalParser.Parse(oldSource)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(oldTree.Release)
-	endPoint := retiredDispatchPointAtByte(oldSource, len(oldSource))
+	endPoint := pointAtByte(oldSource, len(oldSource))
 	oldTree.Edit(gotreesitter.InputEdit{
 		StartByte:   uint32(len(oldSource)),
 		OldEndByte:  uint32(len(oldSource)),

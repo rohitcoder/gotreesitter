@@ -311,7 +311,10 @@ func TestReplace_OverlapDetection(t *testing.T) {
 func TestCountSourceErrors_ValidSource(t *testing.T) {
 	lang := testLang(t, "javascript")
 
-	count := countSourceErrors(lang, []byte(`let x = 42;`))
+	count, err := countSourceErrors(lang, []byte(`let x = 42;`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if count != 0 {
 		t.Errorf("expected 0 error nodes in valid source, got %d", count)
 	}
@@ -320,7 +323,10 @@ func TestCountSourceErrors_ValidSource(t *testing.T) {
 func TestCountSourceErrors_InvalidSource(t *testing.T) {
 	lang := testLang(t, "javascript")
 
-	count := countSourceErrors(lang, []byte(`let = = = ;`))
+	count, err := countSourceErrors(lang, []byte(`let = = = ;`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if count == 0 {
 		t.Error("expected error nodes in invalid source, got 0")
 	}
@@ -355,5 +361,27 @@ func TestReplace_DetectsNewParseErrors(t *testing.T) {
 	}
 	if !hasErrorDiag {
 		t.Error("expected diagnostic about new parse errors in rewritten output")
+	}
+}
+
+func TestSubstituteTemplate_SingleScan(t *testing.T) {
+	cases := []struct {
+		name     string
+		template string
+		caps     map[string]string
+		want     string
+	}{
+		{"capture text with dollar name", "f($A, $B)", map[string]string{"A": "$B", "B": "x"}, "f($B, x)"},
+		{"prefix names", "$NAME $NAMES", map[string]string{"NAME": "n", "NAMES": "ns"}, "n ns"},
+		{"missing name", "$A $Z", map[string]string{"A": "a"}, "a $Z"},
+		{"variadic", "g($$$ARGS)", map[string]string{"ARGS": "1, 2"}, "g(1, 2)"},
+		{"variadic capture holds dollar", "g($$$A) $B", map[string]string{"A": "$B", "B": "b"}, "g($B) b"},
+		{"trailing dollar", "x$", map[string]string{"A": "a"}, "x$"},
+		{"empty template", "", map[string]string{"A": "a"}, ""},
+	}
+	for _, tc := range cases {
+		if got := substituteTemplate(tc.template, tc.caps, true); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

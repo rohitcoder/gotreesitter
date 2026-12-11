@@ -254,8 +254,35 @@ func parityIncludeHighlightLanguage(name string) bool {
 	return smokeParityLanguages[name]
 }
 
+// parityCompareFields gates FieldName comparison in compareNodes (a Go tree
+// vs the C oracle) and compareGoNodes (Go incremental-parse output vs Go
+// fresh-parse output, i.e. incremental-parse field correctness). Field
+// parity is on by default: the reference runtime's
+// !field_map->inherited filter (node.c:673-687) is part of the tree shape
+// the locked C oracle defines, not an optional extra, so a parity run that
+// silently skips it is not exercising the gate its name promises. Set
+// GTS_PARITY_COMPARE_FIELDS to a falsy value (0/false/no/off) to opt back
+// out for bisection.
 var parityCompareFields = func() bool {
 	raw := strings.TrimSpace(os.Getenv("GTS_PARITY_COMPARE_FIELDS"))
+	switch strings.ToLower(raw) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}()
+
+// parityCompareHasError gates HasError comparison in compareNodes (task
+// #95). compareNodes checked type, span, IsNamed, IsMissing, child count,
+// and field name, but never the error flag. That blind spot let two
+// error-flag regressions through this week's gates (task #94). Set
+// GTS_PARITY_COMPARE_HAS_ERROR to a truthy value (1/true/yes/on) to opt
+// in, the same opt-in shape GTS_PARITY_COMPARE_FIELDS had before commit
+// c16741ebf made field comparison the default. See the task #95 report
+// for the measurement pass and the default-on decision.
+var parityCompareHasError = func() bool {
+	raw := strings.TrimSpace(os.Getenv("GTS_PARITY_COMPARE_HAS_ERROR"))
 	switch strings.ToLower(raw) {
 	case "1", "true", "yes", "on":
 		return true
@@ -347,6 +374,7 @@ type nodeSnapshot struct {
 	EndByte    uint32
 	IsNamed    bool
 	IsMissing  bool
+	HasError   bool
 	ChildCount int
 }
 
@@ -357,6 +385,7 @@ func snapshotGo(n *gotreesitter.Node, lang *gotreesitter.Language) nodeSnapshot 
 		EndByte:    n.EndByte(),
 		IsNamed:    n.IsNamed(),
 		IsMissing:  n.IsMissing(),
+		HasError:   n.HasError(),
 		ChildCount: n.ChildCount(),
 	}
 }
@@ -368,6 +397,7 @@ func snapshotC(n *sitter.Node) nodeSnapshot {
 		EndByte:    uint32(n.EndByte()),
 		IsNamed:    n.IsNamed(),
 		IsMissing:  n.IsMissing(),
+		HasError:   n.HasError(),
 		ChildCount: int(n.ChildCount()),
 	}
 }
@@ -392,6 +422,9 @@ func compareNodes(goNode *gotreesitter.Node, goLang *gotreesitter.Language, cNod
 	}
 	if gs.IsMissing != cs.IsMissing {
 		*errs = append(*errs, fmt.Sprintf("%s: IsMissing go=%v c=%v", path, gs.IsMissing, cs.IsMissing))
+	}
+	if parityCompareHasError && gs.HasError != cs.HasError {
+		*errs = append(*errs, fmt.Sprintf("%s: HasError go=%v c=%v", path, gs.HasError, cs.HasError))
 	}
 	if gs.ChildCount != cs.ChildCount {
 		*errs = append(*errs, fmt.Sprintf("%s: ChildCount go=%d c=%d (goType=%q cType=%q goBytes=[%d-%d] cBytes=[%d-%d])", path, gs.ChildCount, cs.ChildCount, gs.Type, cs.Type, gs.StartByte, gs.EndByte, cs.StartByte, cs.EndByte))
@@ -468,9 +501,7 @@ func parseWithGo(tc parityCase, src []byte, oldTree *gotreesitter.Tree) (*gotree
 
 	lang := entry.Language()
 	parser := gotreesitter.NewParser(lang)
-	if tc.candidateRoute != nil {
-		parser.SetAdmissionCandidateRoute(*tc.candidateRoute)
-	}
+	_ = tc.candidateRoute
 
 	var tree *gotreesitter.Tree
 	var parseErr error
@@ -824,7 +855,6 @@ func TestParityFreshParse(t *testing.T) {
 
 func TestParityCompactConvergedSplitCorpus(t *testing.T) {
 	parityRequireExhaustive(t, "compact converged-split corpus parity")
-	candidateRoute := true
 	tests := []struct {
 		name       string
 		corpusPath string
@@ -844,27 +874,14 @@ func TestParityCompactConvergedSplitCorpus(t *testing.T) {
 				var err error
 				source, err = os.ReadFile(test.corpusPath)
 				if err != nil {
-					t.Fatalf("read compact certification witness: %v", err)
+					t.Fatalf("read converged-split witness: %v", err)
 				}
 			}
 
-			beforeRouted, beforeFallback := gotreesitter.AdmissionCandidateCounters()
 			runParityCase(t, parityCase{
-				name:           test.name,
-				source:         string(source),
-				candidateRoute: &candidateRoute,
+				name:   test.name,
+				source: string(source),
 			}, "compact-converged-split", source)
-			afterRouted, afterFallback := gotreesitter.AdmissionCandidateCounters()
-			routed := afterRouted - beforeRouted
-			fallback := afterFallback - beforeFallback
-			if routed != 1 || fallback != 0 {
-				t.Fatalf(
-					"candidate route counters = %d/%d, want 1/0; reason=%s",
-					routed,
-					fallback,
-					gotreesitter.AdmissionCandidateLastFallbackReason(),
-				)
-			}
 		})
 	}
 }
@@ -1161,7 +1178,7 @@ func TestParityPythonIncrementalDedentCheckpointFallback(t *testing.T) {
 	}
 }
 
-func TestParityPythonDerivedScannerFallback(t *testing.T) {
+func TestParityPythonDerivedScannerIncremental(t *testing.T) {
 	cases := []struct {
 		name   string
 		lang   func() *gotreesitter.Language
@@ -1202,7 +1219,11 @@ func TestParityPythonDerivedScannerFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer releaseGoTree(goTree)
-			if !profile.ReuseUnsupported || profile.ReuseUnsupportedReason != "external_scanner_unsupported" ||
+			if tc.name == "python" {
+				if profile.ReuseUnsupported || profile.ReuseUnsupportedReason != "" {
+					t.Fatalf("%s authenticated scanner reuse declined: %+v", tc.name, profile)
+				}
+			} else if !profile.ReuseUnsupported || profile.ReuseUnsupportedReason != "external_scanner_unsupported" ||
 				profile.OldTreeReuseRoute || profile.ReusedSubtrees != 0 || profile.ReusedBytes != 0 {
 				t.Fatalf("%s scanner fallback profile is not fail-closed: %+v", tc.name, profile)
 			}
@@ -1229,148 +1250,6 @@ func TestParityPythonDerivedScannerFallback(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestParityJavaScriptIncrementalRepetitionFoldControl(t *testing.T) {
-	// JavaScript is automatically forest-routed for fresh parses. This isolated
-	// parity process disables that route so the test exercises the production
-	// incremental dispatcher whose reuse behavior changed.
-	restoreForest := os.Getenv("GOT_GLR_FOREST") != "0"
-	gotreesitter.SetGLRForestEnabled(false)
-	t.Cleanup(func() { gotreesitter.SetGLRForestEnabled(restoreForest) })
-	t.Setenv("GOT_PARSE_ACTION_TIMING", "1")
-	gotreesitter.ResetParseEnvConfigCacheForTests()
-	t.Cleanup(gotreesitter.ResetParseEnvConfigCacheForTests)
-
-	source := []byte("function alpha() { return 1; }\n" +
-		"function beta() { return 2; }\n" +
-		"function gamma() { return 3; }\n" +
-		"function delta() { return 4; }\n" +
-		"function epsilon() { return 5; }\n")
-	offset := strings.Index(string(source), "return 1") + len("return ")
-	if offset < len("return ") || source[offset] != '1' {
-		t.Fatal("locked JavaScript incremental control witness is malformed")
-	}
-	edited := append([]byte(nil), source...)
-	edited[offset] = 'z'
-	edit := gotreesitter.InputEdit{
-		StartByte:   uint32(offset),
-		OldEndByte:  uint32(offset + 1),
-		NewEndByte:  uint32(offset + 1),
-		StartPoint:  pointAtOffset(source, offset),
-		OldEndPoint: pointAtOffset(source, offset+1),
-		NewEndPoint: pointAtOffset(edited, offset+1),
-	}
-
-	goLang := grammars.JavascriptLanguage()
-	goParser := gotreesitter.NewParser(goLang)
-	oldTree, err := goParser.Parse(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer releaseGoTree(oldTree)
-	oldTree.Edit(edit)
-	ambiguity := gotreesitter.NewAmbiguityProfile()
-	goParser.SetAmbiguityProfile(ambiguity)
-	goTree, incrementalProfile, err := goParser.ParseIncrementalProfiled(edited, oldTree)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer releaseGoTree(goTree)
-	if incrementalProfile.ReuseUnsupported || !incrementalProfile.OldTreeReuseRoute || incrementalProfile.ReusedSubtrees == 0 {
-		t.Fatalf("JavaScript control did not exercise old-tree reuse: %+v", incrementalProfile)
-	}
-	if !ambiguityProfileHasUnprofiledRepetitionReduceChoice(ambiguity, goLang) {
-		for _, stat := range ambiguity.SnapshotTop(-1) {
-			t.Logf("ambiguity state=%d lookahead=%d actions=%+v hits=%d forks=%d choice_ns=%d fork_ns=%d", stat.State, stat.Lookahead, stat.Actions, stat.Hits, stat.Forks, stat.ConflictChoiceNanos, stat.ConflictForkNanos)
-		}
-		t.Fatal("JavaScript incremental control did not exercise the global C repetition-skip fold")
-	}
-
-	goFresh, err := goParser.Parse(edited)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer releaseGoTree(goFresh)
-	var goErrs []string
-	compareGoNodes(goTree.RootNode(), goLang, goFresh.RootNode(), "root", &goErrs)
-	if len(goErrs) > 0 {
-		t.Fatalf("JavaScript incremental tree differs from fresh Go: %s", goErrs[0])
-	}
-
-	cLang, err := ParityCLanguage("javascript")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cParser := sitter.NewParser()
-	defer cParser.Close()
-	if err := cParser.SetLanguage(cLang); err != nil {
-		t.Fatal(err)
-	}
-	cOld := cParser.Parse(source, nil)
-	if cOld == nil || cOld.RootNode() == nil {
-		t.Fatal("C reference parser returned nil old tree")
-	}
-	cEdit := realCorpusCInputEdit(edit)
-	cOld.Edit(&cEdit)
-	cIncremental := cParser.Parse(edited, cOld)
-	cOld.Close()
-	if cIncremental == nil || cIncremental.RootNode() == nil {
-		t.Fatal("C reference parser returned nil incremental tree")
-	}
-	defer cIncremental.Close()
-	cFresh := cParser.Parse(edited, nil)
-	if cFresh == nil || cFresh.RootNode() == nil {
-		t.Fatal("C reference parser returned nil fresh tree")
-	}
-	defer cFresh.Close()
-	if got, want := canonicalCTreeDigest(t, cIncremental, "JavaScript incremental C"), canonicalCTreeDigest(t, cFresh, "JavaScript fresh C"); got != want {
-		t.Fatalf("JavaScript incremental C differs from fresh C: got=%s want=%s", got, want)
-	}
-
-	var errs []string
-	compareNodes(goTree.RootNode(), goLang, cIncremental.RootNode(), "root", &errs)
-	if len(errs) > 0 {
-		t.Fatalf("JavaScript incremental tree differs from locked incremental C oracle: %s", errs[0])
-	}
-}
-
-func ambiguityProfileHasUnprofiledRepetitionReduceChoice(profile *gotreesitter.AmbiguityProfile, lang *gotreesitter.Language) bool {
-	if profile == nil || lang == nil {
-		return false
-	}
-	for _, stat := range profile.SnapshotTop(-1) {
-		if stat.ConflictChoiceNanos == 0 || len(stat.Actions) != 2 {
-			continue
-		}
-		var repetitionShifts, reductions int
-		for _, action := range stat.Actions {
-			switch action.Type {
-			case gotreesitter.ParseActionShift:
-				if action.Repetition {
-					repetitionShifts++
-				}
-			case gotreesitter.ParseActionReduce:
-				reductions++
-			}
-		}
-		if repetitionShifts != 1 || reductions != 1 {
-			continue
-		}
-		profiled := false
-		for _, policy := range lang.ConflictPolicies {
-			stateMatch := policy.State == stat.State || policy.State == gotreesitter.ConflictPolicyAnyState
-			lookaheadMatch := policy.Lookahead == stat.Lookahead || policy.Lookahead == gotreesitter.ConflictPolicyAnyLookahead
-			if stateMatch && lookaheadMatch {
-				profiled = true
-				break
-			}
-		}
-		if !profiled {
-			return true
-		}
-	}
-	return false
 }
 
 // TestParityHasNoErrors checks that well-formed inputs for CI-gated languages

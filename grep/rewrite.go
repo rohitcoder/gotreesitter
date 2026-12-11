@@ -96,8 +96,7 @@ func Replace(lang *gotreesitter.Language, pattern string, replacement string, so
 			if c.Node == nil {
 				continue
 			}
-			sb := c.Node.StartByte()
-			eb := c.Node.EndByte()
+			sb, eb := c.ByteRange()
 
 			if first {
 				spanStart = sb
@@ -189,7 +188,10 @@ func Replace(lang *gotreesitter.Language, pattern string, replacement string, so
 
 	// Validate output: apply edits and re-parse to check for new ERROR nodes.
 	newSource := ApplyEdits(source, rr.Edits)
-	newErrors := countSourceErrors(lang, newSource)
+	newErrors, err := countSourceErrors(lang, newSource)
+	if err != nil {
+		return nil, fmt.Errorf("replace: validate rewrite: %w", err)
+	}
 	if newErrors > origErrors {
 		rr.Diagnostics = append(rr.Diagnostics, Diagnostic{
 			Message: fmt.Sprintf(
@@ -269,29 +271,51 @@ func substituteTemplate(template string, captures map[string]string, hasMeta boo
 		return substituteAtNames(template, captures)
 	}
 
-	// Code-pattern mode: replace $$$NAME then $NAME.
-	// Sort capture names by length descending.
+	// Code-pattern mode: one left-to-right scan. At each '$', try "$$$NAME"
+	// then "$NAME", longest capture name first; captured text is copied
+	// verbatim and never rescanned.
 	names := make([]string, 0, len(captures))
 	for name := range captures {
 		names = append(names, name)
 	}
 	sort.Slice(names, func(i, j int) bool {
-		return len(names[i]) > len(names[j])
+		if len(names[i]) != len(names[j]) {
+			return len(names[i]) > len(names[j])
+		}
+		return names[i] < names[j]
 	})
 
-	result := template
-
-	// First pass: replace $$$NAME references.
-	for _, name := range names {
-		result = strings.ReplaceAll(result, "$$$"+name, captures[name])
+	var b strings.Builder
+	for i := 0; i < len(template); {
+		if template[i] != '$' {
+			b.WriteByte(template[i])
+			i++
+			continue
+		}
+		matched := false
+		for _, prefix := range []string{"$$$", "$"} {
+			if !strings.HasPrefix(template[i:], prefix) {
+				continue
+			}
+			rest := template[i+len(prefix):]
+			for _, name := range names {
+				if strings.HasPrefix(rest, name) {
+					b.WriteString(captures[name])
+					i += len(prefix) + len(name)
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			b.WriteByte('$')
+			i++
+		}
 	}
-
-	// Second pass: replace $NAME references.
-	for _, name := range names {
-		result = strings.ReplaceAll(result, "$"+name, captures[name])
-	}
-
-	return result
+	return b.String()
 }
 
 // substituteAtNames replaces @name references in a template with captured text.
@@ -340,19 +364,19 @@ func findMatchRoot(root *gotreesitter.Node, start, end uint32) *gotreesitter.Nod
 
 // countSourceErrors parses source with the given language and returns the
 // number of ERROR nodes in the resulting tree. Returns 0 if parsing fails.
-func countSourceErrors(lang *gotreesitter.Language, source []byte) int {
+func countSourceErrors(lang *gotreesitter.Language, source []byte) (int, error) {
 	tree, err := parseSnippet(lang, source)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	bt := gotreesitter.Bind(tree)
 	defer bt.Release()
 
 	root := bt.RootNode()
 	if root == nil {
-		return 0
+		return 0, nil
 	}
-	return countErrorNodes(root)
+	return countErrorNodes(root), nil
 }
 
 // countErrorNodes counts the number of ERROR nodes in the tree.

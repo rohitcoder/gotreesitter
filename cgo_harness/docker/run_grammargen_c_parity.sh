@@ -11,7 +11,11 @@
 #   --memory MEM       Container memory limit (default: 8g)
 #   --cpus N           CPU limit (default: 4)
 #   --pids N           PID limit (default: 4096)
-#   --max-cases N      Max corpus samples per grammar (default: 20)
+#   --max-cases N      Max corpus samples per grammar (default: unset; the
+#                     test itself falls back to each grammar's pinned
+#                     max_cases in grammargen_cgo_parity_floors.json, or 20
+#                     if that grammar has none). Passing --max-cases always
+#                     overrides the floor for every grammar in this run.
 #   --max-bytes N      Max sample size in bytes (default: 262144)
 #   --langs LANGS      Comma-separated language filter (default: all)
 #   --generate-timeout DURATION
@@ -30,12 +34,19 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=./ownership_fixup.sh
+source "$SCRIPT_DIR/ownership_fixup.sh"
 
 # Defaults.
 MEMORY="8g"
 CPUS="4"
 PIDS="4096"
-MAX_CASES="20"
+# Empty by default: leaving GTS_GRAMMARGEN_CGO_MAX_CASES unset lets the test
+# read each grammar's own max_cases from grammargen_cgo_parity_floors.json
+# (falling back to 20 for a grammar with no pinned value), instead of forcing
+# every grammar in the run down to one global number that can be lower than
+# a specific grammar's floor was captured with.
+MAX_CASES=""
 MAX_BYTES="262144"
 LANGS=""
 GENERATE_TIMEOUT=""
@@ -83,7 +94,7 @@ echo "=== grammargen C parity test ==="
 echo "  memory:     $MEMORY"
 echo "  cpus:       $CPUS"
 echo "  pids:       $PIDS"
-echo "  max_cases:  $MAX_CASES"
+echo "  max_cases:  ${MAX_CASES:-per-grammar floor, else 20}"
 echo "  max_bytes:  $MAX_BYTES"
 echo "  langs:      ${LANGS:-all}"
 echo "  generate_timeout: ${GENERATE_TIMEOUT:-per-grammar default}"
@@ -135,10 +146,16 @@ ENV_ARGS=(
     -e "GTS_GRAMMARGEN_CGO_ENABLE=1"
     -e "GTS_GRAMMARGEN_CGO_ROOT=/tmp/grammar_parity"
     -e "GTS_PARITY_REPO_ROOT=/tmp/grammar_parity"
-    -e "GTS_GRAMMARGEN_CGO_MAX_CASES=$MAX_CASES"
     -e "GTS_GRAMMARGEN_CGO_MAX_BYTES=$MAX_BYTES"
     -e "GTS_GRAMMARGEN_CGO_FLOORS_PATH=$FLOORS_PATH"
 )
+# Only force GTS_GRAMMARGEN_CGO_MAX_CASES when the caller passed --max-cases.
+# Leaving it unset lets the test resolve each grammar's own floor-pinned
+# max_cases; forcing a global default here would override that per-grammar
+# value for every grammar in the run.
+if [[ -n "$MAX_CASES" ]]; then
+    ENV_ARGS+=(-e "GTS_GRAMMARGEN_CGO_MAX_CASES=$MAX_CASES")
+fi
 if [[ -n "$LANGS" ]]; then
     ENV_ARGS+=(-e "GTS_GRAMMARGEN_CGO_LANGS=$LANGS")
 fi
@@ -266,7 +283,7 @@ clone_or_update_repo() {
 }
 
 default_langs=(
-    json json5 css html graphql toml ini hcl nix sql make scala gomod go
+	json json5 css html graphql toml yaml ini hcl nix sql make scala gomod go
     javascript typescript tsx
     c c_sharp cobol
     csv diff gitcommit dot ron proto comment pem dockerfile gitattributes jq
@@ -341,13 +358,30 @@ docker run \
 CONTAINER_EXIT=$?
 set -e
 
+# The container runs as root, so everything it wrote under the mounted output
+# folder belongs to root on the host. Return it to the host user. The source
+# and seed folders are read-only and need no repair.
+OWNERSHIP_FIXUP="skipped"
+if [[ "$(id -u)" != "0" ]]; then
+    # shellcheck disable=SC2034 # read by gts_fixup_ownership
+    GTS_FIXUP_MOUNT_ARGS=(--mount "type=bind,src=$OUT_DIR,dst=/out")
+    # shellcheck disable=SC2034 # read by gts_fixup_ownership
+    GTS_FIXUP_PATHS=(/out)
+    if gts_fixup_ownership "$IMAGE_TAG" "$(id -u)" "$(id -g)" "$OUT_DIR/ownership_fixup.log" ""; then
+        OWNERSHIP_FIXUP="ok"
+    else
+        OWNERSHIP_FIXUP="failed"
+        echo "ownership fixup failed; see $OUT_DIR/ownership_fixup.log" >&2
+    fi
+fi
+
 # Save metadata.
 cat > "$OUT_DIR/metadata.txt" <<EOF
 timestamp: $TIMESTAMP
 memory: $MEMORY
 cpus: $CPUS
 pids: $PIDS
-max_cases: $MAX_CASES
+max_cases: ${MAX_CASES:-per-grammar floor, else 20}
 max_bytes: $MAX_BYTES
 langs: ${LANGS:-all}
 generate_timeout: ${GENERATE_TIMEOUT:-per-grammar default}
@@ -360,6 +394,7 @@ glr_v2_compact_full_leaves: ${GOT_GLR_V2_COMPACT_FULL_LEAVES:-unset}
 offline: $OFFLINE
 seed_dir: ${SEED_DIR:-none}
 exit_code: $CONTAINER_EXIT
+ownership_fixup: $OWNERSHIP_FIXUP
 EOF
 
 echo ""

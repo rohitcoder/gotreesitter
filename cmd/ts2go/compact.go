@@ -2,6 +2,7 @@ package main
 
 import (
 	"hash/fnv"
+	"slices"
 
 	"github.com/odvcencio/gotreesitter"
 )
@@ -14,6 +15,8 @@ type LanguageCompactor struct {
 	rows        map[uint64][][]uint16
 }
 
+// NewLanguageCompactor returns a compactor with empty string, row and
+// transition pools.
 func NewLanguageCompactor() *LanguageCompactor {
 	return &LanguageCompactor{
 		strings:     map[string]string{},
@@ -22,6 +25,12 @@ func NewLanguageCompactor() *LanguageCompactor {
 	}
 }
 
+// CompactLanguage rewrites lang in place so that equal data shares storage. It
+// interns the symbol names, field names and symbol metadata names, shares equal
+// parse table rows, and merges adjacent lex transitions that have the same next
+// state and skip flag before it shares equal transition slices. The pools
+// persist in c, so later calls share storage with earlier languages. It does
+// nothing when c or lang is nil.
 func (c *LanguageCompactor) CompactLanguage(lang *gotreesitter.Language) {
 	if c == nil || lang == nil {
 		return
@@ -67,7 +76,7 @@ func (c *LanguageCompactor) internUint16Row(row []uint16) []uint16 {
 	hash := hashUint16s(row)
 	if bucket, ok := c.rows[hash]; ok {
 		for _, existing := range bucket {
-			if uint16SliceEqual(existing, row) {
+			if slices.Equal(existing, row) {
 				return existing
 			}
 		}
@@ -84,7 +93,7 @@ func (c *LanguageCompactor) internTransitions(ts []gotreesitter.LexTransition) [
 	hash := hashLexTransitions(ts)
 	if bucket, ok := c.transitions[hash]; ok {
 		for _, existing := range bucket {
-			if lexTransitionsEqual(existing, ts) {
+			if slices.Equal(existing, ts) {
 				return existing
 			}
 		}
@@ -114,30 +123,6 @@ func compactTransitions(ts []gotreesitter.LexTransition) []gotreesitter.LexTrans
 		merged = append(merged, tr)
 	}
 	return merged
-}
-
-func uint16SliceEqual(a []uint16, b []uint16) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func lexTransitionsEqual(a []gotreesitter.LexTransition, b []gotreesitter.LexTransition) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Lo != b[i].Lo || a[i].Hi != b[i].Hi || a[i].NextState != b[i].NextState || a[i].Skip != b[i].Skip {
-			return false
-		}
-	}
-	return true
 }
 
 func hashUint16s(row []uint16) uint64 {

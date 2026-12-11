@@ -52,17 +52,17 @@ type swiftCorpusExpectation struct {
 var swiftCorpusExpectations = map[string]swiftCorpusExpectation{
 	"stdlib_ASCII.swift": {
 		status: swiftCorpusKnownFailing,
-		// Matches no open issue. Minimal repro: `let x = 1&<<7`. The
+		// Tracks #574. Minimal repro: `let x = 1&<<7`. The
 		// masking left-shift operator `&<<` (and, presumably, the rest of
 		// the overflow-operator family `&+`, `&-`, `&*`, `&>>`) breaks the
 		// surrounding infix_expression, leaving an ERROR node in place of
 		// the right operand. See stdlib_ASCII.swift's `encode(_:)`:
 		// `guard source.value < (1&<<7) else { return nil }`.
-		issue: "new: masking left-shift operator &<< breaks the enclosing infix_expression",
+		issue: "#574",
 	},
 	"stdlib_Collection.swift": {
 		status: swiftCorpusKnownFailing,
-		// Matches no open issue. Minimal repro:
+		// Tracks #575. Minimal repro:
 		//   protocol P {
 		//     associatedtype Iterator
 		//     override __consuming func makeIterator() -> Iterator
@@ -72,31 +72,24 @@ var swiftCorpusExpectations = map[string]swiftCorpusExpectation{
 		// produces an ERROR node covering `__consuming`. See
 		// stdlib_Collection.swift's Sequence protocol requirement
 		// `override __consuming func makeIterator() -> Iterator`.
-		issue: "new: `override __consuming func` modifier combination on a protocol requirement",
+		issue: "#575",
 	},
 	"stdlib_CollectionAlgorithms.swift": {
-		status: swiftCorpusKnownFailing,
-		// Same root cause as stdlib_FloatingPointToString.swift: the
-		// `unsafe` expression-prefix keyword. Verified by bisection: the
-		// file parses clean through the `_halfStablePartition` function
-		// (byte 13232) and only starts failing once `partition(by:)`
-		// appears, which contains `try unsafe
-		// withContiguousMutableStorageIfAvailable { ... }`.
-		issue: "new: `unsafe` expression-prefix keyword (see stdlib_FloatingPointToString.swift)",
+		status: swiftCorpusClean,
+		// Ratcheted after the pin moved to tree-sitter-swift 0.7.4, whose
+		// grammar has the `unsafe` expression (#576): the `try unsafe
+		// withContiguousMutableStorageIfAvailable { ... }` in
+		// `partition(by:)` now parses.
 	},
 	"stdlib_FloatingPointToString.swift": {
-		status: swiftCorpusKnownFailing,
-		// Matches no open issue. Minimal repro: `let x = unsafe bar()`.
-		// The `unsafe` keyword used as an expression prefix (Swift's
-		// strict-memory-safety opt-in, used throughout this file as
-		// `unsafe buffer.storeBytes(...)`, `let x = unsafe
-		// utf8Buffer.mutableBytes`, etc.) is not recognized; it leaves an
-		// ERROR node in place of the wrapped expression.
-		issue: "new: `unsafe` expression-prefix keyword is not recognized",
+		status: swiftCorpusClean,
+		// Ratcheted after the pin moved to tree-sitter-swift 0.7.4 (#576):
+		// `unsafe buffer.storeBytes(...)` and `let x = unsafe
+		// utf8Buffer.mutableBytes` parse as `unsafe_expression`.
 	},
 	"stdlib_Optional.swift": {
 		status: swiftCorpusKnownFailing,
-		// Matches no open issue. Minimal repro:
+		// Tracks #577. Minimal repro:
 		//   struct S {
 		//     @lifetime(copy value)
 		//     public init(_ value: Int) {}
@@ -109,14 +102,14 @@ var swiftCorpusExpectations = map[string]swiftCorpusExpectation{
 		// construct). See stdlib_Optional.swift's noncopyable-Optional
 		// initializer `@lifetime(copy value) public init(_ value:
 		// consuming Wrapped)`.
-		issue: "new: `@lifetime(copy/borrow x)` attribute argument syntax produces a phantom MISSING node",
+		issue: "#577",
 	},
 	"stdlib_Repeat.swift": {
 		status: swiftCorpusClean,
 	},
 	"stdlib_Stride.swift": {
 		status: swiftCorpusKnownFailing,
-		// Matches no open issue. Minimal repro:
+		// Tracks #578. Minimal repro:
 		//   protocol P {
 		//     associatedtype Stride: SignedNumeric, Comparable
 		//   }
@@ -125,7 +118,7 @@ var swiftCorpusExpectations = map[string]swiftCorpusExpectation{
 		// first constraint and the comma. See stdlib_Stride.swift's
 		// `associatedtype Stride: SignedNumeric, Comparable` in the
 		// `Strideable` protocol.
-		issue: "new: associatedtype with a comma-separated multi-conformance constraint list",
+		issue: "#578",
 	},
 	"swift-algorithms_AdjacentPairsTests.swift": {
 		status: swiftCorpusClean,
@@ -136,67 +129,26 @@ var swiftCorpusExpectations = map[string]swiftCorpusExpectation{
 		// the class body (issue #561, fixed by #570) both now parse clean.
 	},
 	"swift-algorithms_Chunked.swift": {
-		status: swiftCorpusKnownFailing,
-		// #558's own repro 2 (makeOffsetIndex's 4-level-deep nested if-let
-		// chain) is fixed as of #571 and no longer the cause. The file
-		// still fails: makeOffsetIndex's outer `if let limit = limit { ...
-		// }` block contains the fixed nested-if chain as its first
-		// statement, followed by a SIBLING `if limitFn(baseStartIdx,
-		// limit.baseRange.lowerBound) { return nil }` inside that same
-		// if-let scope. Minimal repro (isolated by bisection):
-		//   func f() {
-		//     if let limit = limit {
-		//       if a == nil {
-		//         if b > 0 && limit == c {
-		//           if d < e { return }
-		//         }
-		//       }
-		//       if g(h, i) { return }
-		//     }
-		//   }
-		// A sibling statement after a nested if-chain, still inside the
-		// enclosing if-let, is a distinct trailing-closure-ambiguity shape
-		// #571's fix does not cover.
-		issue: "new: sibling statement after a nested if-chain inside the same if-let scope (residual after #571)",
+		status: swiftCorpusClean,
+		// Ratcheted after grammargen's normalize.go regained the -10000
+		// immediate bonus for named string-bodied token.immediate()
+		// terminals (commit d78ffcdf2): the sibling-statement-after-a-
+		// nested-if-chain shape this row tracked was a downstream symptom
+		// of the anonymous `?` literal winning same-span lexical ties over
+		// `_immediate_quest`, not a grammar-shape gap. Fresh table builds
+		// now resolve that tie correctly and the file parses clean.
 	},
 	"swift-algorithms_FlattenCollection.swift": {
-		status: swiftCorpusKnownFailing,
-		// #558's own repro 1 (a bare nested if-let) is fixed as of #571 and
-		// no longer the cause. The file still fails: offsetForward's
-		// `if index.outer == limit.outer { if let indexInner = ...,
-		// let limitInner = ... { return chain.method(...).map { inner in
-		// Index(outer: ..., inner: inner) } } else { return nil } }` is
-		// followed by further statements in the same function. Minimal
-		// repro (isolated by bisection):
-		//   func f() -> Index? {
-		//     if let a = a, let b = b {
-		//       return chain.method(a, b).map { x in Index(outer: a, inner: x) }
-		//     } else {
-		//       return nil
-		//     }
-		//     return nil
-		//   }
-		// A `.map { ... }` trailing closure whose body is itself a
-		// labelled-argument constructor call, followed by a statement
-		// after the enclosing if/else, is a distinct trailing-closure-
-		// ambiguity shape not covered by #571's fix.
-		issue: "new: .map{} trailing closure with a labelled-call body, followed by a statement after if/else (residual after #571)",
+		status: swiftCorpusClean,
+		// Ratcheted after grammargen's normalize.go regained the -10000
+		// immediate bonus for named string-bodied token.immediate()
+		// terminals (commit d78ffcdf2); see swift-algorithms_Chunked.swift.
 	},
 	"swift-algorithms_Stride.swift": {
-		status: swiftCorpusKnownFailing,
-		// #560's own repro (a comparison if/else whose then-branch has a
-		// parenthesised member access) is fixed as of #569 and no longer
-		// the cause. The file still fails: offsetForward's
-		// `if limit < i { if let idx = ... { ... } else { ... } } else if
-		// let idx = ... { ... } else { ... }` has a comparison-conditioned
-		// first branch whose then-block is itself a nested if/else,
-		// followed by an `else if` whose own condition is an optional
-		// binding (`if let`), not a comparison. Issue #560 itself flagged
-		// this as an open sharp edge: "only a non-comparison else-if
-		// condition fails." #569's fix targets the comparison-condition
-		// case and does not extend to this else-if-with-if-let-condition
-		// variant.
-		issue: "new: else-if with a non-comparison (if-let) condition after a comparison-conditioned if whose then-block is a nested if/else (residual after #569)",
+		status: swiftCorpusClean,
+		// Ratcheted after grammargen's normalize.go regained the -10000
+		// immediate bonus for named string-bodied token.immediate()
+		// terminals (commit d78ffcdf2); see swift-algorithms_Chunked.swift.
 	},
 	"swift-algorithms_Windows.swift": {
 		status: swiftCorpusClean,
@@ -264,6 +216,9 @@ func TestSwiftCorpus(t *testing.T) {
 	for name, exp := range swiftCorpusExpectations {
 		name, exp := name, exp
 		t.Run(name, func(t *testing.T) {
+			if raceEnabled && exp.status == swiftCorpusKnownFailing {
+				t.Skip("known-failing file drives full error recovery; its cost under the race detector exceeds the CI shard budget; the ratchet runs in non-race lanes")
+			}
 			src, err := os.ReadFile(filepath.Join(dir, name))
 			if err != nil {
 				t.Fatalf("reading corpus file: %v", err)

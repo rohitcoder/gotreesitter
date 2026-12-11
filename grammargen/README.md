@@ -20,6 +20,29 @@ and imports before it imports the generated `grammar.json`.
 > **Warning:** `-js-cli` evaluates the grammar as JavaScript. Use it only with
 > code that you trust. The `-js` and `-json` flags do not execute JavaScript.
 
+## Limits and switches
+
+Lex-state minimization runs by default on the blob and runtime path. Two
+switches turn it off:
+
+- `GenerateLanguageForC` turns lex-state minimization off for that call,
+  because the C emitter needs each lex mode's states in one contiguous
+  block (`grammargen/encode.go`, `grammargen/dfa_minimize.go`).
+- Set `GTS_GRAMMARGEN_DISABLE_LEX_MINIMIZE=1` to turn minimization off for
+  the process. Only the exact value `1` is honoured
+  (`grammargen/dfa_minimize.go`).
+
+Generation rejects oversized parse-action group indexes, production child
+counts, and field child indices. Nonterminal goto targets above 65,535 use
+`LargeStateGotos`.
+
+- Parse-action group indexes go up to 65,535
+  (`maxUint16Index`, `grammargen/assemble.go`).
+- A production has at most 255 children on its right-hand side
+  (`maxProductionChildCount`, `grammargen/assemble.go`).
+- A field child index fits in 8 bits, so it is at most 255
+  (`checkFieldChildIndex`, `grammargen/assemble.go`).
+
 ## Authoring Commands
 
 Use `doctor` when changing a grammar. It validates, generates parser tables,
@@ -112,21 +135,28 @@ Set `TREE_SITTER_JS_RUNTIME=native` to use the native runtime in Tree-sitter
 The canonical JSON keeps external token declarations. Register a compatible Go
 external scanner when you load the generated blob.
 
-Go's blob is generated without `-lr-split`:
+Go's blob is built by `internal/tablebuild`, which ports the tree-sitter
+generator's table builder (release v0.27.1). The Go grammar sets
+`Grammar.TableBuilder` to `grammargen.TableBuilderTreeSitter`: the builder reads
+the grammar's `grammar.json` text (`ExportGrammarJSON`) and nothing else, and it
+has no `-lr-split` option.
 
 ```sh
 go run ./cmd/grammargen emit go -bin grammars/grammar_blobs/go.bin
 ```
 
-`-lr-split` is a no-op for the current `go` grammar shape (byte-identical
-output with or without the flag) up until it has an external symbol. As soon
-as `GoGrammar()` declares one (`_automatic_semicolon`, see
-grammars/go_scanner.go), `-lr-split` stops being a no-op. It then produces a
-markedly different, larger LR(1) table via `usePreciseExternalBuilder` in
-lr.go. That table hangs (unbounded C-recovery-cost-competition full-parse
-retries) on ordinary inputs as small as `if err != nil { foo() }`. Keep Go on
-the plain LALR path (no `-lr-split`) unless that interaction is specifically
-investigated and fixed.
+`GoCoreGrammar()` writes the upstream grammar text rule for rule, with no
+external token. `TestGoCoreGrammarEqualsPinnedGrammarJSON` compares it with
+tree-sitter-go's pinned `grammar.json`, and `TestGoCoreBlobEqualsPinnedTables`
+compares the built tables with the pinned `parser.c`. `GoGrammar()` is the
+older recipe with the external `_automatic_semicolon` token (see
+grammars/go_scanner.go); it stays for grammars that extend it.
+
+Generate the YAML ccore candidate from the owned DSL:
+
+```sh
+go run ./cmd/grammargen emit yaml-core -bin yaml-core.bin
+```
 
 ## Go DSL
 
@@ -316,3 +346,20 @@ When corpus parity fails, narrow before changing generator behavior: one
 language, one focused test, one sample if possible. Use `GTS_GRAMMARGEN_REAL_CORPUS_ONLY`,
 `GTS_GRAMMARGEN_REAL_CORPUS_MAX_CASES`, and the focused Docker runners to keep
 the workload reproducible and attributable.
+
+
+### YAML scanner row parity
+
+Emit the YAML parser directly from its DSL. The scanner gate compares each
+external-token mask at its exact row index against pinned C. In the
+repository's parity container, use the generated blob for all three runs.
+
+~~~
+blob=$(mktemp)
+go run ./cmd/grammargen emit yaml-core -bin "$blob"
+export SCANDIFF_GENERATED_YAML_BLOB="$blob"
+export YAML_GENERATED_TEST_SHA=$(sha256sum "$blob" | cut -d' ' -f1)
+SCANDIFF_HOSTILE=off bash cgo_harness/docker/scandiff.sh yaml 200000 1
+SCANDIFF_HOSTILE=trunc bash cgo_harness/docker/scandiff.sh yaml 200000 1
+SCANDIFF_HOSTILE=trunc bash cgo_harness/docker/scandiff.sh yaml 200000 2
+~~~

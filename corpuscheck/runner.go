@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -209,9 +210,9 @@ func (lp *languageParser) parse(src []byte) (*gotreesitter.Tree, error) {
 		if lp.entry.TokenSourceFactory == nil {
 			return nil, fmt.Errorf("token_source backend without TokenSourceFactory")
 		}
-		return lp.parser.ParseWithTokenSource(src, lp.entry.TokenSourceFactory(src, lp.lang))
+		return lp.parser.ParseWithTokenSourceStrict(src, lp.entry.TokenSourceFactory(src, lp.lang))
 	case grammars.ParseBackendDFA, grammars.ParseBackendDFAPartial:
-		return lp.parser.Parse(src)
+		return lp.parser.ParseStrict(src)
 	default:
 		return nil, fmt.Errorf("unsupported backend %q", lp.support.Backend)
 	}
@@ -237,12 +238,6 @@ type RunOptions struct {
 // upstream expected S-expression.
 func RunLanguage(language, corpusDir string) *LanguageReport {
 	return RunLanguageWithOptions(language, corpusDir, RunOptions{})
-}
-
-// RunLanguageLimited behaves like RunLanguage but stops issuing new
-// parses once report.Cases reaches maxCases (0 means unlimited).
-func RunLanguageLimited(language, corpusDir string, maxCases int) *LanguageReport {
-	return RunLanguageWithOptions(language, corpusDir, RunOptions{MaxCases: maxCases})
 }
 
 // RunLanguageWithOptions is RunLanguage with full control over
@@ -372,7 +367,7 @@ func runCaseRecovered(lp *languageParser, path string, tc TestCase) (out caseOut
 					Name:   tc.Name,
 					Line:   tc.Line,
 					Reason: "panic",
-					Detail: fmt.Sprintf("%v", r),
+					Detail: fmt.Sprintf("%v\n%s", r, debug.Stack()),
 				},
 			}
 		}
@@ -396,6 +391,7 @@ func runCase(lp *languageParser, path string, tc TestCase) caseOutcome {
 	}
 
 	tree, err := lp.parse(tc.Input)
+	defer tree.Release()
 	if err != nil {
 		base.Reason = "go_parse_error"
 		base.Detail = err.Error()
@@ -406,7 +402,6 @@ func runCase(lp *languageParser, path string, tc TestCase) caseOutcome {
 		base.Detail = "parser returned a nil tree"
 		return caseOutcome{kind: caseFail, result: base}
 	}
-	defer tree.Release()
 	root := tree.RootNode()
 
 	if strings.TrimSpace(tc.Expected) == "" {

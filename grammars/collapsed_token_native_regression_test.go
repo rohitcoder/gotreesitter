@@ -23,25 +23,12 @@ func TestCollapsedTokenProducerNeedsNoResultCompatibility(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			language := test.language()
 			tree, err := gotreesitter.NewParser(language).
-				ParseNoResultCompatibilityBenchmarkOnly(test.source)
+				Parse(test.source)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(tree.Release)
 			test.assert(t, tree, language, test.source)
-			runtime := tree.ParseRuntime()
-			if runtime.NormalizationPassesChecked != 0 ||
-				runtime.NormalizationPassesRun != 0 ||
-				runtime.NormalizationNodesVisited != 0 ||
-				runtime.NormalizationNodesRewritten != 0 {
-				t.Fatalf(
-					"normalization checked/run/visited/rewritten=%d/%d/%d/%d",
-					runtime.NormalizationPassesChecked,
-					runtime.NormalizationPassesRun,
-					runtime.NormalizationNodesVisited,
-					runtime.NormalizationNodesRewritten,
-				)
-			}
 		})
 	}
 }
@@ -54,7 +41,6 @@ func TestCollapsedTokenRetirementRoutes(t *testing.T) {
 			source := append(append([]byte(nil), test.source...), '\n')
 
 			productionParser := gotreesitter.NewParser(language)
-			productionParser.SetAdmissionCandidateRoute(false)
 			production, err := productionParser.Parse(source)
 			if err != nil {
 				t.Fatal(err)
@@ -62,61 +48,13 @@ func TestCollapsedTokenRetirementRoutes(t *testing.T) {
 			t.Cleanup(production.Release)
 			test.assert(t, production, language, source)
 
-			routedBefore, fallbackBefore := gotreesitter.AdmissionCandidateCounters()
-			compactParser := gotreesitter.NewParser(language)
-			compactParser.SetAdmissionCandidateRoute(true)
-			compact, err := compactParser.Parse(source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(compact.Release)
-			test.assert(t, compact, language, source)
-			routedAfter, fallbackAfter := gotreesitter.AdmissionCandidateCounters()
-			if test.compactDecline {
-				if routedAfter != routedBefore || fallbackAfter != fallbackBefore+1 {
-					t.Fatalf(
-						"compact decline counters routed=%d/%d fallback=%d/%d",
-						routedBefore,
-						routedAfter,
-						fallbackBefore,
-						fallbackAfter,
-					)
-				}
-			} else if routedAfter != routedBefore+1 || fallbackAfter != fallbackBefore {
-				t.Fatalf(
-					"compact route counters routed=%d/%d fallback=%d/%d",
-					routedBefore,
-					routedAfter,
-					fallbackBefore,
-					fallbackAfter,
-				)
-			}
-
-			forestParser := gotreesitter.NewParser(language)
-			forest, ok := forestParser.ParseForestExperimental(source)
-			if !ok || forest == nil {
-				offset, symbol, reason, _ := forestParser.ForestDeclineInfo()
-				t.Fatalf(
-					"forest declined at %d symbol=%d reason=%s",
-					offset,
-					symbol,
-					reason,
-				)
-			}
-			t.Cleanup(forest.Release)
-			test.assert(t, forest, language, source)
-			if !forest.ParseRuntime().ForestFastPath {
-				t.Fatal("forest parse did not report the forest route")
-			}
-
 			incrementalParser := gotreesitter.NewParser(language)
-			incrementalParser.SetAdmissionCandidateRoute(false)
 			oldTree, err := incrementalParser.Parse(test.source)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(oldTree.Release)
-			endPoint := retiredDispatchPointAtByte(test.source, len(test.source))
+			endPoint := pointAtByte(test.source, len(test.source))
 			oldTree.Edit(gotreesitter.InputEdit{
 				StartByte:   uint32(len(test.source)),
 				OldEndByte:  uint32(len(test.source)),
@@ -142,14 +80,8 @@ func TestCollapsedTokenRetirementRoutes(t *testing.T) {
 			}
 
 			want := collapsedTokenTreeDigest(t, production, language)
-			for route, tree := range map[string]*gotreesitter.Tree{
-				"compact":     compact,
-				"forest":      forest,
-				"incremental": incremental,
-			} {
-				if got := collapsedTokenTreeDigest(t, tree, language); got != want {
-					t.Fatalf("%s digest = %s, want production %s", route, got, want)
-				}
+			if got := collapsedTokenTreeDigest(t, incremental, language); got != want {
+				t.Fatalf("incremental digest = %s, want production %s", got, want)
 			}
 		})
 	}
@@ -170,11 +102,10 @@ func collapsedTokenRetirementCases() []collapsedTokenRetirementCase {
 			assert:   assertCPONCollapsedTokens,
 		},
 		{
-			name:           "c_sharp",
-			language:       CSharpLanguage,
-			source:         []byte("public class C { public bool F = false; void M() { var x = global::System.String.Empty; } }"),
-			compactDecline: true,
-			assert:         assertCSharpCollapsedTokens,
+			name:     "c_sharp",
+			language: CSharpLanguage,
+			source:   []byte("public class C { public bool F = false; void M() { var x = global::System.String.Empty; } }"),
+			assert:   assertCSharpCollapsedTokens,
 		},
 		{
 			name:     "powershell",

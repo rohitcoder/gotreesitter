@@ -57,6 +57,7 @@ const (
 // grammargen → Go runtime → C runtime comparison pipeline.
 type grammargenCGOGrammar struct {
 	name       string
+	grammar    func() *grammargen.Grammar
 	jsonPath   string // path to grammar.json (preferred)
 	jsPath     string // path to grammar.js (fallback)
 	blobFunc   func() *gotreesitter.Language
@@ -79,11 +80,19 @@ func (d grammargenCGODivergence) String() string {
 }
 
 // grammargenCGOFloorEntry records per-grammar ratchet metrics.
+//
+// MaxCases records the GTS_GRAMMARGEN_CGO_MAX_CASES value this grammar's
+// floor was captured with. TestGrammargenCGOParity reads it back as a
+// per-grammar default so a plain, no-env-var run samples the same corpus
+// depth the floor expects instead of failing by construction against the
+// global default (see grammarMaxCasesFor). An explicit
+// GTS_GRAMMARGEN_CGO_MAX_CASES still overrides this per-grammar value.
 type grammargenCGOFloorEntry struct {
 	Eligible    int `json:"eligible"`
 	NoError     int `json:"no_error"`
 	TreeParity  int `json:"tree_parity"`
 	Divergences int `json:"divergences"`
+	MaxCases    int `json:"max_cases,omitempty"`
 }
 
 type grammargenCGOFloorFile struct {
@@ -110,6 +119,7 @@ var grammargenCGOGrammars = []grammargenCGOGrammar{
 	{name: "html", jsonPath: "/tmp/grammar_parity/html/src/grammar.json", blobFunc: grammars.HtmlLanguage},
 	{name: "graphql", jsonPath: "/tmp/grammar_parity/graphql/src/grammar.json", blobFunc: grammars.GraphqlLanguage},
 	{name: "toml", jsonPath: "/tmp/grammar_parity/toml/src/grammar.json", blobFunc: grammars.TomlLanguage},
+	{name: "yaml", grammar: grammargen.YAMLGrammar, jsonPath: "/tmp/grammar_parity/yaml/src/grammar.json", blobFunc: grammars.YamlLanguage},
 	{name: "ini", jsonPath: "/tmp/grammar_parity/ini/src/grammar.json", blobFunc: grammars.IniLanguage},
 	{name: "hcl", jsonPath: "/tmp/grammar_parity/hcl/src/grammar.json", blobFunc: grammars.HclLanguage, genTimeout: 60 * time.Second},
 	{name: "nix", jsonPath: "/tmp/grammar_parity/nix/src/grammar.json", blobFunc: grammars.NixLanguage},
@@ -132,7 +142,7 @@ var grammargenCGOGrammars = []grammargenCGOGrammar{
 	{name: "cpp", jsonPath: "/tmp/grammar_parity/cpp/src/grammar.json", blobFunc: grammars.CppLanguage, genTimeout: 300 * time.Second},
 	{name: "cuda", jsonPath: "/tmp/grammar_parity/cuda/src/grammar.json", blobFunc: grammars.CudaLanguage, genTimeout: 300 * time.Second},
 	{name: "c_sharp", jsonPath: "/tmp/grammar_parity/c_sharp/src/grammar.json", blobFunc: grammars.CSharpLanguage, genTimeout: 300 * time.Second},
-	{name: "cobol", jsonPath: "/tmp/grammar_parity/cobol/src/grammar.json", blobFunc: grammars.CobolLanguage, genTimeout: 60 * time.Second},
+	{name: "cobol", grammar: grammargen.CobolGrammar, jsonPath: "/tmp/grammar_parity/cobol/src/grammar.json", blobFunc: grammars.CobolLanguage, genTimeout: 60 * time.Second},
 	// ── Languages without prior C oracle ──
 	{name: "csv", jsonPath: "/tmp/grammar_parity/csv/csv/src/grammar.json", blobFunc: grammars.CsvLanguage},
 	{name: "diff", jsonPath: "/tmp/grammar_parity/diff/src/grammar.json", blobFunc: grammars.DiffLanguage},
@@ -185,7 +195,13 @@ func TestGrammargenCGOParity(t *testing.T) {
 		t.Skipf("grammar root unavailable: %s (%v)", root, err)
 	}
 
+	maxCasesRaw, maxCasesExplicit := os.LookupEnv(grammargenCGOMaxCasesEnv)
 	maxCases := envInt(grammargenCGOMaxCasesEnv, 20)
+	if maxCasesExplicit {
+		if n, err := strconv.Atoi(strings.TrimSpace(maxCasesRaw)); err == nil && n > 0 {
+			maxCases = n
+		}
+	}
 	maxBytes := envInt(grammargenCGOMaxBytesEnv, 256*1024)
 	updateRatchet := envBool(grammargenCGORatchetEnv, false)
 	langFilter := parseLangFilter(os.Getenv(grammargenCGOLangsEnv))
@@ -224,7 +240,7 @@ func TestGrammargenCGOParity(t *testing.T) {
 				return
 			}
 
-			// Stage 2: Generate Language with timeout.
+			// Stage 2: Generate and reload the language blob with timeout.
 			timeout := g.genTimeout
 			if timeout == 0 {
 				timeout = 30 * time.Second
@@ -247,6 +263,19 @@ func TestGrammargenCGOParity(t *testing.T) {
 			refLang := g.blobFunc()
 			adaptGrammargenCGOExternalScanner(g.name, refLang, genLang)
 
+			// A grammar's floor entry can require a deeper corpus sample
+			// than the global default (see grammargenCGOFloorEntry.MaxCases):
+			// an explicit GTS_GRAMMARGEN_CGO_MAX_CASES always wins, but a
+			// plain run falls back to the pinned per-grammar requirement so
+			// it samples exactly as deep as the floor was captured with,
+			// instead of failing the eligible-count ratchet by construction.
+			grammarMaxCases := maxCases
+			if !maxCasesExplicit && foundFloors {
+				if floor, ok := floors.Metrics[g.name]; ok && floor.MaxCases > 0 {
+					grammarMaxCases = floor.MaxCases
+				}
+			}
+
 			// Stage 3: Load C reference parser.
 			cLang, err := ParityCLanguage(g.name)
 			if err != nil {
@@ -267,7 +296,10 @@ func TestGrammargenCGOParity(t *testing.T) {
 			}
 
 			// Stage 4: Collect corpus samples.
-			candidates := collectGrammargenCorpusSamples(t, g, root, maxCases*8, maxBytes)
+			candidates := collectGrammargenCorpusSamples(t, g, root, grammarMaxCases*8, maxBytes)
+			if g.name == "yaml" {
+				candidates = append(collectOwnedYAMLKubernetesCorpusSamples(t, maxBytes), candidates...)
+			}
 			if len(candidates) == 0 {
 				t.Skip("no corpus samples found")
 				return
@@ -275,11 +307,11 @@ func TestGrammargenCGOParity(t *testing.T) {
 
 			genParser := gotreesitter.NewParser(genLang)
 			blobParser := gotreesitter.NewParser(refLang)
-			metrics := grammargenCGOFloorEntry{}
+			metrics := grammargenCGOFloorEntry{MaxCases: grammarMaxCases}
 			mismatchLogs := 0
 
 			for i, sample := range candidates {
-				if metrics.Eligible >= maxCases {
+				if metrics.Eligible >= grammarMaxCases {
 					break
 				}
 				src := []byte(sample.Text)
@@ -297,7 +329,19 @@ func TestGrammargenCGOParity(t *testing.T) {
 				metrics.Eligible++
 
 				// Parse with grammargen Go runtime.
-				genTree, _ := genParser.Parse(src)
+				genTree, parseErr := genParser.Parse(src)
+				if parseErr != nil || genTree == nil || genTree.RootNode() == nil {
+					metrics.Divergences++
+					if mismatchLogs < 3 {
+						mismatchLogs++
+						t.Logf("sample %d (%s:%s): grammargen Parse failed: err=%v", i, sample.Source, sample.Path, parseErr)
+					}
+					cTree.Close()
+					if genTree != nil {
+						genTree.Release()
+					}
+					continue
+				}
 				genRoot := genTree.RootNode()
 				if genRoot.HasError() {
 					metrics.Divergences++
@@ -655,6 +699,9 @@ func parseComparePath(path string) []int {
 }
 
 func importGrammargenSource(g grammargenCGOGrammar) (*grammargen.Grammar, error) {
+	if g.grammar != nil {
+		return g.grammar(), nil
+	}
 	if g.jsonPath != "" {
 		data, err := os.ReadFile(g.jsonPath)
 		if err != nil {
@@ -673,11 +720,20 @@ func grammargenGenerate(gram *grammargen.Grammar, timeout time.Duration) (*gotre
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	lang, err := grammargen.GenerateLanguageWithContext(ctx, gram)
+	_, blob, err := grammargen.GenerateLanguageAndBlobWithContext(ctx, gram)
 	if err != nil && ctx.Err() != nil {
 		return nil, grammargenGenerationTimeoutError{timeout: timeout}
 	}
-	return lang, err
+	if err != nil {
+		return nil, err
+	}
+	// LoadLanguage records the exact generated bytes. Scanner adaptation then
+	// binds checkpoint identity to this generated grammar, not to the reference.
+	lang, err := gotreesitter.LoadLanguage(blob)
+	if err != nil {
+		return nil, fmt.Errorf("load generated language blob: %w", err)
+	}
+	return lang, nil
 }
 
 type grammargenGenerationTimeoutError struct {
@@ -753,6 +809,33 @@ func collectGrammargenCorpusSamples(t *testing.T, g grammargenCGOGrammar, root s
 	sort.Slice(out, func(i, j int) bool { return len(out[i].Text) < len(out[j].Text) })
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out
+}
+
+func collectOwnedYAMLKubernetesCorpusSamples(t *testing.T, maxBytes int) []grammargenCorpusSample {
+	t.Helper()
+	root := filepath.Join("..", "grammargen", "testdata", "yaml", "kubernetes")
+	paths := []string{
+		"csi-hostpath-testing.yaml",
+		"etcd-statefulset.yaml",
+	}
+	seen := map[string]struct{}{}
+	out := make([]grammargenCorpusSample, 0, len(paths))
+	for _, path := range paths {
+		data, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatalf("read owned YAML Kubernetes fixture %s: %v", path, err)
+		}
+		sample, ok := cleanSample(string(data), maxBytes, seen)
+		if !ok {
+			t.Fatalf("invalid owned YAML Kubernetes fixture %s", path)
+		}
+		out = append(out, grammargenCorpusSample{
+			Text:   sample,
+			Path:   filepath.Join(root, path),
+			Source: "owned_kubernetes",
+		})
 	}
 	return out
 }
@@ -998,6 +1081,10 @@ func mergeGrammargenCGOFloors(existing, observed map[string]grammargenCGOFloorEn
 			}
 			if cur.Divergences > prev.Divergences {
 				cur.Divergences = prev.Divergences
+			}
+			// Preserve the configured sample depth when a run omits it.
+			if cur.MaxCases == 0 {
+				cur.MaxCases = prev.MaxCases
 			}
 		}
 		merged[name] = cur

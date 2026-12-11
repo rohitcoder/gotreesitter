@@ -34,7 +34,7 @@ FORTRAN_SAFE_GOFLAGS_VALUE="-p=1"
 FORTRAN_SAFE_LR0_CORE_BUDGET="160000000"
 FORTRAN_SAFE_GENERATE_TIMEOUT="15m"
 
-IMAGE_TAG="gotreesitter/cgo-harness:go1.25-local"
+IMAGE_TAG="${IMAGE_TAG:-gotreesitter/cgo-harness:go1.25-local}"
 MEMORY_LIMIT="$DEFAULT_MEMORY_LIMIT"
 CPUS_LIMIT="$DEFAULT_CPUS_LIMIT"
 PIDS_LIMIT="$DEFAULT_PIDS_LIMIT"
@@ -65,7 +65,7 @@ GENERATE_TIMEOUT_SET=0
 
 # All grammars in the test set (alphabetical order matching importParityGrammars).
 ALL_GRAMMARS=(
-  bash c_lang comment cpon css csv diff dockerfile dot eds eex elixir forth
+  bash c_lang comment cpon css csv dart diff dockerfile dot eds eex elixir forth
   git_config git_rebase gitattributes gitcommit go_lang gomod graphql haskell
   hcl html ini javascript jsdoc json json5 lua make nix ocaml pem php promql
   properties proto python regex requirements ron scala scheme sql ssh_config
@@ -707,7 +707,47 @@ fi"
 
   local source_overlay_block=""
   case "$grammar" in
+    go_lang)
+      source_overlay_block="
+go_repo=/tmp/grammar_parity/go
+go_patch=/workspace/grammars/patches/tree-sitter-go-method-type-parameters.patch
+if ! git -C \"\$go_repo\" apply --reverse --check \"\$go_patch\" >/dev/null 2>&1; then
+  git -C \"\$go_repo\" apply --check \"\$go_patch\"
+  git -C \"\$go_repo\" apply \"\$go_patch\"
+fi
+(
+  cd \"\$go_repo\"
+  /opt/tree-sitter-cli/0.27.1/bin/tree-sitter generate
+)
+"
+      ;;
+    javascript)
+      source_overlay_block="
+javascript_repo=/tmp/grammar_parity/javascript
+for javascript_patch in \
+  /workspace/grammars/patches/tree-sitter-javascript-jsx-text-ampersand.patch \
+  /workspace/grammars/patches/tree-sitter-javascript-tagged-template-escapes.patch; do
+  if ! git -C \"\$javascript_repo\" apply --reverse --check \"\$javascript_patch\" >/dev/null 2>&1; then
+    git -C \"\$javascript_repo\" apply --check \"\$javascript_patch\"
+    git -C \"\$javascript_repo\" apply \"\$javascript_patch\"
+  fi
+done
+(
+  cd \"\$javascript_repo\"
+  /opt/tree-sitter-cli/0.27.1/bin/tree-sitter generate
+)
+"
+      ;;
     typescript|tsx)
+      local scanner_patch_block=""
+      if [[ "$grammar" == tsx ]]; then
+        scanner_patch_block="
+tsx_patch=/workspace/grammars/patches/tree-sitter-tsx-jsx-text-ampersand.patch
+if ! git -C \"\$typescript_repo\" apply --reverse --check \"\$tsx_patch\" >/dev/null 2>&1; then
+  git -C \"\$typescript_repo\" apply --check \"\$tsx_patch\"
+  git -C \"\$typescript_repo\" apply \"\$tsx_patch\"
+fi"
+      fi
       source_overlay_block="
 typescript_repo=/tmp/grammar_parity/typescript
 typescript_patch=/workspace/grammars/patches/tree-sitter-typescript-import-type.patch
@@ -715,11 +755,23 @@ if ! git -C \"\$typescript_repo\" apply --reverse --check \"\$typescript_patch\"
   git -C \"\$typescript_repo\" apply --check \"\$typescript_patch\"
   git -C \"\$typescript_repo\" apply \"\$typescript_patch\"
 fi
+$scanner_patch_block
 (
   cd \"\$typescript_repo\"
-  npm ci
+  delay=2
+  for attempt in 1 2 3 4; do
+    if npm ci --ignore-scripts; then
+      break
+    fi
+    if [ \"\$attempt\" -eq 4 ]; then
+      exit 1
+    fi
+    echo \"npm ci --ignore-scripts failed in \$typescript_repo (attempt \$attempt/4); retrying in \${delay}s\" >&2
+    sleep \"\$delay\"
+    delay=\$((delay * 2))
+  done
   cd \"$grammar\"
-  ../node_modules/.bin/tree-sitter generate
+  /opt/tree-sitter-cli/0.27.1/bin/tree-sitter generate
 )
 "
       ;;

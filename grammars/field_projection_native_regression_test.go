@@ -11,7 +11,7 @@ func TestFieldProjectionNativeRetiredDispatchArms(t *testing.T) {
 	for _, test := range tests {
 		test := test
 		t.Run(test.name, func(t *testing.T) {
-			tree, err := gotreesitter.NewParser(test.language).ParseNoResultCompatibilityBenchmarkOnly(test.source)
+			tree, err := gotreesitter.NewParser(test.language).Parse(test.source)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -56,7 +56,6 @@ func assertFieldProjectionProductionIncrementalRoutes(
 	t.Helper()
 	source := append(append([]byte(nil), test.source...), '\n')
 	parser := gotreesitter.NewParser(test.language)
-	parser.SetAdmissionCandidateRoute(false)
 	production, err := parser.Parse(source)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +68,7 @@ func assertFieldProjectionProductionIncrementalRoutes(
 		t.Fatal(err)
 	}
 	t.Cleanup(oldTree.Release)
-	endPoint := retiredDispatchPointAtByte(test.source, len(test.source))
+	endPoint := pointAtByte(test.source, len(test.source))
 	oldTree.Edit(gotreesitter.InputEdit{
 		StartByte:   uint32(len(test.source)),
 		OldEndByte:  uint32(len(test.source)),
@@ -107,11 +106,10 @@ type fieldProjectionRetirementCase struct {
 func fieldProjectionRetirementCases() []fieldProjectionRetirementCase {
 	return []fieldProjectionRetirementCase{
 		{
-			name:                   "lua_local_declarations",
-			source:                 []byte("local function foo() end\nlocal x = 1"),
-			language:               LuaLanguage(),
-			assert:                 assertLuaLocalDeclarationFields,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "lua_local_declarations",
+			source:   []byte("local function foo() end\nlocal x = 1"),
+			language: LuaLanguage(),
+			assert:   assertLuaLocalDeclarationFields,
 		},
 		{
 			name:     "make_conditional_consequence",
@@ -126,11 +124,10 @@ func fieldProjectionRetirementCases() []fieldProjectionRetirementCase {
 			assert:   assertZigInitializerListFields,
 		},
 		{
-			name:                   "haskell_root_sections",
-			source:                 []byte("{-# LANGUAGE OverloadedStrings #-}\n-- | module docs\nmodule Main where\nimport Data.List\n\nx = 1"),
-			language:               HaskellLanguage(),
-			assert:                 assertHaskellRootSectionFields,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			name:     "haskell_root_sections",
+			source:   []byte("{-# LANGUAGE OverloadedStrings #-}\n-- | module docs\nmodule Main where\nimport Data.List\n\nx = 1"),
+			language: HaskellLanguage(),
+			assert:   assertHaskellRootSectionFields,
 		},
 		{
 			name:     "erlang_root_forms",
@@ -158,9 +155,8 @@ object Outer {
     if value == 0 then 1 else 2
 }
 `),
-			language:               ScalaLanguage(),
-			assert:                 assertScalaInheritedFieldProvenance,
-			reuseUnsupportedReason: "external_scanner_unsupported",
+			language: ScalaLanguage(),
+			assert:   assertScalaInheritedFieldProvenance,
 		},
 		{
 			name: "sql_into_field_provenance",

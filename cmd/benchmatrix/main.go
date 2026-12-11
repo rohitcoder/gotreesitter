@@ -26,7 +26,14 @@ type benchSample struct {
 }
 
 type benchStats struct {
+	// Samples counts every run. The per-metric counts below count only
+	// the runs whose (non-zero) value went into that metric's mean, so a
+	// metric's mean is never divided by runs that contributed nothing.
 	Samples            int     `json:"samples"`
+	NsPerOpSamples     int     `json:"ns_per_op_samples,omitempty"`
+	BytesPerOpSamples  int     `json:"bytes_per_op_samples,omitempty"`
+	AllocsPerOpSamples int     `json:"allocs_per_op_samples,omitempty"`
+	MBPerSecSamples    int     `json:"mb_per_sec_samples,omitempty"`
 	MeanNsPerOp        float64 `json:"mean_ns_per_op,omitempty"`
 	P95RunToRunNsPerOp float64 `json:"p95_run_to_run_nsop,omitempty"`
 	MeanBytesPerOp     float64 `json:"mean_bytes_per_op,omitempty"`
@@ -120,12 +127,12 @@ func main() {
 		groups = append(groups,
 			benchGroupConfig{
 				Name:    "editor_hot_path",
-				Package: ".",
+				Package: "./roottest/bench",
 				Regex:   "^(BenchmarkGoParseIncrementalSingleByteEdit|BenchmarkGoParseIncrementalRandomSingleByteEdit|BenchmarkGoParseIncrementalNoEdit|BenchmarkHighlightIncremental|BenchmarkTaggerTagIncremental)$",
 			},
 			benchGroupConfig{
 				Name:    "indexing_path",
-				Package: ".",
+				Package: "./roottest/bench",
 				Regex:   "^(BenchmarkGoParseFull|BenchmarkGoParseFullDFA|BenchmarkQueryExecCompiled|BenchmarkTaggerTag)$",
 			},
 		)
@@ -133,7 +140,7 @@ func main() {
 	if !noFamily {
 		groups = append(groups, benchGroupConfig{
 			Name:    "family_full_parse",
-			Package: ".",
+			Package: "./roottest/bench",
 			Regex:   "^BenchmarkFamilyParseFullDFA$",
 			ExtraEnv: map[string]string{
 				"GOT_BENCH_FUNC_COUNT": strconv.Itoa(familyUnitN),
@@ -143,7 +150,7 @@ func main() {
 	if !noStress && !onlyFamily {
 		groups = append(groups, benchGroupConfig{
 			Name:    "stress_path",
-			Package: ".",
+			Package: "./roottest/bench",
 			Regex:   "^(BenchmarkGoParseFull|BenchmarkGoParseFullDFA)$",
 			ExtraEnv: map[string]string{
 				"GOT_BENCH_FUNC_COUNT": strconv.Itoa(stressFuncN),
@@ -199,8 +206,10 @@ func runBenchGroup(group benchGroupConfig, count int, benchtime string, gomaxpro
 		"-benchmem",
 		"-benchtime", benchtime,
 		"-count", strconv.Itoa(count),
-		group.Package,
 	}
+	// Package holds one or more package paths separated by spaces. Go runs the
+	// benchmarks of several packages one after another.
+	args = append(args, strings.Fields(group.Package)...)
 	baseEnv := os.Environ()
 	if gomaxprocs > 0 {
 		baseEnv = append(baseEnv, fmt.Sprintf("GOMAXPROCS=%d", gomaxprocs))
@@ -324,6 +333,10 @@ func aggregateBenchSamples(raw map[string][]benchSample) map[string]benchStats {
 		}
 		out[name] = benchStats{
 			Samples:            len(runs),
+			NsPerOpSamples:     len(ns),
+			BytesPerOpSamples:  len(bytesOp),
+			AllocsPerOpSamples: len(allocs),
+			MBPerSecSamples:    len(mbs),
 			MeanNsPerOp:        mean(ns),
 			P95RunToRunNsPerOp: percentile(ns, 95),
 			MeanBytesPerOp:     mean(bytesOp),

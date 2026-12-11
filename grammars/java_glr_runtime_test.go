@@ -9,7 +9,6 @@ import (
 func TestJavaGLRRuntime(t *testing.T) {
 	lang := DetectLanguage("Test.java").Language()
 	parser := gotreesitter.NewParser(lang)
-	parser.SetGLRTrace(true)
 
 	src := []byte(`public class Foo { void f() { obj.method(); } }`)
 	tree, _ := parser.Parse(src)

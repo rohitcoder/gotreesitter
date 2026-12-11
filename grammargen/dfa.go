@@ -3,6 +3,7 @@ package grammargen
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -43,9 +44,14 @@ func buildLexDFA(ctx context.Context, patterns []TerminalPattern, extraSymbols [
 		modeOffsets[mi] = len(allStates)
 		// Filter patterns to only those valid in this mode.
 		var modePatterns []TerminalPattern
+		var nulSymbols []gotreesitter.Symbol
 		modeExtraSet := make(map[int]bool)
 		for _, p := range patterns {
 			if mode.validSymbols[p.SymbolID] {
+				if mode.explicitEOF && isBareNUL(p.Rule) {
+					nulSymbols = append(nulSymbols, gotreesitter.Symbol(p.SymbolID))
+					p.Rule = Pat(`\x00`)
+				}
 				modePatterns = append(modePatterns, p)
 				if extraSet[p.SymbolID] {
 					modeExtraSet[p.SymbolID] = true
@@ -70,9 +76,9 @@ func buildLexDFA(ctx context.Context, patterns []TerminalPattern, extraSymbols [
 			}
 		}
 
-		// Convert NFA to DFA via subset construction. Pass immediateSyms
-		// so the accept logic prefers non-immediate tokens over immediate
-		// ones when both accept in the same DFA state.
+		// Convert NFA to DFA via subset construction. subsetConstruction
+		// ignores its trailing argument (immediateSyms); immediate tokens are
+		// handled by pruneImmediateTransitions below.
 		dfa, err := subsetConstruction(ctx, combined, immediateSyms)
 		if err != nil {
 			return nil, nil, fmt.Errorf(
@@ -82,7 +88,7 @@ func buildLexDFA(ctx context.Context, patterns []TerminalPattern, extraSymbols [
 		}
 
 		if len(immediateSyms) > 0 {
-			pruneImmediateTransitions(dfa, immediateSyms)
+			pruneImmediateTransitions(dfa, immediateSyms, mode.preferredSymbols)
 		}
 
 		// Mark skip states only for invisible extra symbols (like whitespace).
@@ -115,6 +121,19 @@ func buildLexDFA(ctx context.Context, patterns []TerminalPattern, extraSymbols [
 
 		// Convert to LexState format.
 		lexStates := convertDFAToLexStates(dfa, mode.skipWhitespace)
+		if mode.acceptEnd {
+			lexStates[0].EOF = len(lexStates)
+			lexStates = append(lexStates, gotreesitter.LexState{AcceptEOF: true, Default: -1, EOF: -1})
+		} else if len(nulSymbols) != 0 {
+			// A bare NUL arm sees lookahead zero at physical EOF as well
+			// as on a literal NUL byte. An explicit end arm takes priority.
+			for _, edge := range lexStates[0].Transitions {
+				if edge.Lo == 0 && slices.Contains(nulSymbols, lexStates[edge.NextState].AcceptToken) {
+					lexStates[0].EOF = edge.NextState
+					break
+				}
+			}
+		}
 
 		// Offset all transition targets and skip-loop targets to account
 		// for concatenation with previous modes' states.
@@ -160,11 +179,40 @@ func buildLexDFA(ctx context.Context, patterns []TerminalPattern, extraSymbols [
 	return allStates, modeOffsets, nil
 }
 
+func isBareNUL(rule *Rule) bool {
+	return rule != nil && rule.Kind == RuleString && rule.Value == "\x00"
+}
+
 // lexModeSpec describes what a lex mode should recognize.
 type lexModeSpec struct {
 	validSymbols     map[int]bool // terminal symbol IDs valid in this mode
 	preferredSymbols map[int]bool // symbols directly valid in this mode; win same-span DFA ties
-	skipWhitespace   bool         // whether to add skip transitions for whitespace
+	explicitEOF      bool
+	acceptEnd        bool
+	skipWhitespace   bool // whether to add skip transitions for whitespace
+}
+
+// errorRecoveryLexMode retains the initial mode's pattern tokens and adds
+// fixed, non-immediate terminals. Recovery must recognize punctuation that
+// cannot start a valid document, without admitting contextual patterns such
+// as string content that could swallow the rest of the input. This is a
+// separate mode; widening normal modes would change valid contextual lexing.
+func errorRecoveryLexMode(initial lexModeSpec, terminals []TerminalPattern) lexModeSpec {
+	mode := lexModeSpec{
+		validSymbols:   make(map[int]bool),
+		skipWhitespace: initial.skipWhitespace,
+		explicitEOF:    initial.explicitEOF,
+		acceptEnd:      initial.explicitEOF,
+	}
+	for sym := range initial.validSymbols {
+		mode.validSymbols[sym] = true
+	}
+	for _, terminal := range terminals {
+		if value, fixed := stringRuleValue(terminal.Rule); fixed && value != "" && !terminal.Immediate {
+			mode.validSymbols[terminal.SymbolID] = true
+		}
+	}
+	return mode
 }
 
 func preferModePatterns(patterns []TerminalPattern, preferred map[int]bool) []TerminalPattern {
@@ -444,7 +492,9 @@ func expandedRuleStartsWithPrefixAndCanContinue(r *Rule, prefix string) bool {
 			if value, ok := stringRuleValue(child); ok {
 				runes := []rune(value)
 				for j, ch := range runes {
-					if consumed >= len(prefix) || byte(ch) != prefix[consumed] {
+					// prefix is ASCII (a line-comment opener); a rune above 0x7f
+					// must not match by truncating to its low byte.
+					if consumed >= len(prefix) || ch > 0x7f || byte(ch) != prefix[consumed] {
 						return false
 					}
 					consumed++
@@ -453,9 +503,6 @@ func expandedRuleStartsWithPrefixAndCanContinue(r *Rule, prefix string) bool {
 					}
 				}
 				continue
-			}
-			if consumed == len(prefix) {
-				return ruleCanMatchNonEmpty(child) || rulesCanMatchNonEmpty(r.Children[i+1:])
 			}
 			return false
 		}
@@ -498,6 +545,9 @@ func ruleCanMatchNonEmpty(r *Rule) bool {
 }
 
 func isLineBreakOnlyRule(r *Rule) bool {
+	if r != nil && r.Kind == RuleRepeat1 && len(r.Children) == 1 {
+		return isLineBreakOnlyRule(r.Children[0])
+	}
 	values, ok := finiteLineBreakStrings(r)
 	if !ok || len(values) == 0 {
 		return false
@@ -1179,22 +1229,16 @@ func addWhitespaceSkip(state *gotreesitter.LexState) {
 	})
 }
 
-// pruneImmediateTransitions removes transitions from DFA states that accept
-// an immediate token when those transitions can only lead to non-immediate
-// (catch-all) accepts. This prevents greedy patterns like [^\r\n]+ from
-// defeating shorter immediate tokens like "-" or "---".
+// pruneImmediateTransitions removes continuations that reach only unpreferred,
+// non-immediate tokens at equal or worse priority after an immediate accept.
+// This prevents catch-all patterns from displacing valid immediate tokens.
 //
-// In tree-sitter's C lexer, immediate token paths are "dead-end" — once the
-// lexer matches an immediate token like "-", it can only continue to other
-// immediate tokens like "--" or "---", but never fall through to a catch-all
-// like "context". This function replicates that behavior in our combined DFA.
+// Keep paths to preferred non-immediate tokens. They are valid parser
+// lookaheads, so longest-match selection must remain possible.
 //
-// Exception: transitions leading to non-immediate tokens with BETTER priority
-// than the current immediate accept are kept. This handles cases like C's
-// char_literal where the character IMMTOKEN [^\n'] (prio -500) accepts at '\'
-// but escape_sequence TOKEN(PREC(1,...)) (prio -1000) accepts at '\0'. The
-// escape_sequence has better priority and should be reachable.
-func pruneImmediateTransitions(dfa []dfaState, immediateSyms map[int]bool) {
+// Also keep paths to non-immediate tokens with better priority. This preserves
+// an explicit token precedence across an earlier immediate accept.
+func pruneImmediateTransitions(dfa []dfaState, immediateSyms, preferredSyms map[int]bool) {
 	n := len(dfa)
 	if n == 0 {
 		return
@@ -1203,25 +1247,28 @@ func pruneImmediateTransitions(dfa []dfaState, immediateSyms map[int]bool) {
 	// Step 1: Compute canReachImmediate[i] = true if state i (or any
 	// reachable descendant) accepts an immediate token.
 	canReachImmediate := make([]bool, n)
+	canReachPreferredNonImmediate := make([]bool, n)
 	for i, s := range dfa {
 		if s.accept > 0 && immediateSyms[s.accept] {
 			canReachImmediate[i] = true
 		}
+		if s.accept > 0 && preferredSyms[s.accept] && !immediateSyms[s.accept] {
+			canReachPreferredNonImmediate[i] = true
+		}
 	}
 
-	// Propagate backwards: if any successor can reach an immediate accept,
-	// so can the current state. Iterate until stable.
+	// Propagate both reachability sets backwards until they are stable.
 	for changed := true; changed; {
 		changed = false
 		for i, s := range dfa {
-			if canReachImmediate[i] {
-				continue
-			}
 			for _, t := range s.transitions {
-				if canReachImmediate[t.nextState] {
+				if !canReachImmediate[i] && canReachImmediate[t.nextState] {
 					canReachImmediate[i] = true
 					changed = true
-					break
+				}
+				if !canReachPreferredNonImmediate[i] && canReachPreferredNonImmediate[t.nextState] {
+					canReachPreferredNonImmediate[i] = true
+					changed = true
 				}
 			}
 		}
@@ -1254,8 +1301,7 @@ func pruneImmediateTransitions(dfa []dfaState, immediateSyms map[int]bool) {
 	}
 
 	// Step 2: For each state that accepts an immediate token, keep only
-	// transitions whose targets can reach another immediate token accept
-	// OR can reach a non-immediate token with better priority.
+	// transitions whose targets can reach an eligible accept.
 	for i := range dfa {
 		if dfa[i].accept == 0 || !immediateSyms[dfa[i].accept] {
 			continue
@@ -1263,7 +1309,7 @@ func pruneImmediateTransitions(dfa []dfaState, immediateSyms map[int]bool) {
 		curPrio := dfa[i].acceptPriority
 		var kept []dfaTransition
 		for _, t := range dfa[i].transitions {
-			if canReachImmediate[t.nextState] {
+			if canReachImmediate[t.nextState] || canReachPreferredNonImmediate[t.nextState] {
 				kept = append(kept, t)
 			} else if bestReachablePriority[t.nextState] < curPrio {
 				// Keep transition to non-immediate token with better priority.
@@ -1391,6 +1437,7 @@ func computeLexModes(
 		suppressAfterWhitespaceSyms,
 		patternTerminals,
 		zeroWidthTerminals,
+		false,
 	)
 	return modes, stateToMode, afterWSModeMap
 }
@@ -1413,6 +1460,7 @@ func computeLexModesWithContext(
 	suppressAfterWhitespaceSyms map[int]bool,
 	patternTerminals map[int]bool, // symbols whose rule is NOT a pure fixed string (regex/pattern-shaped terminals); may be nil
 	zeroWidthTerminals map[int]bool, // symbols whose rule can match the empty string (see zeroWidthTerminalSymSet); may be nil
+	explicitEOF bool,
 ) ([]lexModeSpec, []int, []afterWSModeEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1621,7 +1669,8 @@ func computeLexModesWithContext(
 			}
 		}
 
-		key := buildModeKey(validSyms, preferredSyms, skipWS)
+		acceptEnd := explicitEOF && actionLookup(state, 0)
+		key := buildModeKey(validSyms, preferredSyms, skipWS, acceptEnd)
 
 		if modeIdx, ok := modeMap[key]; ok {
 			stateToMode[state] = modeIdx
@@ -1632,6 +1681,8 @@ func computeLexModesWithContext(
 				validSymbols:     validSyms,
 				preferredSymbols: preferredSyms,
 				skipWhitespace:   skipWS,
+				explicitEOF:      explicitEOF,
+				acceptEnd:        acceptEnd,
 			})
 			stateToMode[state] = modeIdx
 		}
@@ -1666,7 +1717,7 @@ func computeLexModesWithContext(
 							awsPreferredSyms[sym] = true
 						}
 					}
-					awsKey := buildModeKey(awsSyms, awsPreferredSyms, skipWS)
+					awsKey := buildModeKey(awsSyms, awsPreferredSyms, skipWS, acceptEnd)
 					if awsModeIdx, ok := modeMap[awsKey]; ok {
 						afterWSModeMap = append(afterWSModeMap, afterWSModeEntry{state, awsModeIdx})
 					} else {
@@ -1676,6 +1727,8 @@ func computeLexModesWithContext(
 							validSymbols:     awsSyms,
 							preferredSymbols: awsPreferredSyms,
 							skipWhitespace:   skipWS,
+							explicitEOF:      explicitEOF,
+							acceptEnd:        acceptEnd,
 						})
 						afterWSModeMap = append(afterWSModeMap, afterWSModeEntry{state, awsModeIdx})
 					}
@@ -1716,7 +1769,7 @@ func countImmediate(syms map[int]bool, imm map[int]bool) int {
 	return n
 }
 
-func buildModeKey(syms, preferred map[int]bool, skip bool) string {
+func buildModeKey(syms, preferred map[int]bool, skip, acceptEnd bool) string {
 	sorted := make([]int, 0, len(syms))
 	for s := range syms {
 		sorted = append(sorted, s)
@@ -1747,6 +1800,9 @@ func buildModeKey(syms, preferred map[int]bool, skip bool) string {
 	}
 	if skip {
 		buf[len(buf)-1] = 1
+	}
+	if acceptEnd {
+		buf[len(buf)-1] |= 2
 	}
 	return string(buf)
 }

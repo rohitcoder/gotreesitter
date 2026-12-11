@@ -114,14 +114,20 @@ Notes on interpretation:
 
 ## Cliff containment (why one 17s file cannot hang the sweep)
 
-Two layers, both represented by structured stop records in `scoreboard.json`:
+Three layers record structured stops in `scoreboard.json`:
+
 1. Per-attempt budget (`GTS_PERF_SCAN_FILE_BUDGET_MS`, default 5000): Go via
    `Parser.SetTimeoutMicros` (partial tree + `ParseStoppedEarly`), C via
-   `ts_parser_set_timeout_micros` (nil tree + parser reset). A timed-out Go
+   the upstream progress callback (nil tree + parser reset). A timed-out Go
    file is recorded as `go_timeout`, `go_budget_stop`, or `go_stopped`, with
    the parser stop reason preserved. Lower-bound ratios remain telemetry, but
    every Go parser timeout or budget stop fails the hard gate.
-2. Per-language subprocess with a hard wall-clock kill
+2. Per-file cgo admission subprocess with an RSS limit
+   (`GTS_PERF_SCAN_CGO_ADMISSION_RSS_LIMIT_MB`, default 4096): the scan stops
+   pathological C trees. It records `c_oracle_resource_limit` and continues
+   with the Go measurement and later files. The admission record retains its
+   C stop when the full axis must retain a later Go stop.
+3. Per-language subprocess with a hard wall-clock kill
    (`GTS_PERF_SCAN_LANG_TIMEOUT_MS`, default 10 min): the sweep re-execs the
    test binary per language, so hard hangs, native crashes in a C grammar, or
    OOMs cost one language row, never the sweep. Wall timeout, RSS watchdog,
@@ -156,12 +162,13 @@ complete fleet coverage:
 ```sh
 cd cgo_harness
 GOWORK=off GTS_PARITY_ALLOW_HOST=1 GTS_PERF_SCAN=1 \
-  GTS_PERF_SCAN_CORPUS_ROOT=/home/draco/work/gotreesitter-corpora/corpus_sources \
-  GTS_REAL_CORPUS_BENCH_LOCK=/home/draco/work/gotreesitter-corpora/corpus_sources.lock \
+  GTS_PERF_SCAN_CORPUS_ROOT=$HOME/work/gotreesitter-corpora/corpus_sources \
+  GTS_REAL_CORPUS_BENCH_LOCK=$HOME/work/gotreesitter-corpora/corpus_sources.lock \
   GTS_PERF_SCAN_HARD_GATE=1 GTS_PERF_SCAN_REQUIRE_FLEET=1 \
   GTS_PERF_SCAN_MAX_FILES=8 GTS_PERF_SCAN_ORDER=largest \
   GTS_PERF_SCAN_REPS=5 GTS_PERF_SCAN_FILE_BUDGET_MS=10000 \
   GTS_PERF_SCAN_CHILD_RSS_LIMIT_MB=6144 \
+  GTS_PERF_SCAN_CGO_ADMISSION_RSS_LIMIT_MB=4096 \
   GTS_PERF_SCAN_OUT=perf_scan/out/authoritative_$(date -u +%Y%m%dT%H%M%SZ) \
   go test -tags "treesitter_c_parity treesitter_c_perfscan" \
       -run '^TestPerfScanSweep$' -v -count=1 -timeout 0 .
@@ -176,8 +183,8 @@ language its own output directory:
 ```sh
 cd cgo_harness
 GOWORK=off GTS_PARITY_ALLOW_HOST=1 GTS_PERF_SCAN=1 \
-  GTS_PERF_SCAN_CORPUS_ROOT=/home/draco/work/gotreesitter-corpora/corpus_sources \
-  GTS_REAL_CORPUS_BENCH_LOCK=/home/draco/work/gotreesitter-corpora/corpus_sources.lock \
+  GTS_PERF_SCAN_CORPUS_ROOT=$HOME/work/gotreesitter-corpora/corpus_sources \
+  GTS_REAL_CORPUS_BENCH_LOCK=$HOME/work/gotreesitter-corpora/corpus_sources.lock \
   GTS_PERF_SCAN_HARD_GATE=1 GTS_PERF_SCAN_REQUIRE_FLEET=0 \
   GTS_PERF_SCAN_LANGS=go GTS_PERF_SCAN_MAX_FILES=8 \
   GTS_PERF_SCAN_ORDER=largest GTS_PERF_SCAN_REPS=5 \
@@ -189,7 +196,7 @@ GOWORK=off GTS_PARITY_ALLOW_HOST=1 GTS_PERF_SCAN=1 \
 
 Repeat for every language in the authenticated lock. Completed shard
 scoreboards are durable checkpoints; the reducer reads them without invoking a
-parser, so an interrupted campaign resumes from the missing languages rather
+parser, so an interrupted run resumes from the missing languages rather
 than restarting the fleet. When each shard runs in its own Docker container,
 pass the same `--hostname` value to `run_parity_in_docker.sh` for every
 container on one physical host (for example `--hostname gts-perf-quiet-01`).
@@ -197,7 +204,7 @@ Container-generated hostnames are unique and therefore cannot authenticate as
 one measurement host. Once every shard exists, run the reducer:
 
 A shard with a measured hard-gate FAIL writes its scoreboard and then returns
-nonzero. The campaign coordinator must validate and retain that scoreboard,
+nonzero. Whoever runs the fleet must validate and retain that scoreboard,
 record the failed gate, and continue with the next language; do not let a bare
 `set -e` stop the fleet at its first valid cliff. Process crashes or missing,
 stale, or unauthenticated scoreboards remain retry conditions.
@@ -205,7 +212,7 @@ stale, or unauthenticated scoreboards remain retry conditions.
 ```sh
 cd cgo_harness
 GOWORK=off GTS_PARITY_ALLOW_HOST=1 GTS_PERF_SCAN=1 \
-  GTS_REAL_CORPUS_BENCH_LOCK=/home/draco/work/gotreesitter-corpora/corpus_sources.lock \
+  GTS_REAL_CORPUS_BENCH_LOCK=$HOME/work/gotreesitter-corpora/corpus_sources.lock \
   GTS_PERF_SCAN_REDUCE_INPUTS='perf_scan/out/shards/*/scoreboard.json' \
   GTS_PERF_SCAN_REDUCE_MODE=report \
   GTS_PERF_SCAN_OUT=perf_scan/out/authoritative_reduced \
@@ -312,6 +319,7 @@ the corpus builder deliberately supplies nested dependency checkouts and
 | `GTS_PERF_SCAN_INPROCESS` | 0 | debug: run languages in-process (no crash isolation) |
 | `GTS_PERF_SCAN_EDIT_CANDIDATES` | 16 | edit-site candidates tried per file |
 | `GTS_PERF_SCAN_CHILD_RSS_LIMIT_MB` | 0 | optional parent-side RSS watchdog for the per-language child process group; when set, kills and reaps the child and its descendants before a container cgroup OOM can kill the sweep parent |
+| `GTS_PERF_SCAN_CGO_ADMISSION_RSS_LIMIT_MB` | 4096 | RSS watchdog for each exact-source cgo admission child; hard-gate scans require a positive value |
 | `GTS_REAL_CORPUS_BENCH_LOCK` | required by hard gate | authenticated corpus selection lock; digest is checked before any language runs |
 | `GTS_C_ORACLE_CACHE` | `harness_out/c_oracle/fleet_static` | cache for pinned runtime/grammar sources and content-keyed fully static timing artifacts |
 
@@ -365,16 +373,17 @@ GOWORK=off go run ./cmd/perf_scan_budget \
   -budget perf_scan/perf_ratio_budgets.json
 ```
 
-Summarize the tracked Wave 3 fleet status from the checked-in budget and the
-language catalog:
+Summarize Wave 3 fleet status from the checked-in budget and the language catalog.
+Write the generated files under the ignored `perf_scan/out` directory:
 
 ```sh
 cd cgo_harness
+mkdir -p perf_scan/out
 GOWORK=off go run ./cmd/perf_scan_status \
   -budget perf_scan/perf_ratio_budgets.json \
   -fleet tier_scan/exts.tsv \
-  -out-json perf_scan/wave3_sweep_status.json \
-  -out-md perf_scan/wave3_sweep_status.md
+  -out-json perf_scan/out/wave3_sweep_status.json \
+  -out-md perf_scan/out/wave3_sweep_status.md
 ```
 
 This status is ledger-grade: it reports budgeted fleet coverage, languages
@@ -408,7 +417,7 @@ bash cgo_harness/docker/run_parity_in_docker.sh \
   --pids 4096 \
   --gomemlimit 6GiB \
   --goflags -p=1 \
-  --mount /home/draco/work/gotreesitter-corpora:/corpus:ro \
+  --mount "$HOME/work/gotreesitter-corpora:/corpus:ro" \
   -- "cd /workspace/cgo_harness && \
       GOWORK=off GTS_PERF_SCAN=1 \
       GTS_PERF_SCAN_CORPUS_ROOT=/corpus/corpus_sources \
@@ -468,15 +477,3 @@ normal comparator on scoreboards produced with their exact recorded basis.
 Older `gts-perf-scan/v1` scoreboards remain historical analysis only. They do
 not carry the fully static oracle identity or per-file cgo/static admission and
 cannot establish a new hard-gate pass or enter the v2 shard reducer.
-
-## Phase 2 (documented, not built)
-
-- Correctness-verified `edit` axis: verify structural parity of the
-  incremental result against a fresh parse before timing (the machinery exists
-  in `benchmark_real_corpus_parity_test.go`; it roughly doubles cost, so it
-  stays out of the default sweep).
-- Multi-site edit sampling (median over K edit sites per file instead of the
-  first verified site).
-- Allocation / RSS axes (Go `ReportAllocs` analogue vs C arena growth).
-- Trend storage across nightly artifacts and issue updates when a language
-  worsens after budget comparison — see CI_PROPOSAL.md.

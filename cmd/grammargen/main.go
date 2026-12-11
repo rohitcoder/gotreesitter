@@ -48,7 +48,7 @@ var builtinGrammars = map[string]func() *grammargen.Grammar{
 	"json":               grammargen.JSONGrammar,
 	"calc":               grammargen.CalcGrammar,
 	"glr":                grammargen.GLRGrammar,
-	"go":                 grammargen.GoGrammar,
+	"go":                 grammargen.GoCoreGrammar,
 	"javascript":         grammargen.JavaScriptGrammar,
 	"js":                 grammargen.JSGrammar,
 	"jsx":                grammargen.JSXGrammar,
@@ -61,25 +61,48 @@ var builtinGrammars = map[string]func() *grammargen.Grammar{
 	"alias":              grammargen.AliasSuperGrammar,
 	"kotlin":             grammargen.KotlinGrammar,
 	"swift":              grammargen.SwiftGrammar,
+	"yaml":               grammargen.YAMLGrammar,
+	"yaml-core":          grammargen.YAMLCoreGrammar,
 	"swift-abi-mangling": grammargen.SwiftABIManglingGrammar,
+	"lean":               grammargen.LeanGrammar,
+	"heex":               grammargen.HeexGrammar,
+	"http":               grammargen.HttpGrammar,
+	"liquid":             grammargen.LiquidGrammar,
+	"robot":              grammargen.RobotGrammar,
+	"hurl":               grammargen.HurlGrammar,
+	"jq":                 grammargen.JqGrammar,
+	"fsharp":             grammargen.FsharpGrammar,
+	"fish":               grammargen.FishGrammar,
+	"cobol":              grammargen.CobolGrammar,
+	"earthfile":          grammargen.EarthfileGrammar,
+	"jsonnet":            grammargen.JsonnetGrammar,
+	"nickel":             grammargen.NickelGrammar,
+	"rst":                grammargen.RstGrammar,
+	"dot":                grammargen.DotGrammar,
+	"gn":                 grammargen.GnGrammar,
+	"properties":         grammargen.PropertiesGrammar,
+	"requirements":       grammargen.RequirementsGrammar,
+	"squirrel":           grammargen.SquirrelGrammar,
+	"uxntal":             grammargen.UxntalGrammar,
 }
 
 type cliConfig struct {
-	binOut      string
-	cOut        string
-	goOut       string
-	jsInput     string
-	jsCLIInput  string
-	jsonInput   string
-	grammarFile string
-	pkgName     string
-	funcName    string
-	highlight   bool
-	validate    bool
-	report      bool
-	list        bool
-	lrSplit     bool
-	args        []string
+	binOut       string
+	cOut         string
+	goOut        string
+	jsInput      string
+	jsCLIInput   string
+	jsonInput    string
+	grammarFile  string
+	pkgName      string
+	funcName     string
+	highlight    bool
+	validate     bool
+	report       bool
+	list         bool
+	lrSplit      bool
+	tableBuilder string
+	args         []string
 }
 
 func main() {
@@ -97,6 +120,9 @@ func main() {
 	g, name := loadGrammar(cfg)
 	if cfg.lrSplit {
 		g.EnableLRSplitting = true
+	}
+	if cfg.tableBuilder != "" {
+		g.TableBuilder = cfg.tableBuilder
 	}
 
 	switch {
@@ -131,6 +157,7 @@ func parseCLIConfig() cliConfig {
 	flag.BoolVar(&cfg.report, "report", false, "show generation report with conflict diagnostics")
 	flag.BoolVar(&cfg.list, "list", false, "list available built-in grammars")
 	flag.BoolVar(&cfg.lrSplit, "lr-split", false, "enable LR(1) state splitting before generation")
+	flag.StringVar(&cfg.tableBuilder, "table-builder", "", "table builder backend (e.g. tree-sitter)")
 	flag.Parse()
 	cfg.args = flag.Args()
 	return cfg

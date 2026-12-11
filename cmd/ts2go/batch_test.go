@@ -70,13 +70,49 @@ func TestSafeFileBase(t *testing.T) {
 	}
 }
 
-func TestGrammargenOwnedBlobSkipMessageUsesSafeGoCommand(t *testing.T) {
-	message := grammargenOwnedBlobSkipMessage("go")
-	if want := "go run ./cmd/grammargen emit go -bin grammars/grammar_blobs/go.bin"; !strings.Contains(message, want) {
-		t.Fatalf("skip message = %q, want command %q", message, want)
+func TestGrammargenOwnedBlobSkipMessageUsesSafeEmitCommand(t *testing.T) {
+	for name := range grammargenOwnedBlobs {
+		if name == "regex" {
+			continue
+		}
+		name := name
+		t.Run(name, func(t *testing.T) {
+			message := grammargenOwnedBlobSkipMessage(name)
+			want := "go run ./cmd/grammargen emit " + name + " -bin grammars/grammar_blobs/" + safeFileBase(name) + ".bin"
+			if !strings.Contains(message, want) {
+				t.Fatalf("skip message = %q, want command %q", message, want)
+			}
+			if strings.Contains(message, "-lr-split") {
+				t.Fatalf("skip message contains unsafe %s -lr-split guidance: %q", name, message)
+			}
+		})
 	}
-	if strings.Contains(message, "-lr-split") {
-		t.Fatalf("skip message contains unsafe Go -lr-split guidance: %q", message)
+}
+
+func TestUpstreamGrammarPatchPaths(t *testing.T) {
+	dir := t.TempDir()
+	tsx := upstreamGrammarPatchPaths("tsx", dir)
+	if len(tsx) != 2 || tsx[0] != filepath.Join(dir, "patches", "tree-sitter-typescript-import-type.patch") ||
+		tsx[1] != filepath.Join(dir, "patches", "tree-sitter-tsx-jsx-text-ampersand.patch") {
+		t.Fatalf("TSX patch paths = %q", tsx)
+	}
+	if typescript := upstreamGrammarPatchPaths("typescript", dir); len(typescript) != 1 || typescript[0] != tsx[0] {
+		t.Fatalf("TypeScript patch paths = %q", typescript)
+	}
+	if yaml := upstreamGrammarPatchPaths("yaml", dir); len(yaml) != 1 || yaml[0] != filepath.Join(dir, "patches", "tree-sitter-yaml-multiline-quoted-scalars.patch") {
+		t.Fatalf("yaml patch paths = %q", yaml)
+	}
+	if js := upstreamGrammarPatchPaths("javascript", dir); len(js) != 2 ||
+		js[0] != filepath.Join(dir, "patches", "tree-sitter-javascript-jsx-text-ampersand.patch") ||
+		js[1] != filepath.Join(dir, "patches", "tree-sitter-javascript-tagged-template-escapes.patch") {
+		t.Fatalf("JavaScript patch paths = %q", js)
+	}
+	if goPatches := upstreamGrammarPatchPaths("go", dir); len(goPatches) != 1 ||
+		goPatches[0] != filepath.Join(dir, "patches", "tree-sitter-go-method-type-parameters.patch") {
+		t.Fatalf("go patch paths = %q", goPatches)
+	}
+	if got := upstreamGrammarPatchPaths("json", dir); len(got) != 0 {
+		t.Fatalf("json patch paths = %q, want empty", got)
 	}
 }
 

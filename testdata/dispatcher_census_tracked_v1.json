@@ -10,8 +10,8 @@
       "checked": 1,
       "run": 1,
       "nodes_visited": 2093,
-      "nodes_rewritten": 2085,
-      "error_root": false
+      "nodes_rewritten": 0,
+      "error_root": true
     },
     {
       "language": "go",
@@ -76,7 +76,7 @@
       "checked": 1,
       "run": 1,
       "nodes_visited": 1462,
-      "nodes_rewritten": 20,
+      "nodes_rewritten": 15,
       "error_root": false
     }
   ]

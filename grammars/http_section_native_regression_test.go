@@ -53,26 +53,30 @@ func TestHTTPSectionCoalescingNeedsNoResultCompatibility(t *testing.T) {
 
 func TestHTTPSectionCoalescingRoutesStayExactOrFailClosed(t *testing.T) {
 	t.Setenv("GTS_DISPATCHER_CENSUS", "1")
+	language := HttpLanguage()
 	for _, fixture := range httpSectionExactFixtures {
 		fixture := fixture
 		t.Run(fixture.name, func(t *testing.T) {
+			coreTree, err := gotreesitter.NewParser(language).Parse([]byte(fixture.source))
+			if err != nil {
+				t.Fatalf("default core parse failed: %v", err)
+			}
+			t.Cleanup(coreTree.Release)
+			assertNoNormalizationPasses(t, coreTree)
+			inspection, err := benchfixtures.InspectGoTree(coreTree.RootNode(), language)
+			if err != nil {
+				t.Fatalf("inspect core tree: %v", err)
+			}
+			if inspection.SHA256 != fixture.wantDigest {
+				t.Fatalf("core digest = %s, want %s", inspection.SHA256, fixture.wantDigest)
+			}
+
 			source := []byte(fixture.source[:len(fixture.source)-1])
-			routedBefore, fallbackBefore := gotreesitter.AdmissionCandidateCounters()
 			receipts := retiredDispatchRouteReceiptsAllowCompactFallback(
 				t,
-				HttpLanguage(),
+				language,
 				source,
 			)
-			routedAfter, fallbackAfter := gotreesitter.AdmissionCandidateCounters()
-			if routedAfter != routedBefore || fallbackAfter != fallbackBefore+1 {
-				t.Fatalf(
-					"compact route did not fail closed: routed=%d/%d fallback=%d/%d",
-					routedBefore,
-					routedAfter,
-					fallbackBefore,
-					fallbackAfter,
-				)
-			}
 			for _, receipt := range receipts {
 				assertNoNormalizationPasses(t, receipt.tree)
 				if receipt.name != "incremental" {
@@ -116,8 +120,7 @@ func assertHTTPSectionNativeOwnership(
 	t.Helper()
 	language := HttpLanguage()
 	rawParser := gotreesitter.NewParser(language)
-	rawParser.SetAdmissionCandidateRoute(false)
-	raw, err := rawParser.ParseNoResultCompatibilityBenchmarkOnly(source)
+	raw, err := rawParser.Parse(source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +128,6 @@ func assertHTTPSectionNativeOwnership(
 	assertNoNormalizationPasses(t, raw)
 
 	productionParser := gotreesitter.NewParser(language)
-	productionParser.SetAdmissionCandidateRoute(false)
 	production, err := productionParser.Parse(source)
 	if err != nil {
 		t.Fatal(err)

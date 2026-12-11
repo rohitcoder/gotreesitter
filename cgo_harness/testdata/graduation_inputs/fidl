@@ -1,0 +1,5 @@
+library example;
+
+@@repeat
+const VALUE uint32 = 10;
+@@end

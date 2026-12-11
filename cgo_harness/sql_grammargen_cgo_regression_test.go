@@ -3,6 +3,7 @@
 package cgoharness
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -38,11 +39,14 @@ func TestSQLGrammargenCGORegressionCases(t *testing.T) {
 		t.Fatalf("generate grammar: %v", err)
 	}
 	refLang := grammar.blobFunc()
-	if refLang != nil && refLang.ExternalScanner != nil && len(genLang.ExternalSymbols) > 0 {
-		if scanner, ok := gotreesitter.AdaptExternalScannerByExternalOrder(refLang, genLang); ok {
-			genLang.ExternalScanner = scanner
-		}
+	adaptGrammargenCGOExternalScanner("sql", refLang, genLang)
+	grammarHash, ok := genLang.GrammarBlobSHA256()
+	if !ok {
+		t.Fatal("generated SQL language has no authenticated grammar identity")
 	}
+	t.Logf("generated SQL blob identity: %x", grammarHash)
+	assertGeneratedSQLIncrementalCheckpointReuse(t, genLang)
+	assertGeneratedSQLStaleCheckpointFailsClosed(t, genLang, refLang)
 
 	cLang, err := ParityCLanguage("sql")
 	if err != nil {
@@ -123,4 +127,93 @@ func TestSQLGrammargenCGORegressionCases(t *testing.T) {
 			)
 		})
 	}
+}
+
+func generatedSQLIncrementalWitness(t *testing.T) ([]byte, []byte, gotreesitter.InputEdit) {
+	t.Helper()
+	const sourceText = "SELECT $$hey$$;\n"
+	source := []byte(sourceText)
+	edited := append([]byte(nil), source...)
+	editOffset := bytes.IndexByte(source, 'h')
+	if editOffset < 0 {
+		t.Fatal("generated SQL incremental witness has no editable scanner content")
+	}
+	edited[editOffset] = 'H'
+	return source, edited, gotreesitter.InputEdit{
+		StartByte:   uint32(editOffset),
+		OldEndByte:  uint32(editOffset + 1),
+		NewEndByte:  uint32(editOffset + 1),
+		StartPoint:  gotreesitter.Point{Column: uint32(editOffset)},
+		OldEndPoint: gotreesitter.Point{Column: uint32(editOffset + 1)},
+		NewEndPoint: gotreesitter.Point{Column: uint32(editOffset + 1)},
+	}
+}
+
+func assertGeneratedSQLIncrementalCheckpointReuse(t *testing.T, lang *gotreesitter.Language) {
+	t.Helper()
+	source, edited, edit := generatedSQLIncrementalWitness(t)
+
+	parser := gotreesitter.NewParser(lang)
+	oldTree, err := parser.Parse(source)
+	if err != nil {
+		t.Fatalf("generated SQL incremental old parse: %v", err)
+	}
+	defer oldTree.Release()
+	oldTree.Edit(edit)
+	incremental, profile, err := parser.ParseIncrementalProfiled(edited, oldTree)
+	if err != nil {
+		t.Fatalf("generated SQL incremental parse: %v", err)
+	}
+	if incremental == oldTree {
+		t.Fatal("generated SQL incremental parse returned the edited old tree")
+	}
+	defer incremental.Release()
+	fresh, err := gotreesitter.NewParser(lang).Parse(edited)
+	if err != nil {
+		t.Fatalf("generated SQL fresh edited parse: %v", err)
+	}
+	defer fresh.Release()
+	if got, want := incremental.RootNode().SExpr(lang), fresh.RootNode().SExpr(lang); got != want {
+		t.Fatalf("generated SQL incremental tree differs from fresh tree:\n got %s\nwant %s", got, want)
+	}
+	t.Logf("generated SQL incremental reuse: reused_subtrees=%d reused_bytes=%d old_tree_route=%t", profile.ReusedSubtrees, profile.ReusedBytes, profile.OldTreeReuseRoute)
+}
+
+func assertGeneratedSQLStaleCheckpointFailsClosed(t *testing.T, generated, stale *gotreesitter.Language) {
+	t.Helper()
+	source := []byte("SELECT $$hey$$;\n")
+	edited := []byte("SELECT $$heyX$$;\n")
+	edit := gotreesitter.InputEdit{
+		StartByte:   12,
+		OldEndByte:  12,
+		NewEndByte:  13,
+		StartPoint:  gotreesitter.Point{Column: 12},
+		OldEndPoint: gotreesitter.Point{Column: 12},
+		NewEndPoint: gotreesitter.Point{Column: 13},
+	}
+	parser := gotreesitter.NewParser(generated)
+	oldTree, err := parser.Parse(source)
+	if err != nil {
+		t.Fatalf("generated SQL stale-checkpoint old parse: %v", err)
+	}
+	defer oldTree.Release()
+	oldTree.Edit(edit)
+	originalScanner := generated.ExternalScanner
+	generated.ExternalScanner = stale.ExternalScanner
+	defer func() { generated.ExternalScanner = originalScanner }()
+	incremental, profile, err := parser.ParseIncrementalProfiled(edited, oldTree)
+	generated.ExternalScanner = originalScanner
+	if err != nil {
+		t.Fatalf("generated SQL stale-checkpoint incremental parse: %v", err)
+	}
+	defer incremental.Release()
+	fresh, err := gotreesitter.NewParser(generated).Parse(edited)
+	if err != nil {
+		t.Fatalf("generated SQL stale-checkpoint fresh parse: %v", err)
+	}
+	defer fresh.Release()
+	if got, want := incremental.RootNode().SExpr(generated), fresh.RootNode().SExpr(generated); got != want {
+		t.Fatalf("stale generated SQL incremental tree differs from fresh tree:\n got %s\nwant %s", got, want)
+	}
+	t.Logf("generated SQL stale checkpoint parse ok: reused_subtrees=%d reused_bytes=%d", profile.ReusedSubtrees, profile.ReusedBytes)
 }

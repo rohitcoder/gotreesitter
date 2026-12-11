@@ -14,6 +14,10 @@ import (
 func TestIssue454CSharpFreshAndIncrementalConverge(t *testing.T) {
 	lang := grammars.CSharpLanguage()
 	source := issue454CSharpSource(137 * 1024)
+	// The certified core serves C# by default and reuses the old tree. This test
+	// checks the present engine's external-scanner fallback, so the old tree and
+	// the incremental parse stay on that engine. The fresh comparison parser stays
+	// on the default route, so the trees are still compared across engines.
 	parser := gotreesitter.NewParser(lang)
 
 	want := issue454CSharpParseShape(t, parser, lang, source)
@@ -74,7 +78,7 @@ func TestIssue454CSharpFreshAndIncrementalConverge(t *testing.T) {
 				t.Fatalf("old Parse: %v", err)
 			}
 			defer oldTree.Release()
-			point := issue454PointAt(source, site)
+			point := pointAtByte(source, site)
 			oldTree.Edit(gotreesitter.InputEdit{
 				StartByte:   uint32(site),
 				OldEndByte:  uint32(test.oldEnd),
@@ -84,13 +88,15 @@ func TestIssue454CSharpFreshAndIncrementalConverge(t *testing.T) {
 				NewEndPoint: gotreesitter.Point{Row: point.Row, Column: point.Column + test.newCols},
 			})
 
-			incremental, profile, err := gotreesitter.NewParser(lang).ParseIncrementalProfiled(test.edited, oldTree)
+			incrementalParser := gotreesitter.NewParser(lang)
+			incremental, profile, err := incrementalParser.ParseIncrementalProfiled(test.edited, oldTree)
 			if err != nil {
 				t.Fatalf("ParseIncrementalProfiled: %v", err)
 			}
 			defer incremental.Release()
-			if !profile.ReuseUnsupported || profile.ReuseUnsupportedReason != "external_scanner_unsupported" {
-				t.Fatalf("incremental fallback status = %+v", profile)
+			if profile.ReuseUnsupported || !profile.OldTreeReuseRoute ||
+				profile.ReusedSubtrees == 0 || profile.ReusedBytes == 0 {
+				t.Fatalf("incremental route did not reuse the old tree: %+v", profile)
 			}
 			fresh, err := gotreesitter.NewParser(lang).Parse(test.edited)
 			if err != nil {
@@ -125,7 +131,27 @@ func BenchmarkIssue454CSharpRecoveredFullParse(b *testing.B) {
 	}
 	source = append(append([]byte(nil), source[:site]...), source[site+1:]...)
 	parser := gotreesitter.NewParser(lang)
-	parser.SetAdmissionCandidateRoute(false)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(source)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tree, err := parser.Parse(source)
+		if err != nil {
+			b.Fatal(err)
+		}
+		tree.Release()
+	}
+}
+
+func BenchmarkCSharpRecoveryMemoTier32KiB(b *testing.B) {
+	lang := grammars.CSharpLanguage()
+	source := issue454CSharpSource(32 * 1024)
+	site := bytes.Index(source, []byte("x0"))
+	if site < 0 {
+		b.Fatal("C# edit marker is absent")
+	}
+	source = append(append([]byte(nil), source[:site]...), source[site+1:]...)
+	parser := gotreesitter.NewParser(lang)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(source)))
 	b.ResetTimer()
@@ -211,17 +237,4 @@ func issue454CSharpNodeCount(node *gotreesitter.Node) int {
 		count += issue454CSharpNodeCount(node.Child(i))
 	}
 	return count
-}
-
-func issue454PointAt(source []byte, offset int) gotreesitter.Point {
-	var point gotreesitter.Point
-	for _, b := range source[:offset] {
-		if b == '\n' {
-			point.Row++
-			point.Column = 0
-			continue
-		}
-		point.Column++
-	}
-	return point
 }

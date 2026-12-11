@@ -32,19 +32,39 @@ const shippedGrammarBlobsDir = "../grammars/grammar_blobs"
 // here — this map is a deliberate gate, not just documentation.
 var nonTerminalAliasMapExpectedNonEmptyLanguages = map[string]bool{
 	"agda":      true,
+	"arduino":   true,
 	"caddy":     true,
+	"c_sharp":   true,
 	"cue":       true,
+	"d":         true,
 	"gitcommit": true,
 	"go":        true,
+	"kotlin":    true,
 	"lua":       true,
+	"ocaml":     true,
+	"org":       true,
+	"perl":      true,
 	"r":         true,
 	"swift":     true,
+	"yaml":      true,
 }
 
 // These shipped maps have known grammargen parity divergences.
 // Keep this list separate from the certified set above.
 var nonTerminalAliasMapKnownUncertifiedLanguages = map[string]bool{
+	// These six shipped blobs carry a non-empty map but have no grammargen
+	// parity test yet. Move each to the certified set when its test lands.
+	"blade":      true,
+	"dart":       true,
 	"dhall":      true,
+	"markdown":   true,
+	"purescript": true,
+	"scala":      true,
+	"teal":       true,
+	// The locked Liquid C artifact aliases four hidden repeat wrappers to
+	// block; grammargen currently promotes those wrappers and omits the rows.
+	// Runtime parity is covered by TestCompactLiquidBlockTextLockedC.
+	"liquid":     true,
 	"tsx":        true,
 	"typescript": true,
 }
@@ -428,11 +448,11 @@ func goGrammarJSONPathForTest(t *testing.T) string {
 }
 
 // swiftGrammarJSONPathForTest locates the pinned tree-sitter-swift
-// grammar.json (see grammars/languages.lock and grammars/swift_scanner.go's
-// UpstreamCommit for the pinned commit — both agree on
-// 41d6e5fe811ec94229ee71771174a8cce558dfee), following the same
-// candidate-path convention as rustGrammarJSONPathForTest / lua's. Seed it
-// locally with:
+// grammar.json (see grammars/languages.lock and
+// grammars/runtime/swift_scanner.go's UpstreamCommit for the pinned commit —
+// both agree on 00bbb0a2550f8bc0023a2a4992922d51ae045626), following the
+// same candidate-path convention as rustGrammarJSONPathForTest / lua's. Seed
+// it locally with:
 //
 //	cgo_harness/seed_parity_repos.sh --langs swift
 func swiftGrammarJSONPathForTest(t *testing.T) string {

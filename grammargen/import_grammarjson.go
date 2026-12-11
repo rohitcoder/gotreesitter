@@ -3,7 +3,9 @@ package grammargen
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
+	"unicode"
 )
 
 func applyImportGrammarShapeHints(g *Grammar) {
@@ -200,7 +202,7 @@ func ImportGrammarJSON(data []byte) (*Grammar, error) {
 	}
 
 	// Import reserved word sets in source order. The first set is the global
-	// reserved set in tree-sitter's grammar.json format.
+	// reserved set and applies even when no production uses a RESERVED wrapper.
 	for _, name := range raw.reservedOrder {
 		members := raw.Reserved[name]
 		rules := make([]*Rule, 0, len(members))
@@ -217,22 +219,12 @@ func ImportGrammarJSON(data []byte) (*Grammar, error) {
 		})
 	}
 
+	// A present but empty "reserved" object is kept, so that an export gives
+	// the text back (generators since v0.25 write it).
+	g.EmptyReserved = raw.Reserved != nil && len(raw.reservedOrder) == 0
+
 	// Import supertypes.
 	g.Supertypes = raw.Supertypes
-
-	// Reserved word sets are only meaningful when productions actually use
-	// per-context RESERVED wrappers. In tree-sitter's semantic, without any
-	// RESERVED usage every production step gets the default reserved_word_set_id,
-	// which results in no per-state filtering at runtime. Our generator's
-	// buildReservedWordTables currently applies the global reserved set more
-	// aggressively than tree-sitter would (treating it as a universal filter),
-	// which breaks grammars like Go where all reserved words are hard keywords
-	// handled directly by the LR grammar. Drop the sets when no RESERVED node
-	// was encountered so the runtime path falls back to the default (no filter)
-	// behavior that matches the DSL-built language.
-	if !conv.sawReservedNode {
-		g.ReservedWordSets = nil
-	}
 
 	applyImportGrammarPostShapeHints(g)
 
@@ -375,6 +367,7 @@ func extractKeyOrder(data json.RawMessage) []string {
 	}
 
 	var keys []string
+	seen := make(map[string]bool)
 	for dec.More() {
 		t, err := dec.Token()
 		if err != nil {
@@ -384,7 +377,10 @@ func extractKeyOrder(data json.RawMessage) []string {
 		if !ok {
 			break
 		}
-		keys = append(keys, key)
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
 		// Skip the value.
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
@@ -404,9 +400,11 @@ func jsonReader(data []byte) *jsonReaderImpl {
 	return &jsonReaderImpl{data: data}
 }
 
+// Read copies the next unread bytes of the data into p and advances the read
+// position. It returns io.EOF once all bytes are read.
 func (r *jsonReaderImpl) Read(p []byte) (int, error) {
 	if r.pos >= len(r.data) {
-		return 0, fmt.Errorf("EOF")
+		return 0, io.EOF
 	}
 	n := copy(p, r.data[r.pos:])
 	r.pos += n
@@ -415,19 +413,19 @@ func (r *jsonReaderImpl) Read(p []byte) (int, error) {
 
 // jsonRuleNode is the JSON representation of a rule node.
 type jsonRuleNode struct {
-	Type    string            `json:"type"`
-	Value   interface{}       `json:"value"`   // string for STRING/PATTERN, int for PREC*
-	Name    string            `json:"name"`    // for SYMBOL, FIELD
-	Content json.RawMessage   `json:"content"` // for wrappers (TOKEN, PREC*, REPEAT, etc.)
-	Members []json.RawMessage `json:"members"` // for SEQ, CHOICE
-	Named   bool              `json:"named"`   // for ALIAS
-	Flags   string            `json:"flags"`   // for PATTERN: "i" = case-insensitive
+	Type        string            `json:"type"`
+	Value       interface{}       `json:"value"`        // string for STRING/PATTERN/named PREC*, int for PREC*
+	Name        string            `json:"name"`         // for SYMBOL, FIELD
+	ContextName string            `json:"context_name"` // for RESERVED
+	Content     json.RawMessage   `json:"content"`      // for wrappers (TOKEN, PREC*, REPEAT, RESERVED, etc.)
+	Members     []json.RawMessage `json:"members"`      // for SEQ, CHOICE
+	Named       bool              `json:"named"`        // for ALIAS
+	Flags       string            `json:"flags"`        // for PATTERN: "i" = case-insensitive
 }
 
 // jsonConverter holds context for converting grammar.json rules.
 type jsonConverter struct {
-	namedPrecs      map[string]int // named precedence → numeric value
-	sawReservedNode bool           // tracks whether any RESERVED wrapper was encountered
+	namedPrecs map[string]int // named precedence → numeric value
 }
 
 // convertRule converts a grammar.json rule node to a Grammar Rule.
@@ -542,16 +540,11 @@ func (c *jsonConverter) convertRule(data json.RawMessage) (*Rule, error) {
 		return Alias(child, val, node.Named), nil
 
 	case "RESERVED":
-		// RESERVED wraps a rule with context-dependent keyword reservation.
-		// We unwrap it — the structural grammar encodes the context, and our
-		// runtime parser handles keyword promotion separately. We track this
-		// so we can tell whether per-context reserved sets are actually used.
-		c.sawReservedNode = true
 		child, err := c.convertRule(node.Content)
 		if err != nil {
 			return nil, fmt.Errorf("RESERVED: %w", err)
 		}
-		return child, nil
+		return Reserved(node.ContextName, child), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported rule type %q", node.Type)
@@ -559,15 +552,18 @@ func (c *jsonConverter) convertRule(data json.RawMessage) (*Rule, error) {
 }
 
 // convertPrecRule handles PREC/PREC_LEFT/PREC_RIGHT/PREC_DYNAMIC nodes.
-// Resolves named precedence strings to numeric values via the namedPrecs map.
+// Preserves named precedence strings in Rule.Value for TableBuilderTreeSitter
+// while also resolving numeric values via namedPrecs for legacy normalization.
 func (c *jsonConverter) convertPrecRule(node jsonRuleNode, make_ func(int, *Rule) *Rule) (*Rule, error) {
 	prec := 0
+	precName := ""
 	switch v := node.Value.(type) {
 	case float64:
 		prec = int(v)
 	case int:
 		prec = v
 	case string:
+		precName = v
 		if val, ok := c.namedPrecs[v]; ok {
 			prec = val
 		}
@@ -577,7 +573,11 @@ func (c *jsonConverter) convertPrecRule(node jsonRuleNode, make_ func(int, *Rule
 	if err != nil {
 		return nil, err
 	}
-	return make_(prec, child), nil
+	r := make_(prec, child)
+	if precName != "" {
+		r.Value = precName
+	}
+	return r, nil
 }
 
 // convertRuleList converts a list of JSON rule nodes to Rules.
@@ -593,58 +593,228 @@ func (c *jsonConverter) convertRuleList(members []json.RawMessage) ([]*Rule, err
 	return rules, nil
 }
 
-// makeCaseInsensitivePattern converts a regex pattern to case-insensitive form
-// by expanding ASCII letters to character classes. For example, "DUP" becomes
-// "[Dd][Uu][Pp]". Characters inside character classes are expanded in-place.
+// makeCaseInsensitivePattern converts a regex pattern to case-insensitive
+// form by expanding ASCII letters to character classes. For example, "DUP"
+// becomes "[dD][uU][pP]".
+//
+// Inside a character class the function expands each letter range x-y to
+// x-yX-Y, so both cases of the range match without also pulling in the
+// unrelated code points between the two cases (for example the punctuation
+// between 'Z' and 'a'). A lone letter inside a class expands in place to
+// both cases, with no extra brackets. Outside a class the function keeps
+// the original single-letter [xX] wrapping.
+//
+// An escape sequence — \d, \n, \p{Lu}, \P{Lu}, \pL, \u{1F600}, \uABCD,
+// \U0001F600, \xFF, and so on — passes through unchanged everywhere it
+// appears. Case does not apply to an escape sequence, and folding the
+// letters inside one would corrupt it (for example turning \p{Lu} into a
+// broken property escape).
 func makeCaseInsensitivePattern(pattern string) string {
+	runes := []rune(pattern)
+	n := len(runes)
 	var b strings.Builder
 	b.Grow(len(pattern) * 4)
 	inClass := false
-	escaped := false
-	for _, ch := range pattern {
-		if escaped {
-			b.WriteRune(ch)
-			escaped = false
-			continue
-		}
+	for i := 0; i < n; {
+		ch := runes[i]
 		if ch == '\\' {
-			b.WriteRune(ch)
-			escaped = true
+			escLen := caseInsensitiveEscapeLength(runes[i:])
+			b.WriteString(string(runes[i : i+escLen]))
+			i += escLen
 			continue
 		}
 		if ch == '[' {
 			inClass = true
 			b.WriteRune(ch)
+			i++
 			continue
 		}
 		if ch == ']' {
 			inClass = false
 			b.WriteRune(ch)
+			i++
+			continue
+		}
+		if inClass && isASCIILetter(ch) && i+2 < n && runes[i+1] == '-' && isASCIILetter(runes[i+2]) {
+			lo, hi := ch, runes[i+2]
+			if (lo <= 'Z') != (hi <= 'Z') {
+				// A mixed-case range such as A-z or Z-a: keep the original
+				// range (so punctuation between 'Z' and 'a' still matches)
+				// and add the case-folded counterparts of the letters it
+				// covers, unless a counterpart is already inside the range.
+				b.WriteRune(lo)
+				b.WriteRune('-')
+				b.WriteRune(hi)
+				// Uppercase part lo..'Z' folded to lowercase.
+				if lo >= 'A' && lo <= 'Z' {
+					upHi := hi
+					if upHi > 'Z' {
+						upHi = 'Z'
+					}
+					if lo <= upHi {
+						cLo, cHi := swapASCIILetterCase(lo), swapASCIILetterCase(upHi)
+						if cLo < lo || cHi > hi {
+							if cLo == cHi {
+								b.WriteRune(cLo)
+							} else {
+								b.WriteRune(cLo)
+								b.WriteRune('-')
+								b.WriteRune(cHi)
+							}
+						}
+					}
+				}
+				// Lowercase part 'a'..hi folded to uppercase.
+				if hi >= 'a' && hi <= 'z' {
+					loLo := lo
+					if loLo < 'a' {
+						loLo = 'a'
+					}
+					if loLo <= hi {
+						cLo, cHi := swapASCIILetterCase(loLo), swapASCIILetterCase(hi)
+						if cLo < lo || cHi > hi {
+							if cLo == cHi {
+								b.WriteRune(cLo)
+							} else {
+								b.WriteRune(cLo)
+								b.WriteRune('-')
+								b.WriteRune(cHi)
+							}
+						}
+					}
+				}
+				i += 3
+				// A folded member can end in a single letter, so a literal
+				// '-' right after the range would join it into a new range
+				// ([Z-a-0] would become [Z-azA-0], with the reversed range
+				// A-0). Escape that '-' so it stays a literal.
+				if i < n && runes[i] == '-' {
+					b.WriteString(`\-`)
+					i++
+				}
+				continue
+			}
+			// A letter range x-y: keep the original range and add its
+			// swapped-case counterpart, so "a-f" becomes "a-fA-F" rather
+			// than the single wide, wrong range "A-f".
+			b.WriteRune(lo)
+			b.WriteRune('-')
+			b.WriteRune(hi)
+			b.WriteRune(swapASCIILetterCase(lo))
+			b.WriteRune('-')
+			b.WriteRune(swapASCIILetterCase(hi))
+			i += 3
 			continue
 		}
 		if isASCIILetter(ch) {
+			lo := rune(ch | 0x20)
+			up := rune(ch &^ 0x20)
 			if inClass {
-				// Inside a character class, add both cases
-				lo := rune(ch | 0x20)
-				up := rune(ch &^ 0x20)
+				// Inside a character class, add both cases in place.
 				b.WriteRune(lo)
 				b.WriteRune(up)
 			} else {
-				// Outside a class, wrap in a class
-				lo := rune(ch | 0x20)
-				up := rune(ch &^ 0x20)
+				// Outside a class, wrap the letter in its own class.
 				b.WriteRune('[')
 				b.WriteRune(lo)
 				b.WriteRune(up)
 				b.WriteRune(']')
 			}
-		} else {
-			b.WriteRune(ch)
+			i++
+			continue
 		}
+		b.WriteRune(ch)
+		i++
 	}
 	return b.String()
 }
 
 func isASCIILetter(ch rune) bool {
 	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+// swapASCIILetterCase returns ch with its case flipped. It returns non-ASCII
+// letters unchanged.
+func swapASCIILetterCase(ch rune) rune {
+	if !isASCIILetter(ch) {
+		return ch
+	}
+	return ch ^ 0x20
+}
+
+func isHexDigit(ch rune) bool {
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+// caseInsensitiveEscapeLength returns the length, in runes, of the escape
+// sequence starting at runes[0]. The caller must pass a slice whose first
+// rune is a backslash. The function mirrors the escape grammar this
+// package's own regex parser (regex.go) accepts, so it treats each
+// multi-character escape as one atomic token. makeCaseInsensitivePattern
+// then copies the token through without folding the case of any letter
+// inside it:
+//
+//   - \p{...} and \P{...}: a Unicode property escape, up to the closing '}'.
+//   - \pL and \PL: the single-letter property shorthand.
+//   - \u{...}: a braced Unicode code point escape, up to the closing '}'.
+//   - \uXXXX: a fixed-width Unicode escape of up to 4 hex digits.
+//   - \U{...}: a braced long Unicode code point escape, up to the closing '}'.
+//   - \UXXXXXXXX: a fixed-width long Unicode escape of up to 8 hex digits.
+//   - \x{...}: a braced hex escape, up to the closing '}'.
+//   - \xHH: a fixed-width hex escape of up to 2 hex digits.
+//   - any other \c: an ordinary single-character escape.
+//
+// An unterminated brace escape consumes the rest of the input rather than
+// guessing where it ends; a dangling trailing backslash consumes itself.
+func caseInsensitiveEscapeLength(runes []rune) int {
+	n := len(runes)
+	if n == 0 || runes[0] != '\\' {
+		return 0
+	}
+	if n == 1 {
+		return 1
+	}
+	switch runes[1] {
+	case 'p', 'P':
+		if n > 2 && runes[2] == '{' {
+			return braceEscapeLength(runes)
+		}
+		if n > 2 && unicode.IsLetter(runes[2]) {
+			return 3 // single-letter property shorthand, e.g. \pL
+		}
+		return 2 // malformed input the regex parser will reject on its own
+	case 'u', 'U', 'x':
+		if n > 2 && runes[2] == '{' {
+			return braceEscapeLength(runes)
+		}
+		maxHexDigits := 4 // \uXXXX
+		switch runes[1] {
+		case 'U':
+			maxHexDigits = 8 // \UXXXXXXXX
+		case 'x':
+			maxHexDigits = 2 // \xHH
+		}
+		end := 2
+		limit := 2 + maxHexDigits
+		for end < n && end < limit && isHexDigit(runes[end]) {
+			end++
+		}
+		return end
+	default:
+		return 2 // ordinary single-character escape, e.g. \d, \s, \n, \\
+	}
+}
+
+// braceEscapeLength returns the length, in runes, of a brace-delimited
+// escape whose opening '{' sits at runes[2] (immediately after the
+// backslash and its one-letter kind, as in \p{...}, \u{...}, or \x{...}).
+// An unterminated brace consumes the rest of the input.
+func braceEscapeLength(runes []rune) int {
+	n := len(runes)
+	for i := 3; i < n; i++ {
+		if runes[i] == '}' {
+			return i + 1
+		}
+	}
+	return n
 }

@@ -8,13 +8,8 @@ import (
 )
 
 func TestImportGrammarJSONReservedWordSets(t *testing.T) {
-	// When a grammar declares reserved word sets AND uses RESERVED wrappers
-	// somewhere, ImportGrammarJSON preserves the sets for generator consumption.
-	// When only the top-level "reserved" block is present without any
-	// RESERVED usages in rules, the sets are dropped because our current
-	// buildReservedWordTables path mismatches tree-sitter's semantic and
-	// actively harms parsing for grammars where every reserved word is a
-	// hard keyword the LR grammar already handles directly.
+	// Preserve declared sets in source order. RESERVED wrappers retain their
+	// existing structural handling independently of the global declaration.
 	data := []byte(`{
 		"name": "reserved_import",
 		"rules": {
@@ -54,12 +49,113 @@ func TestImportGrammarJSONReservedWordSets(t *testing.T) {
 	if g.ReservedWordSets[1].Name != "property" {
 		t.Fatalf("second reserved set = %q, want %q", g.ReservedWordSets[1].Name, "property")
 	}
+	stmt := g.Rules["stmt"]
+	if stmt == nil || stmt.Kind != RuleReserved || stmt.Value != "global" {
+		t.Fatalf("stmt rule = %#v, want RuleReserved with context %q", stmt, "global")
+	}
+	if len(stmt.Children) != 1 || stmt.Children[0].Kind != RuleSymbol || stmt.Children[0].Value != "identifier" {
+		t.Fatalf("stmt child = %#v, want Sym(\"identifier\")", stmt.Children)
+	}
 }
 
-func TestImportGrammarJSONReservedWordSetsDroppedWithoutRESERVED(t *testing.T) {
-	// Without RESERVED usages, reserved word sets are dropped to match
-	// tree-sitter's semantic (a no-op global reserved list when no per-context
-	// reservation is in effect).
+func TestReservedAndNamedPrecRoundTrip(t *testing.T) {
+	srcJSON := []byte(`{
+		"name": "reserved_named_prec",
+		"rules": {
+			"source_file": {
+				"type": "CHOICE",
+				"members": [
+					{"type": "PREC", "value": "call", "content": {"type": "SYMBOL", "name": "prop"}},
+					{"type": "PREC_LEFT", "value": "binary", "content": {"type": "SEQ", "members": [{"type": "SYMBOL", "name": "identifier"}, {"type": "STRING", "value": "+"}, {"type": "SYMBOL", "name": "identifier"}]}},
+					{"type": "PREC_RIGHT", "value": "assign", "content": {"type": "SEQ", "members": [{"type": "SYMBOL", "name": "identifier"}, {"type": "STRING", "value": "="}, {"type": "SYMBOL", "name": "identifier"}]}}
+				]
+			},
+			"prop": {
+				"type": "RESERVED",
+				"context_name": "properties",
+				"content": {"type": "SYMBOL", "name": "identifier"}
+			},
+			"identifier": {"type": "PATTERN", "value": "[a-z]+"}
+		},
+		"extras": [],
+		"conflicts": [],
+		"externals": [],
+		"inline": [],
+		"supertypes": [],
+		"word": "identifier",
+		"reserved": {
+			"global": [{"type": "STRING", "value": "if"}],
+			"properties": []
+		},
+		"precedences": [
+			[{"type": "STRING", "value": "call"}, {"type": "STRING", "value": "binary"}, {"type": "STRING", "value": "assign"}]
+		]
+	}`)
+
+	g, err := ImportGrammarJSON(srcJSON)
+	if err != nil {
+		t.Fatalf("ImportGrammarJSON failed: %v", err)
+	}
+
+	// Verify RuleReserved and named precedences survived import.
+	if prop := g.Rules["prop"]; prop == nil || prop.Kind != RuleReserved || prop.Value != "properties" {
+		t.Fatalf("prop = %#v, want RuleReserved(\"properties\")", prop)
+	}
+	members := g.Rules["source_file"].Children
+	if len(members) != 3 {
+		t.Fatalf("len(source_file.Children) = %d, want 3", len(members))
+	}
+	wantKinds := []RuleKind{RulePrec, RulePrecLeft, RulePrecRight}
+	wantNames := []string{"call", "binary", "assign"}
+	for i := range wantKinds {
+		if members[i].Kind != wantKinds[i] || members[i].Value != wantNames[i] {
+			t.Fatalf("member[%d] = (%v, %q), want (%v, %q)", i, members[i].Kind, members[i].Value, wantKinds[i], wantNames[i])
+		}
+	}
+
+	// Verify ExportGrammarJSON preserves RESERVED and named precedences.
+	exported, err := ExportGrammarJSON(g)
+	if err != nil {
+		t.Fatalf("ExportGrammarJSON failed: %v", err)
+	}
+	exportedStr := string(exported)
+	for _, want := range []string{
+		`"type": "RESERVED"`,
+		`"context_name": "properties"`,
+		`"value": "call"`,
+		`"value": "binary"`,
+		`"value": "assign"`,
+	} {
+		if !strings.Contains(exportedStr, want) {
+			t.Fatalf("ExportGrammarJSON missing %s:\n%s", want, exportedStr)
+		}
+	}
+
+	// Verify EmitGrammarGo emits Reserved and Prec*Named helpers.
+	emitted, err := EmitGrammarGo(g, "testpkg", "TestGrammar")
+	if err != nil {
+		t.Fatalf("EmitGrammarGo failed: %v", err)
+	}
+	emittedStr := string(emitted)
+	for _, want := range []string{
+		`Reserved("properties",`,
+		`PrecNamed("call",`,
+		`PrecLeftNamed("binary",`,
+		`PrecRightNamed("assign",`,
+	} {
+		if !strings.Contains(emittedStr, want) {
+			t.Fatalf("EmitGrammarGo missing %q:\n%s", want, emittedStr)
+		}
+	}
+
+	// Verify legacy Normalize still compiles the grammar cleanly.
+	if _, err := GenerateLanguage(g); err != nil {
+		t.Fatalf("GenerateLanguage(legacy Normalize) failed: %v", err)
+	}
+}
+
+func TestImportGrammarJSONReservedWordSetsPreservedWithoutRESERVED(t *testing.T) {
+	// An explicit global reserved list applies without context-specific wrappers.
 	data := []byte(`{
 		"name": "reserved_import_bare",
 		"rules": {
@@ -84,8 +180,12 @@ func TestImportGrammarJSONReservedWordSetsDroppedWithoutRESERVED(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ImportGrammarJSON failed: %v", err)
 	}
-	if len(g.ReservedWordSets) != 0 {
-		t.Fatalf("expected reserved word sets to be dropped (no RESERVED usage), got %d", len(g.ReservedWordSets))
+	if len(g.ReservedWordSets) != 1 || g.ReservedWordSets[0].Name != "global" {
+		t.Fatalf("reserved sets without wrappers = %+v, want one global set", g.ReservedWordSets)
+	}
+	rules := g.ReservedWordSets[0].Rules
+	if len(rules) != 1 || rules[0] == nil || rules[0].Kind != RuleString || rules[0].Value != "if" {
+		t.Fatalf("global reserved rules without wrappers = %+v, want Str(\"if\")", rules)
 	}
 }
 

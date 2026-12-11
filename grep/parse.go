@@ -59,9 +59,9 @@ func (q Query) String() string {
 //
 // Accepted forms:
 //
-//	find go::func $NAME($$$) error           — full form
-//	go::func $NAME($$$) error                — shorthand (no find keyword)
-//	func $NAME($$$) error                    — bare pattern (no language prefix)
+//	find go::func $NAME($$$PARAMS) error     — full form
+//	go::func $NAME($$$PARAMS) error          — shorthand (no find keyword)
+//	func $NAME($$$PARAMS) error              — bare pattern (no language prefix)
 //	find sexp::(function_definition)         — S-expression mode
 //
 // The where { ... } and replace { ... } blocks are optional and support
@@ -182,8 +182,8 @@ func splitBlocks(s string) (pattern, where, replace string, err error) {
 		if afterWhere != "" {
 			rpIdx := findKeywordAtStart(afterWhere, "replace")
 			if rpIdx < 0 {
-				// Trailing garbage — include it in pattern? No, treat as error.
-				// Actually, be lenient: this shouldn't happen if the query is well-formed.
+				// Anything after the where block other than a replace block
+				// is rejected as an error.
 				return "", "", "", fmt.Errorf("unexpected content after where block: %q", afterWhere)
 			}
 			rpRest := strings.TrimSpace(afterWhere[len("replace"):])
@@ -214,35 +214,45 @@ func splitBlocks(s string) (pattern, where, replace string, err error) {
 
 // findKeyword returns the index of a top-level keyword in s.
 // A keyword must be preceded by whitespace and followed by whitespace or '{'.
+// Occurrences inside double-quoted or backtick string literals (with
+// backslash escapes in double quotes), inside // or /* */ comments, or inside
+// (), [] or {} are skipped.
 // Returns -1 if not found.
 func findKeyword(s, keyword string) int {
-	search := s
-	offset := 0
-	for {
-		idx := strings.Index(search, keyword)
-		if idx < 0 {
-			return -1
-		}
-		absIdx := offset + idx
-
-		// Must be preceded by whitespace (or start of string, but keywords
-		// come after a pattern so require whitespace).
-		if absIdx == 0 || !isSpace(s[absIdx-1]) {
-			search = search[idx+len(keyword):]
-			offset = absIdx + len(keyword)
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if j, ok := skipComment(s, i); ok {
+			i = j
 			continue
 		}
-
+		switch c := s[i]; c {
+		case '"', '`', '\'':
+			i = skipQuoted(s, i)
+			continue
+		case '(', '[', '{':
+			depth++
+			continue
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth != 0 || !strings.HasPrefix(s[i:], keyword) {
+			continue
+		}
+		// Must be preceded by whitespace (keywords come after a pattern).
+		if i == 0 || !isSpace(s[i-1]) {
+			continue
+		}
 		// Must be followed by whitespace or '{' or end.
-		afterIdx := absIdx + len(keyword)
-		if afterIdx < len(s) && !isSpace(s[afterIdx]) && s[afterIdx] != '{' {
-			search = search[idx+len(keyword):]
-			offset = absIdx + len(keyword)
+		after := i + len(keyword)
+		if after < len(s) && !isSpace(s[after]) && s[after] != '{' {
 			continue
 		}
-
-		return absIdx
+		return i
 	}
+	return -1
 }
 
 // findKeywordAtStart checks if the string starts with the given keyword,
@@ -256,6 +266,59 @@ func findKeywordAtStart(s, keyword string) int {
 		}
 	}
 	return -1
+}
+
+// skipQuoted returns the index of the closing quote of the quoted literal
+// starting at s[i] (a double quote, backtick, or single quote), or the index
+// where scanning stops if the literal is unterminated. For single quotes it
+// only skips a character literal ('c' or '\x'); anything else (Rust
+// lifetimes, apostrophes in comments) is left alone by returning i.
+func skipQuoted(s string, i int) int {
+	switch s[i] {
+	case '"':
+		for i++; i < len(s) && s[i] != '"'; i++ {
+			if s[i] == '\\' {
+				i++
+			}
+		}
+		return i
+	case '`':
+		for i++; i < len(s) && s[i] != '`'; i++ {
+		}
+		return i
+	case '\'':
+		if i+2 < len(s) && s[i+1] != '\'' && s[i+1] != '\\' && s[i+2] == '\'' {
+			return i + 2
+		}
+		if i+3 < len(s) && s[i+1] == '\\' && s[i+3] == '\'' {
+			return i + 3
+		}
+	}
+	return i
+}
+
+// skipComment reports whether a // line comment or /* */ block comment
+// starts at s[i]. If so, it returns the index of the comment's last byte (the
+// byte before the newline for a line comment, the '/' of "*/" for a block
+// comment), or len(s)-1 if the comment is unterminated. Quotes and brackets
+// inside comments must not affect scanning.
+func skipComment(s string, i int) (int, bool) {
+	if s[i] != '/' || i+1 >= len(s) {
+		return i, false
+	}
+	switch s[i+1] {
+	case '/':
+		if nl := strings.IndexByte(s[i+2:], '\n'); nl >= 0 {
+			return i + 2 + nl - 1, true
+		}
+		return len(s) - 1, true
+	case '*':
+		if end := strings.Index(s[i+2:], "*/"); end >= 0 {
+			return i + 2 + end + 1, true
+		}
+		return len(s) - 1, true
+	}
+	return i, false
 }
 
 func isSpace(b byte) bool {
@@ -279,7 +342,14 @@ func extractBraceBlock(s string) (content string, consumed int, err error) {
 	depth := 0
 	start := leading // position of '{' in original s
 	for i := start; i < len(s); i++ {
+		if j, ok := skipComment(s, i); ok {
+			i = j
+			continue
+		}
 		switch s[i] {
+		case '"', '`', '\'':
+			i = skipQuoted(s, i)
+			continue
 		case '{':
 			depth++
 		case '}':

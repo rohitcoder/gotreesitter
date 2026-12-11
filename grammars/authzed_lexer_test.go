@@ -9,6 +9,35 @@ import (
 	gotreesitter "github.com/odvcencio/gotreesitter"
 )
 
+func TestAuthzedTokenSourceRebuildStartsFreshAndPreservesCursor(t *testing.T) {
+	lang := AuthzedLanguage()
+	original, err := NewAuthzedTokenSource([]byte("definition old {}"), lang)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.Next()
+	var rebuilder gotreesitter.TokenSourceRebuilder = original
+	source := []byte("definition next {}")
+	rebuilt, err := rebuilder.RebuildTokenSource(source, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt == original {
+		t.Fatal("rebuild must return an independent token stream")
+	}
+	tree, err := gotreesitter.NewParser(lang).ParseWithTokenSource(source, rebuilt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Release()
+	if tree.RootNode().HasError() || tree.RootNode().EndByte() != uint32(len(source)) {
+		t.Fatal("rebuilt stream must parse the complete new definition from its start")
+	}
+	if token := original.Next(); token.StartByte != uint32(len("definition")) {
+		t.Fatalf("rebuild changed the original cursor: next token starts at %d, want the space after definition", token.StartByte)
+	}
+}
+
 func TestAuthzedTokenSourceParsesSpiceDBSchemaBasic(t *testing.T) {
 	src := []byte("caveat foo(someParam int) {\n\tsomeParam == 42\n}\n\n" +
 		"definition document {\n" +
@@ -315,6 +344,8 @@ func TestAuthzedTokenSourceIncrementalRetryHandlesAssociativityFirstByteToggle(t
 
 	lang := AuthzedLanguage()
 	parser := gotreesitter.NewParser(lang)
+	// The certified core serves Authzed by default and never takes the present
+	// engine's token-source incremental retry path; this test checks that path.
 	freshOriginal := parseAuthzedForTest(t, parser, lang, src)
 	defer freshOriginal.Release()
 	freshEdited := parseAuthzedForTest(t, parser, lang, edited)
@@ -362,11 +393,12 @@ func TestAuthzedTokenSourceIncrementalRetryHandlesAssociativityFirstByteToggle(t
 	// actually guard against a stale/incorrect-reuse regression here; this
 	// just pins the (now empty) retry bookkeeping so a regression back to
 	// the old fallback path would be caught too.
-	if profile.ReuseUnsupported {
-		t.Fatalf("incremental parse unexpectedly fell back to full retry (reason=%q); C-faithful recovery should resolve this directly", profile.ReuseUnsupportedReason)
-	}
-	if got, want := profile.ReuseUnsupportedReason, ""; got != want {
-		t.Fatalf("incremental fallback reason = %q, want %q (no full retry expected)", got, want)
+	// Authzed is certified with ErrReuse and the table-v1 scan provider, so
+	// incremental error-tree reparses through ParseIncrementalWithTokenSourceProfiled
+	// now reuse clean subtrees directly on internal/ccore rather than falling
+	// back to ccore_fresh.
+	if profile.ReuseUnsupported || profile.ReuseUnsupportedReason != "" || !profile.OldTreeReuseRoute || profile.ReusedSubtrees == 0 {
+		t.Fatalf("incremental reuse status = %+v, want active OldTreeReuseRoute with ReusedSubtrees > 0 and no fallback", profile)
 	}
 }
 

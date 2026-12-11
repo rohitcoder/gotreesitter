@@ -11,9 +11,46 @@ func isRegisteredLanguage(name string) bool {
 	return lookupByName(name) != nil
 }
 
+// tableBuilderBlobs are the grammargen-owned blobs that grammargen builds with
+// internal/tablebuild (Grammar.TableBuilder). Their tables equal the
+// tree-sitter generator's, so a decoded Language is not marked
+// GeneratedByGrammargen: that flag selects the runtime's handling of tables
+// that the legacy generator wrote.
+var tableBuilderBlobs = map[string]bool{
+	"cobol":        true,
+	"disassembly":  true,
+	"dot":          true,
+	"earthfile":    true,
+	"fish":         true,
+	"fsharp":       true,
+	"gn":           true,
+	"go":           true,
+	"heex":         true,
+	"http":         true,
+	"hurl":         true,
+	"javascript":   true,
+	"jq":           true,
+	"jsonnet":      true,
+	"liquid":       true,
+	"nickel":       true,
+	"properties":   true,
+	"regex":        true,
+	"requirements": true,
+	"robot":        true,
+	"rst":          true,
+	"squirrel":     true,
+	"swift":        true,
+	"tsx":          true,
+	"typescript":   true,
+	"uxntal":       true,
+}
+
 func TestGrammargenBlobProvenance(t *testing.T) {
-	for _, name := range []string{"go", "regex", "swift"} {
+	for _, name := range []string{"cobol", "disassembly", "dot", "earthfile", "fish", "fsharp", "gn", "go", "heex", "http", "hurl", "javascript", "jq", "jsonnet", "liquid", "nickel", "properties", "regex", "requirements", "robot", "rst", "squirrel", "swift", "tsx", "typescript", "uxntal"} {
 		t.Run(name, func(t *testing.T) {
+			if !copyleftLanguageAllowed(name) {
+				t.Skipf("%q excluded by gotreesitter_no_copyleft", name)
+			}
 			entry := DetectLanguageByName(name)
 			if entry == nil {
 				t.Fatalf("DetectLanguageByName(%q) returned nil", name)
@@ -30,6 +67,12 @@ func TestGrammargenBlobProvenance(t *testing.T) {
 			lang := entry.Language()
 			if lang == nil {
 				t.Fatal("registry language loader returned nil")
+			}
+			if tableBuilderBlobs[name] {
+				if lang.GeneratedByGrammargen {
+					t.Fatal("decoded blob built by the tree-sitter table builder is marked GeneratedByGrammargen")
+				}
+				return
 			}
 			if !lang.GeneratedByGrammargen {
 				t.Fatal("decoded blob is not marked GeneratedByGrammargen")
@@ -174,10 +217,20 @@ func TestAuditParseSupportIncludesCppCustomTokenSource(t *testing.T) {
 	}
 }
 
-func TestAuditParseSupportIncludesJSONCustomTokenSource(t *testing.T) {
+// JSON parses through the blob's DFA lexer. Its hand-written token source was
+// deleted after the DFA path matched the locked C parser on every corpus file
+// the token source matched, and on more besides.
+func TestAuditParseSupportJSONUsesDFA(t *testing.T) {
 	report := parseSupportForLang(t, "json")
-	if report.Backend != ParseBackendTokenSource {
-		t.Fatalf("expected json backend %q, got %q", ParseBackendTokenSource, report.Backend)
+	if report.Backend != ParseBackendDFA {
+		t.Fatalf("expected json backend %q, got %q", ParseBackendDFA, report.Backend)
+	}
+	entry := lookupByName("json")
+	if entry == nil {
+		t.Fatal("missing registry entry for json")
+	}
+	if entry.TokenSourceFactory != nil {
+		t.Fatal("json should not register a token source factory")
 	}
 }
 
@@ -331,8 +384,28 @@ func TestInferredTagsQueryCoverage(t *testing.T) {
 	}
 
 	// Core set (9) is explicit. Inference should expand this materially.
-	if withTags < 30 {
-		t.Fatalf("expected inferred tags query coverage to be >=30 languages, got %d", withTags)
+	// Floor raised 2026-08-11 (workstream D coverage growth pass) from 30 to
+	// 84, the measured tags-query-non-empty count (T1 83 + T2 1) recorded in
+	// testdata/outline_census/baseline.json. Any language that drops out of
+	// this count without a stated reason and a baseline update fails here
+	// first.
+	if withTags < 84 {
+		t.Fatalf("expected inferred tags query coverage to be >=84 languages, got %d", withTags)
+	}
+}
+
+func TestInferredLessTagsQueryUsesFunctionName(t *testing.T) {
+	entry := DetectLanguageByName("less")
+	if entry == nil {
+		t.Fatal("expected Less language entry")
+	}
+	tagger, err := gotreesitter.NewTagger(entry.Language(), ResolveTagsQuery(*entry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := tagger.Tag([]byte(".example { color: darken(#fff, 10%); }"))
+	if len(tags) != 1 || tags[0].Kind != "reference.call" || tags[0].Name != "darken" {
+		t.Fatalf("expected a call reference to darken, got %+v", tags)
 	}
 }
 
@@ -644,13 +717,6 @@ func TestHighlightInheritanceComposesDefaultChains(t *testing.T) {
 	}
 	for child, parent := range defaultHighlightInherits {
 		childQuery, parentQuery := get(child), get(parent)
-		if reason := blockedDefaultHighlightInherits[child]; reason != "" {
-			entry := DetectLanguageByName(child)
-			if childQuery != entry.rawHighlightQuery {
-				t.Errorf("%s blocked inheritance should keep its raw query (%s)", child, reason)
-			}
-			continue
-		}
 		if !strings.HasPrefix(childQuery, parentQuery) || len(childQuery) <= len(parentQuery) {
 			t.Errorf("%s highlight query should compose %s base ahead of its additions (%s=%dB %s=%dB)",
 				child, parent, parent, len(parentQuery), child, len(childQuery))
@@ -758,4 +824,47 @@ func TestHighlightInheritanceCycleTerminates(t *testing.T) {
 	if strings.Count(self.HighlightQuery, "(self) @z") != 1 {
 		t.Errorf("self-cycle query count = %d, want 1", strings.Count(self.HighlightQuery, "(self) @z"))
 	}
+}
+
+// TestDetectLanguageWithoutExtIndex checks the fallback used when a concurrent
+// Register resets extIndex between ensureReady and DetectLanguage's read lock.
+func TestDetectLanguageWithoutExtIndex(t *testing.T) {
+	if DetectLanguage("x.go") == nil {
+		t.Fatal("DetectLanguage(x.go) = nil with index")
+	}
+
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if extIndex == nil {
+		t.Fatal("extIndex is nil after DetectLanguage; cannot compare")
+	}
+	saved := extIndex
+	defer func() { extIndex = saved }()
+
+	names := []string{"x.go", "main.go", "a.blade.php", "x.py", "noext"}
+	for i := range registry {
+		for _, ext := range registry[i].Extensions {
+			names = append(names, "x"+ext)
+		}
+	}
+	want := make([]*LangEntry, len(names))
+	for i, n := range names {
+		want[i] = detectLanguageLocked(n)
+	}
+	extIndex = nil
+	for i, n := range names {
+		if got := detectLanguageLocked(n); got != want[i] {
+			t.Fatalf("detectLanguageLocked(%q) without index = %v, with index = %v", n, entryName(got), entryName(want[i]))
+		}
+	}
+	if got := detectLanguageLocked("x.go"); got == nil || got.Name != "go" {
+		t.Fatalf("x.go without index = %v, want go", entryName(got))
+	}
+}
+
+func entryName(e *LangEntry) string {
+	if e == nil {
+		return "<nil>"
+	}
+	return e.Name
 }

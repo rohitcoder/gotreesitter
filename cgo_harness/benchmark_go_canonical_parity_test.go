@@ -13,6 +13,18 @@ import (
 	sitter "github.com/tree-sitter/go-tree-sitter"
 )
 
+const (
+	deepDigestExactDisposition   = "exact"
+	lockedCDivergenceDisposition = "locked-C divergence"
+)
+
+func goCDeepDigestDisposition(goDigest, cDigest string) string {
+	if goDigest == cDigest {
+		return deepDigestExactDisposition
+	}
+	return lockedCDivergenceDisposition
+}
+
 // BenchmarkParityGoCanonicalFull measures the same authenticated source and
 // complete warm-parser lifecycle with gotreesitter and the exact C grammar
 // loaded from languages.lock. Grammar identity and deep structural parity are
@@ -39,6 +51,33 @@ func BenchmarkParityGoCanonicalFull(b *testing.B) {
 func TestCanonicalGoBenchmarkPreflight(t *testing.T) {
 	fixtures := loadCanonicalGoFixtures(t)
 	preflightCanonicalGoFixtures(t, fixtures, grammars.GoLanguage(), loadCanonicalGoCLanguage(t))
+}
+
+func TestCanonicalGoBackendBuildTag(t *testing.T) {
+	if canonicalGoBenchmarkBackend != "production" && canonicalGoBenchmarkBackend != "candidate" {
+		t.Fatalf("canonical Go preflight requires exactly one backend tag: got %q", canonicalGoBenchmarkBackend)
+	}
+}
+
+func TestGoCDeepDigestDisposition(t *testing.T) {
+	tests := []struct {
+		name   string
+		goHash string
+		cHash  string
+		want   string
+	}{
+		{name: "equal", goHash: "same", cHash: "same", want: deepDigestExactDisposition},
+		{name: "unequal", goHash: "go", cHash: "c", want: lockedCDivergenceDisposition},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := goCDeepDigestDisposition(test.goHash, test.cHash)
+			t.Logf("Go/C deep digest pair Go=%s C=%s disposition=%s", test.goHash, test.cHash, got)
+			if got != test.want {
+				t.Fatalf("Go/C deep digest disposition = %q, want %q", got, test.want)
+			}
+		})
+	}
 }
 
 func loadCanonicalGoFixtures(tb testing.TB) []benchfixtures.LoadedFixture {
@@ -73,7 +112,10 @@ func loadCanonicalGoCLanguage(tb testing.TB) *sitter.Language {
 
 func preflightCanonicalGoFixtures(tb testing.TB, fixtures []benchfixtures.LoadedFixture, goLang *gotreesitter.Language, cLang *sitter.Language) {
 	tb.Helper()
-	goParser := gotreesitter.NewParser(goLang)
+	if canonicalGoBenchmarkBackend != "production" && canonicalGoBenchmarkBackend != "candidate" {
+		tb.Fatalf("canonical Go preflight requires exactly one backend tag: got %q", canonicalGoBenchmarkBackend)
+	}
+	goParser := newCanonicalGoBenchmarkParser(tb, goLang)
 	cParser := sitter.NewParser()
 	defer cParser.Close()
 	if err := cParser.SetLanguage(cLang); err != nil {
@@ -114,10 +156,12 @@ func preflightCanonicalGoFixtures(tb testing.TB, fixtures []benchfixtures.Loaded
 			cTree.Close()
 			tb.Fatalf("%s Go digest: %v", fixture.Fixture.ID, err)
 		}
-		if err := fixture.Fixture.VerifyWorkloadIdentity(goTree.ParseRuntime(), goInspection.NodeKinds); err != nil {
-			releaseCanonicalGoTree(goTree)
-			cTree.Close()
-			tb.Fatalf("%s Go workload identity: %v", fixture.Fixture.ID, err)
+		if canonicalGoBenchmarkBackend == "production" {
+			if err := fixture.Fixture.VerifyWorkloadIdentity(goTree.ParseRuntime(), goInspection.NodeKinds); err != nil {
+				releaseCanonicalGoTree(goTree)
+				cTree.Close()
+				tb.Fatalf("%s Go workload identity: %v", fixture.Fixture.ID, err)
+			}
 		}
 		cInspection, err := canonicalCTreeInspection(cTree.RootNode())
 		if err != nil {
@@ -135,11 +179,11 @@ func preflightCanonicalGoFixtures(tb testing.TB, fixtures []benchfixtures.Loaded
 			cTree.Close()
 			tb.Fatalf("%s C workload identity: %v", fixture.Fixture.ID, err)
 		}
-		if goInspection.SHA256 != cInspection.SHA256 {
+		if disposition := goCDeepDigestDisposition(goInspection.SHA256, cInspection.SHA256); disposition != deepDigestExactDisposition {
 			first := FirstDivergenceDumpV1(goTree.RootNode(), goLang, cTree.RootNode())
 			releaseCanonicalGoTree(goTree)
 			cTree.Close()
-			tb.Fatalf("%s deep parity digest mismatch Go=%s C=%s first=%s", fixture.Fixture.ID, goInspection.SHA256, cInspection.SHA256, formatRealCorpusDivergence(first))
+			tb.Fatalf("%s deep parity %s Go=%s C=%s first=%s", fixture.Fixture.ID, disposition, goInspection.SHA256, cInspection.SHA256, formatRealCorpusDivergence(first))
 		}
 		goSuiteCoverage.Merge(goInspection.NodeKinds)
 		cSuiteCoverage.Merge(cInspection.NodeKinds)
@@ -154,10 +198,21 @@ func preflightCanonicalGoFixtures(tb testing.TB, fixtures []benchfixtures.Loaded
 	}
 }
 
+func newCanonicalGoBenchmarkParser(tb testing.TB, lang *gotreesitter.Language) *gotreesitter.Parser {
+	tb.Helper()
+	parser := gotreesitter.NewParser(lang)
+	switch canonicalGoBenchmarkBackend {
+	case "production":
+	case "candidate":
+	default:
+		tb.Fatalf("canonical Go preflight requires exactly one backend tag: got %q", canonicalGoBenchmarkBackend)
+	}
+	return parser
+}
+
 func benchmarkCanonicalGoWarm(b *testing.B, fixture benchfixtures.LoadedFixture, lang *gotreesitter.Language) {
 	b.Helper()
-	gotreesitter.DrainArenaPools()
-	parser := gotreesitter.NewParser(lang)
+	parser := newCanonicalGoBenchmarkParser(b, lang)
 	warmTree, err := parser.Parse(fixture.Source)
 	if err != nil {
 		releaseCanonicalGoTree(warmTree)
@@ -293,9 +348,7 @@ func addCanonicalCDigestNode(digest *benchfixtures.DeepTreeDigest, node *sitter.
 func reportCanonicalGoRuntime(b *testing.B, rt gotreesitter.ParseRuntime) {
 	b.Helper()
 	b.ReportMetric(float64(rt.MaxStacksSeen), "max_stacks")
-	b.ReportMetric(float64(rt.PeakStackDepth), "peak_depth")
 	b.ReportMetric(float64(rt.TokensConsumed), "tokens/op")
-	b.ReportMetric(float64(rt.MultiStackIterations), "multi_iters/op")
 	b.ReportMetric(float64(rt.MultiStackTokens), "multi_tokens/op")
 	b.ReportMetric(float64(rt.NodesAllocated), "nodes/op")
 	b.ReportMetric(float64(rt.ArenaBytesAllocated), "arena_B/op")

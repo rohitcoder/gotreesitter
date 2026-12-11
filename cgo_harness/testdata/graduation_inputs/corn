@@ -1,0 +1,6 @@
+{
+@@repeat
+    item = "alpha"
+    count = 1234
+@@end
+}

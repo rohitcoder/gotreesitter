@@ -14,12 +14,13 @@ import (
 )
 
 type sourceFlags struct {
-	jsInput     string
-	jsCLIInput  string
-	jsonInput   string
-	grammarFile string
-	lrSplit     bool
-	args        []string
+	jsInput      string
+	jsCLIInput   string
+	jsonInput    string
+	grammarFile  string
+	lrSplit      bool
+	tableBuilder string
+	args         []string
 }
 
 type sampleFlags struct {
@@ -117,6 +118,7 @@ func registerSourceFlags(fs *flag.FlagSet, src *sourceFlags) {
 	fs.StringVar(&src.jsonInput, "json", "", "path to a resolved tree-sitter grammar.json file to import")
 	fs.StringVar(&src.grammarFile, "grammar", "", "path to a .grammar file to parse")
 	fs.BoolVar(&src.lrSplit, "lr-split", false, "enable LR(1) state splitting before generation")
+	fs.StringVar(&src.tableBuilder, "table-builder", "", "table builder backend (e.g. tree-sitter)")
 }
 
 func registerSampleFlags(fs *flag.FlagSet, sample *sampleFlags) {
@@ -128,23 +130,27 @@ func registerSampleFlags(fs *flag.FlagSet, sample *sampleFlags) {
 func registerParseOptionFlags(fs *flag.FlagSet, opts *parseOptions) {
 	fs.StringVar(&opts.format, "format", "text", "output format: text, sexpr, json")
 	fs.BoolVar(&opts.runtime, "runtime", false, "print parser runtime summary")
-	fs.BoolVar(&opts.strict, "strict", false, "exit non-zero if the parse has ERROR nodes or stops early")
+	fs.BoolVar(&opts.strict, "strict", false, "exit non-zero if the parse has ERROR or MISSING nodes, or stops early")
 	fs.StringVar(&opts.expectPath, "expect", "", "path to expected S-expression file")
 	fs.StringVar(&opts.writeExpectPath, "write-expect", "", "write actual S-expression to this file")
 }
 
 func loadCommandGrammar(src sourceFlags) (*grammargen.Grammar, string) {
 	cfg := cliConfig{
-		jsInput:     src.jsInput,
-		jsCLIInput:  src.jsCLIInput,
-		jsonInput:   src.jsonInput,
-		grammarFile: src.grammarFile,
-		lrSplit:     src.lrSplit,
-		args:        src.args,
+		jsInput:      src.jsInput,
+		jsCLIInput:   src.jsCLIInput,
+		jsonInput:    src.jsonInput,
+		grammarFile:  src.grammarFile,
+		lrSplit:      src.lrSplit,
+		tableBuilder: src.tableBuilder,
+		args:         src.args,
 	}
 	g, name := loadGrammar(cfg)
 	if cfg.lrSplit {
 		g.EnableLRSplitting = true
+	}
+	if cfg.tableBuilder != "" {
+		g.TableBuilder = cfg.tableBuilder
 	}
 	return g, name
 }
@@ -386,6 +392,7 @@ func printParseResult(result parseResult, lang *gotreesitter.Language, runtime b
 	}
 	fmt.Printf("Root:    %s [%d:%d]\n", root.Type(lang), root.StartByte(), root.EndByte())
 	fmt.Printf("Error:   %v\n", root.HasError())
+	fmt.Printf("Error or missing: %v\n", root.HasErrorOrMissing())
 	fmt.Printf("Stop:    %s\n", result.tree.ParseStopReason())
 	if runtime {
 		fmt.Printf("Runtime: %s\n", result.tree.ParseRuntime().Summary())
@@ -398,7 +405,7 @@ func parseResultFailed(result parseResult) bool {
 	if result.err != nil || result.tree == nil || result.root == nil {
 		return true
 	}
-	return result.root.HasError() || result.tree.ParseStoppedEarly()
+	return result.root.HasErrorOrMissing() || result.tree.ParseStoppedEarly()
 }
 
 func validateParseOptions(opts parseOptions) {
@@ -494,16 +501,17 @@ type parseJSON struct {
 }
 
 type parseStatus struct {
-	OK           bool   `json:"ok"`
-	Root         string `json:"root,omitempty"`
-	StartByte    uint32 `json:"start_byte"`
-	EndByte      uint32 `json:"end_byte"`
-	HasError     bool   `json:"has_error"`
-	StoppedEarly bool   `json:"stopped_early"`
-	StopReason   string `json:"stop_reason,omitempty"`
-	SExpr        string `json:"sexpr,omitempty"`
-	Runtime      string `json:"runtime,omitempty"`
-	Error        string `json:"error,omitempty"`
+	OK                bool   `json:"ok"`
+	Root              string `json:"root,omitempty"`
+	StartByte         uint32 `json:"start_byte"`
+	EndByte           uint32 `json:"end_byte"`
+	HasError          bool   `json:"has_error"`
+	HasErrorOrMissing bool   `json:"has_error_or_missing"`
+	StoppedEarly      bool   `json:"stopped_early"`
+	StopReason        string `json:"stop_reason,omitempty"`
+	SExpr             string `json:"sexpr,omitempty"`
+	Runtime           string `json:"runtime,omitempty"`
+	Error             string `json:"error,omitempty"`
 }
 
 func parseJSONReport(name, sampleName string, sampleBytes int, result parseResult, lang *gotreesitter.Language, runtime bool, golden goldenResult) *parseJSON {
@@ -525,14 +533,15 @@ func parseJSONReport(name, sampleName string, sampleBytes int, result parseResul
 	}
 	root := result.root
 	out.Parse = parseStatus{
-		OK:           !parseResultFailed(result),
-		Root:         root.Type(lang),
-		StartByte:    root.StartByte(),
-		EndByte:      root.EndByte(),
-		HasError:     root.HasError(),
-		StoppedEarly: result.tree.ParseStoppedEarly(),
-		StopReason:   string(result.tree.ParseStopReason()),
-		SExpr:        resultSExpr(result, lang),
+		OK:                !parseResultFailed(result),
+		Root:              root.Type(lang),
+		StartByte:         root.StartByte(),
+		EndByte:           root.EndByte(),
+		HasError:          root.HasError(),
+		HasErrorOrMissing: root.HasErrorOrMissing(),
+		StoppedEarly:      result.tree.ParseStoppedEarly(),
+		StopReason:        string(result.tree.ParseStopReason()),
+		SExpr:             resultSExpr(result, lang),
 	}
 	if runtime {
 		out.Parse.Runtime = result.tree.ParseRuntime().Summary()
@@ -791,29 +800,33 @@ func canonicalParityName(name string) string {
 
 func normalizeSubcommandArgs(args []string) []string {
 	valueFlags := map[string]bool{
-		"bin":          true,
-		"c":            true,
-		"conflicts":    true,
-		"expect":       true,
-		"format":       true,
-		"func":         true,
-		"go":           true,
-		"js":           true,
-		"js-cli":       true,
-		"json":         true,
-		"json-out":     true,
-		"grammar":      true,
-		"pkg":          true,
-		"sample":       true,
-		"text":         true,
-		"write-expect": true,
+		"bin":           true,
+		"c":             true,
+		"conflicts":     true,
+		"expect":        true,
+		"format":        true,
+		"func":          true,
+		"go":            true,
+		"js":            true,
+		"js-cli":        true,
+		"json":          true,
+		"json-out":      true,
+		"grammar":       true,
+		"pkg":           true,
+		"sample":        true,
+		"table-builder": true,
+		"text":          true,
+		"write-expect":  true,
 	}
 	var flags []string
 	var positionals []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			positionals = append(positionals, args[i+1:]...)
+			// Keep the terminator itself: the flag parser stops at "--"
+			// and treats everything after it as positional, even an
+			// argument like "-example".
+			positionals = append(positionals, args[i:]...)
 			break
 		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {

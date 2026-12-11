@@ -2,6 +2,28 @@
 
 This module contains CGo-only parity and baseline benchmark harnesses used to compare `gotreesitter` against native C tree-sitter parsers.
 
+## Oracle Diff
+
+`c_oracle_diff_test.go` (build tag `gts_oracle_diff`) compares the locked C
+oracle against `gotreesitter` on a fixed input set: every smoke sample, the
+committed real samples and their first edit, the recovery board, tiny and
+mutated probes, and fuzz witnesses. It writes one JSONL row per grammar and
+input with both deep digests. Run it once per oracle checkout, then join the
+two files:
+
+```sh
+bash cgo_harness/docker/run_parity_in_docker.sh -- \
+  "cd /workspace/cgo_harness && GTS_ORACLE_DIFF_RUN_ID=replace-with-exact-go-source-build-id GTS_ORACLE_DIFF_OUT=/workspace/harness_out/oracle-a.jsonl \
+   go test . -tags 'treesitter_c_parity gts_oracle_diff' -run '^TestCOracleDiff\$' -count=1 -timeout 3h"
+python3 cgo_harness/oracle/diff_join.py harness_out/oracle-a.jsonl harness_out/oracle-b.jsonl \
+  harness_out/joined.tsv harness_out/summary.json
+```
+
+The test header lists the environment variables, including the per-parse
+timeout and the watchdog that records a parser that never returns. The
+watchdog exits with status 75. Rerun with `GTS_ORACLE_DIFF_RESUME=1` to
+continue; every previously hung side is skipped. Set `GTS_ORACLE_DIFF_RUN_ID` to an exact identifier for the Go source and build (including local changes), and keep it identical when resuming. The metadata is written before parsing and resume refuses changed identities, inputs, or malformed existing rows. Start a new output for a changed build. The join rejects duplicate keys and input-hash mismatches; failed or missing digests are reported as unavailable rather than parity transitions.
+
 ## Unified Harness Gate
 
 Do not start local OOM diagnosis with the unified gate runner. It aggregates
@@ -84,6 +106,22 @@ go test . -tags treesitter_c_parity \
   -count=1 -v
 ```
 
+Set `GTS_PARITY_COMPARE_HAS_ERROR=1` to make `compareNodes` also compare each
+node's `HasError` flag. The default comparison checks type, span, named,
+missing, child count, and field name, but not the error flag, so an error-flag
+regression passes the default gate. The CI smoke gate sets the flag; the
+top-50 ring keeps the default until it is measured with the flag on:
+
+```sh
+GTS_PARITY_MODE=smoke \
+GTS_PARITY_COMPARE_HAS_ERROR=1 \
+go test . -tags treesitter_c_parity \
+  -run '^TestParityFreshParse$|^TestParityIncrementalParse$' \
+  -count=1 -v
+```
+
+`run_parity_in_docker.sh` forwards the variable into the container.
+
 ## Run Top-50 Parity Benchmarks
 
 `BenchmarkParityTop50ParseFull` prechecks gotreesitter-vs-C structural parity
@@ -130,14 +168,14 @@ bash cgo_harness/docker/run_parity_in_docker.sh --cpus 1 -- \
     -benchmem -count=10 -benchtime=750ms"
 ```
 
-Run the same admission without timing and atomically publish its machine-readable
-before-state receipt under `cgo_harness` with:
+Run the same admission without timing. Publish its machine-readable receipt
+under the ignored `cgo_harness/perf_scan/out` directory:
 
 ```sh
 bash cgo_harness/docker/run_parity_in_docker.sh --cpus 1 -- \
   "cd /workspace/cgo_harness && GOMAXPROCS=1 \
     GTS_CANONICAL_GO_INCREMENTAL=1 \
-    GTS_CANONICAL_INCREMENTAL_RECEIPT_OUT=testdata/canonical_incremental_before_state_receipt_v1.json \
+    GTS_CANONICAL_INCREMENTAL_RECEIPT_OUT=perf_scan/out/canonical_incremental_before_state_receipt_v1.json \
     go test . \
     -tags treesitter_c_parity \
     -run '^TestCanonicalGoIncrementalParity$' -count=1 -v"
@@ -224,18 +262,18 @@ go run ./cmd/real_corpus_bench_report \
   -out-md ../harness_out/real_corpus_bench_matrix/<run>/REAL_CORPUS_BENCH_REPORT.md
 ```
 
-### Certify external-scanner retry suppression
+### Certify a retry profile
 
-Before adding an exact-blob runtime profile that suppresses the duplicated
-external-scanner retry ladder, run the opt-in corpus certifier. It parses every
-selected file twice: once with the repeat enabled and once with the candidate
-profile, while preserving the complete accepted-error widening and final-merge
-ladder in both paths. Stop reason, full span, error state, and the deep tree
-digest must match file by file, while the candidate must eliminate retry
-attempts and improve aggregate wall time by at least 2%. Every file is also
-parsed by the locked C oracle; the baseline and candidate must preserve the
-same oracle relation, including named pre-existing mismatch, crash, and timeout
-rows. The JSON receipt is written on success or on the first counterexample.
+Run the opt-in certifier before you add an exact-blob retry profile. The test
+parses each selected file with the generic and candidate policies. Each result
+must preserve its stop reason, root span, error state, and deep tree digest.
+An unchanged file must preserve its parse attempt sequence. An activated file
+must remove retry attempts. The candidate must improve total wall time by 2%.
+The locked C oracle checks each file. Both Go policies must preserve the same
+oracle relation. The certifier counterbalances the Go policy order. The receipt
+records mismatches, crashes, and timeouts. An attempt-only trace records retry
+boundaries. It does not enable work counters or convergence graph walks. Each
+policy pair runs in an authenticated pure-Go child process.
 
 ```sh
 cd cgo_harness
@@ -243,6 +281,7 @@ GOWORK=off GOMAXPROCS=1 \
 GTS_PARITY_ALLOW_HOST=1 \
 GTS_RETRY_PROFILE_CERT=1 \
 GTS_RETRY_PROFILE_CERT_LANG=crystal \
+GTS_RETRY_PROFILE_CERT_MODE=skip_external_scanner_repeat \
 GTS_RETRY_PROFILE_CERT_CANDIDATE_REVISION="$(git rev-parse HEAD)" \
 GTS_RETRY_PROFILE_CERT_OUT=../harness_out/retry-profile-crystal.json \
 GTS_REAL_CORPUS_BENCH_ROOT=/path/to/corpus_sources \
@@ -251,20 +290,34 @@ go test -tags 'treesitter_c_parity treesitter_c_perfscan gts_workcount' . \
   -run '^TestRetryProfileCorpusCertification$' -v -count=1 -timeout 2h
 ```
 
+Use `GTS_RETRY_PROFILE_CERT_MODE=skip_complete_accepted_error` to certify a
+complete accepted-error retry skip. The loaded exact-blob profile supplies its
+minimum source size and scratch limit.
+
+Use `GTS_RETRY_PROFILE_CERT_MODE=skip_fresh_complete_accepted_error` to certify
+a fresh-result skip that preserves later retry merges.
+
+Use `GTS_RETRY_PROFILE_CERT_MODE=short_complete_accepted_error_ladder` to
+certify an initial-merge skip with clean-wide reuse.
+
+Use `GTS_RETRY_PROFILE_CERT_MODE=reuse_clean_wide_for_wide_retry` to certify
+clean-wide reuse without an initial-merge skip.
+
 Use `GTS_REAL_CORPUS_BENCH_ORDER`, `GTS_REAL_CORPUS_BENCH_MAX_FILES`, and
 `GTS_REAL_CORPUS_BENCH_MAX_FILE_BYTES` for bounded pilots. A passing pilot is
 not a certification; the profile should be banked only after the locked full
-corpus passes. Each completed file is also appended to
+activation domain passes. Each completed file is also appended to
 `$GTS_RETRY_PROFILE_CERT_OUT.files.jsonl`. Set
-`GTS_RETRY_PROFILE_CERT_RESUME=1` to reuse only schema-v2 rows whose exact
-candidate revision, clean Git worktree, blob, corpus selection and lock,
-parser-affecting environment, and complete static-C oracle identity still
-match. The certifier revalidates each resumed path, source hash, parse result,
-class, deep digest, and oracle relation before accumulation, rejects rows no
-longer selected by the corpus, and never resumes a counterexample. The
-explicit candidate revision is required when Go build metadata does not expose
-one and must resolve to the clean checkout's exact `HEAD`. C-oracle crashes and
-watchdog stops remain explicit row statuses.
+`GTS_RETRY_PROFILE_CERT_RESUME=1` to reuse schema-v6 rows. All authenticated
+inputs must still match. These inputs include the revision, worktree, child,
+blob, corpus, environment, and static C oracle. The certifier revalidates each
+row before accumulation. It rejects unselected rows and counterexamples. Give
+an explicit revision when Go build metadata has none. The revision must resolve
+to the clean checkout's exact `HEAD`. The receipt records C-oracle crashes and
+watchdog stops as explicit row states.
+
+The child pair has a two-minute watchdog. Set
+`GTS_RETRY_PROFILE_CERT_CHILD_TIMEOUT` to change this limit.
 
 ## Run Parity Tests In Docker Sandbox
 
@@ -445,6 +498,59 @@ Notes:
 - `--fail-on-mismatch` is recommended for gate runs; it still writes JSONL and artifacts, then exits non-zero if any row has `pass=false`.
 - `--workers N` parallelizes files within each language with one Go parser and one C parser per worker. The default is `1`; use higher values only inside a memory-bounded container and pair them with matching CPU/GOMAXPROCS limits. JSONL output remains sorted by input file order.
 
+## Shrink a Go-versus-C Mismatch
+
+`gts_mismatch` turns a disagreeing input into a small reproducer. It parses
+with the default Go route, the compact Go route, and the locked C oracle, then
+shrinks the input with delta debugging while Go still differs from C with the
+same first-divergence signature and the same C error state.
+
+```sh
+# Compare both Go routes with C on one file.
+go run -tags treesitter_c_parity ./cmd/gts_mismatch -mode check -grammar bash -in case.sh
+
+# Shrink it; the result goes to case.min.sh.
+go run -tags treesitter_c_parity ./cmd/gts_mismatch -mode min -grammar bash -in case.sh -out case.min.sh
+
+# Print the Go and C trees.
+go run -tags treesitter_c_parity ./cmd/gts_mismatch -mode show -grammar bash -in case.min.sh
+```
+
+Other modes:
+
+- `-mode session -in FILE` replays the grammar receipt edit session (72
+  single-character edits) and prints one JSON line per step. With `-dump DIR`
+  it writes the texts of steps where the Go incremental tree differs from a
+  fresh Go parse.
+- `-mode incmin -before A -after B -out PREFIX` shrinks one edit while the Go
+  incremental tree still differs from a fresh Go parse, and writes
+  `PREFIX.before` and `PREFIX.after`. `-mode incshow` prints the trees.
+- `-mode chainmin -in FILE -route ROUTE -step N -out PREFIX` finds the shortest
+  receipt-edit suffix ending at step `N` that still reproduces an incremental
+  versus fresh Go mismatch, then shrinks its starting text and edit list. It
+  writes `PREFIX.start` and `PREFIX.edits.json`.
+- `-mode triage -receipt RECEIPT.json -corpus ROOT` shrinks every failing
+  fresh-parity file of one grammar receipt and the first failing session
+  steps, and prints one classified JSON line per finding. The class is a
+  heuristic: it reads the C error state, the first differing leaf (and whether
+  an external scanner produced it), and the first structural divergence.
+
+- `-mode receipt-check -receipt RECEIPT.json -corpus ROOT` re-checks every
+  sampled fresh-parity file of a receipt, passing or failing, and prints one
+  JSON line per file. Run it before and after a change to count files that
+  start or stop matching C.
+- `-mode minroute -in FILE -reason TEXT` shrinks a file while the compact route
+  still declines with a reason that contains TEXT (default "did not accept
+  EOF"). It needs no C parse.
+- `-mode recovery-equiv -receipt RECEIPT.json -corpus ROOT [-in GLOB]` scores
+  texts on which C reports an error against recovery-equivalence criteria:
+  root HasError agreement, overlapping ERROR/MISSING spans, and identical
+  named nodes outside error regions.
+- `-no-conflict-policies` clears the grammar's conflict policies before
+  parsing, for experiments that compare against C's plain GLR choice.
+
+The opt-in Lean 4 grammar is not supported.
+
 ## Build Real Corpus (Lock-Pinned)
 
 Use the corpus builder to materialize production-grade real corpus fixtures from
@@ -568,10 +674,14 @@ go test . -tags treesitter_c_bench \
   -run '^TestCOracleContractPreflight$' -count=1 -v
 ```
 
+The binding and runtime sources are reproduced by commit in
+`internal/coracle`, with their provenance in `upstream.json`. The harness
+module uses a local replacement, so fetching the vanished binding tag is
+unnecessary. See [oracle/README.md](oracle/README.md) for the source refresh
+and verification commands.
+
 These harnesses are intentionally kept in a separate module so the root
-`gotreesitter` module remains pure-Go in dependency metadata. Historical
-smacker-backed corpus probes remain behind the explicit
-`treesitter_c_bench_legacy` tag and are not admissible for C/Go ratio claims.
+`gotreesitter` module remains pure-Go in dependency metadata.
 
 ## Run Pure-C Runtime Matrix (No CGo)
 
@@ -598,7 +708,7 @@ This is the publication C oracle. It checks out and records these exact inputs:
 - `github.com/tree-sitter/go-tree-sitter` `v0.25.0`, binding commit
   `adc13ffd8b2c0b01b878fda9f7c422ce0df5fad3`;
 - upstream tree-sitter runtime commit
-  `f5afe475deb7c0bae6407fb776c76824f717bb61` (`0.25.1`);
+  `10eb5ac119eec9cb4267a8e035066473983f5f3a` (`0.27.1`);
 - tree-sitter-go commit from `grammars/languages.lock`, currently
   `2346a3ab1bb3857b48b29d779a1ef9799a248cd7`.
 
@@ -724,4 +834,59 @@ Tunable inputs:
 
 ```sh
 RUNS=7 SIZES="500 2000 10000" CFLAGS_EXTRA="-march=native -flto" ./pure_c/run_claim_suite.sh
+```
+
+## Run the Derivation-Set Differential (Opt-In)
+
+The derivation-set differential compares, at every accept, the compact core's
+live derivation set against the reference runtime's live version set.
+
+The compact side records the set behind the `gts_derivation_set_census` build
+tag. The default build carries no census code at all, so the shipped parse
+path is unchanged. The C side reconstructs the version set from
+`ts_parser_set_logger` output alone; the vendored C source stays unpatched.
+
+```sh
+cd cgo_harness
+GOFLAGS=-buildvcs=false \
+GTS_PARITY_ALLOW_HOST=1 \
+GTS_PARITY_C_REF_BUILD_CACHE="$PWD/../harness_out/parity_c_ref_cache" \
+CGO_ENABLED=1 \
+go test -tags "cgo treesitter_c_parity gts_derivation_set_census" \
+  -run '^TestDerivationSetDifferential' -count=1 -v -timeout 40m .
+```
+
+Two receipts run:
+
+- `TestDerivationSetDifferentialWitnessReproduction` pins the classification
+  of eight known witnesses.
+- `TestDerivationSetDifferentialBaselineCensus` publishes the per-language
+  baseline: EXTRA, MISSING, DIFFERENT and ORDER counts, plus the mechanism
+  attribution. The constructed-source totals are pinned and reproduce on any
+  host. The real-corpus totals are reported separately, because
+  `cgo_harness/corpus_real` is a generated, gitignored fixture.
+
+Two more receipts run under the same build tag and record why a condense-time
+arrival-order collapse does not repair the condense-class differences:
+
+- `TestCondenseTieArrivalOrderCounterexample` pins two witnesses that reach
+  the identical tie shape with the identical fork provenance, and whose
+  reference-runtime trees sit on opposite sides of the pair. A collapse rule
+  reads only that provenance, so it must answer the same for both, and one of
+  the two is then always wrong.
+- `TestCondenseTieArrivalOrderVersionSetIsSingleton` records the reason: the
+  reference runtime folds exactly one root at each of these accepts, so
+  `stack_node_add_link`'s equivalence branch never runs there. The surplus
+  compact candidate has no counterpart to arrive before or after it.
+
+Run them with:
+
+```sh
+cd cgo_harness
+GOFLAGS=-buildvcs=false \
+GTS_PARITY_ALLOW_HOST=1 \
+GTS_PARITY_C_REF_BUILD_CACHE="$PWD/../harness_out/parity_c_ref_cache" \
+CGO_ENABLED=1 \
+go test -tags "cgo treesitter_c_parity gts_derivation_set_census" \
+  -run '^TestCondenseTieArrivalOrder' -count=1 -v .
 ```

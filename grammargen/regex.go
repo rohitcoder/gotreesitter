@@ -178,6 +178,9 @@ func (p *regexParser) parseCount() (int, int, error) {
 		if err != nil {
 			return 0, 0, fmt.Errorf("invalid min in {%s}: %w", content, err)
 		}
+		if min < 0 {
+			return 0, 0, fmt.Errorf("negative min in {%s}", content)
+		}
 		if strings.TrimSpace(maxStr) == "" {
 			return min, -1, nil // {n,} — unbounded
 		}
@@ -185,12 +188,18 @@ func (p *regexParser) parseCount() (int, int, error) {
 		if err != nil {
 			return 0, 0, fmt.Errorf("invalid max in {%s}: %w", content, err)
 		}
+		if max < min {
+			return 0, 0, fmt.Errorf("max < min in {%s}", content)
+		}
 		return min, max, nil
 	}
 
 	n, err := strconv.Atoi(content)
 	if err != nil {
 		return 0, 0, fmt.Errorf("invalid count in {%s}: %w", content, err)
+	}
+	if n < 0 {
+		return 0, 0, fmt.Errorf("negative count in {%s}", content)
 	}
 	return n, n, nil // {n} — exactly n
 }
@@ -267,6 +276,9 @@ func (p *regexParser) parseCharClass() (*regexNode, error) {
 				if err != nil {
 					return nil, err
 				}
+				if next == 'P' {
+					propRanges = complementRanges(propRanges)
+				}
 				ranges = append(ranges, propRanges...)
 				continue
 			case 's': // \s → whitespace chars
@@ -339,6 +351,11 @@ func (p *regexParser) parseCharClass() (*regexNode, error) {
 				hi, err := p.parseCharClassChar()
 				if err != nil {
 					return nil, err
+				}
+				// A reversed range would corrupt mergeRanges and
+				// complementRanges, so reject it as Go's regexp does.
+				if hi < ch {
+					return nil, fmt.Errorf("invalid character class range: %s-%s", string(ch), string(hi))
 				}
 				ranges = append(ranges, runeRange{ch, hi})
 				continue

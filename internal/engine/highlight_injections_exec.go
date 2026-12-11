@@ -1,0 +1,222 @@
+package engine
+
+import "strings"
+
+// appendInjectedRanges adds the highlights of every injected tree to tiers.
+func (h *Highlighter) appendInjectedRanges(tree *Tree, source []byte, tiers *highlightTiers, strict bool) error {
+	if h == nil || tree == nil || h.injectionQuery == nil || h.injectionResolver == nil || len(source) == 0 {
+		return nil
+	}
+	root := tree.RootNode()
+	if root == nil {
+		return nil
+	}
+
+	cursor := h.injectionQuery.Exec(root, h.lang, source)
+	for {
+		match, ok := cursor.NextMatch()
+		if !ok {
+			break
+		}
+
+		ctx, ok := h.injectedHighlightContext(match, source)
+		if !ok {
+			continue
+		}
+		layer, err := h.collectInjectedHighlightRanges(ctx, strict)
+		if err != nil {
+			return err
+		}
+		tiers.merge(&layer, ctx.start, h.query.PatternCount())
+	}
+	return nil
+}
+
+type injectionMatchCaptures struct {
+	contentNode *Node
+	startNode   *Node
+	langHint    string
+}
+
+type injectedHighlightContext struct {
+	lang               *Language
+	querySource        string
+	tokenSourceFactory func(source []byte) TokenSource
+	cacheKey           string
+	source             []byte
+	start              uint32
+}
+
+func (h *Highlighter) injectedHighlightContext(match QueryMatch, source []byte) (injectedHighlightContext, bool) {
+	captures := h.collectInjectionCaptures(match, source)
+	if captures.contentNode == nil {
+		return injectedHighlightContext{}, false
+	}
+	normalizedHint := normalizeInjectionLanguageHint(captures.langHint)
+	if normalizedHint == "" {
+		return injectedHighlightContext{}, false
+	}
+
+	childLang, childQueryStr, childTSFactory, ok := h.injectionResolver(normalizedHint)
+	if !ok || childLang == nil || strings.TrimSpace(childQueryStr) == "" {
+		return injectedHighlightContext{}, false
+	}
+
+	start, end, ok := injectedContentByteRange(captures.contentNode, captures.startNode, len(source))
+	if !ok {
+		return injectedHighlightContext{}, false
+	}
+
+	return injectedHighlightContext{
+		lang:               childLang,
+		querySource:        childQueryStr,
+		tokenSourceFactory: childTSFactory,
+		cacheKey:           injectedHighlightCacheKey(childLang, normalizedHint),
+		source:             source[start:end],
+		start:              start,
+	}, true
+}
+
+func (h *Highlighter) collectInjectionCaptures(match QueryMatch, source []byte) injectionMatchCaptures {
+	captures := injectionMatchCaptures{}
+	if vals := match.SetValues(h.injectionQuery, "injection.language"); len(vals) > 0 {
+		captures.langHint = vals[0]
+	}
+	for _, c := range match.Captures {
+		switch c.CaptureName {
+		case "injection.content":
+			captures.contentNode = c.Node
+		case "injection.start":
+			captures.startNode = c.Node
+		case "injection.language":
+			if captures.langHint == "" && c.Node != nil {
+				captures.langHint = c.Node.Text(source)
+			}
+		}
+	}
+	return captures
+}
+
+func injectedContentByteRange(contentNode, startNode *Node, sourceLen int) (uint32, uint32, bool) {
+	start := contentNode.StartByte()
+	if startNode != nil && startNode.StartByte() < start {
+		start = startNode.StartByte()
+	}
+	end := contentNode.EndByte()
+	return start, end, end > start && int(end) <= sourceLen
+}
+
+func injectedHighlightCacheKey(lang *Language, fallback string) string {
+	if lang.langName() != "" {
+		return lang.langName()
+	}
+	return fallback
+}
+
+func (h *Highlighter) collectInjectedHighlightRanges(ctx injectedHighlightContext, strict bool) (highlightTiers, error) {
+	childTree, err := h.parseHighlightInjection(ctx, ctx.source, strict)
+	if childTree == nil {
+		return highlightTiers{}, err
+	}
+	defer childTree.Release()
+
+	childQuery, ok := h.childHighlightQuery(ctx.cacheKey, ctx.querySource, ctx.lang)
+	if !ok {
+		return highlightTiers{}, nil
+	}
+	layer := collectHighlightTiers(childQuery, childTree)
+	if layer.empty() {
+		if wrap, ok := lookupHighlightFragmentWrapper(ctx.cacheKey); ok {
+			return h.collectWrappedHighlightRanges(ctx, childQuery, wrap.prefix, wrap.suffix, strict)
+		}
+	}
+	return layer, nil
+}
+
+func (h *Highlighter) childHighlightQuery(cacheKey string, querySource string, lang *Language) (*Query, bool) {
+	// Combine the language resolver key and the exact query source so queries
+	// compiled from different sources are never confused for one another.
+	compositeKey := cacheKey + "\x00" + querySource
+	childQuery := h.childQueries[compositeKey]
+	if childQuery != nil {
+		return childQuery, true
+	}
+	childQuery, err := NewQuery(querySource, lang)
+	if err != nil {
+		return nil, false
+	}
+	disableNonHighlightCaptures(childQuery)
+	h.childQueries[compositeKey] = childQuery
+	return childQuery, true
+}
+
+func (h *Highlighter) collectWrappedHighlightRanges(ctx injectedHighlightContext, childQuery *Query, prefix, suffix string, strict bool) (highlightTiers, error) {
+	wrapped := make([]byte, 0, len(prefix)+len(ctx.source)+len(suffix))
+	wrapped = append(wrapped, []byte(prefix)...)
+	wrapped = append(wrapped, ctx.source...)
+	wrapped = append(wrapped, []byte(suffix)...)
+
+	wrappedTree, err := h.parseHighlightInjection(ctx, wrapped, strict)
+	if wrappedTree == nil {
+		return highlightTiers{}, err
+	}
+	defer wrappedTree.Release()
+
+	offset := uint32(len(prefix))
+	layer := collectHighlightTiers(childQuery, wrappedTree)
+	layer.clip(offset, offset+uint32(len(ctx.source)))
+	return layer, nil
+}
+
+func (h *Highlighter) parseHighlightInjection(ctx injectedHighlightContext, source []byte, strict bool) (*Tree, error) {
+	tree, err := h.parseInjectedTree(ctx.lang, ctx.tokenSourceFactory, source)
+	if strict && err == nil {
+		err = parseStoppedEarlyError(tree)
+	}
+	if err != nil || tree.RootNode() == nil {
+		tree.Release()
+		if strict {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return tree, nil
+}
+
+func (h *Highlighter) parseInjectedTree(lang *Language, tokenSourceFactory func(source []byte) TokenSource, source []byte) (*Tree, error) {
+	childParser := h.newInjectedParser(lang)
+	if tokenSourceFactory != nil {
+		return childParser.ParseWithTokenSource(source, tokenSourceFactory(source))
+	}
+	return childParser.Parse(source)
+}
+
+func (h *Highlighter) newInjectedParser(lang *Language) *Parser {
+	childParser := NewParser(lang)
+	// Injected parses must inherit the document parser's timeout and
+	// cancellation flag; otherwise a large injected block ignores the
+	// caller's configured bound and can run unbounded.
+	if h != nil && h.parser != nil {
+		childParser.SetTimeoutMicros(h.parser.TimeoutMicros())
+		childParser.SetCancellationFlag(h.parser.CancellationFlag())
+	}
+	return childParser
+}
+
+// collectHighlightTiers runs a child highlight query over an injected tree.
+func collectHighlightTiers(q *Query, tree *Tree) highlightTiers {
+	var tiers highlightTiers
+	if q == nil || tree == nil {
+		return tiers
+	}
+	if o := ccoreDirectOwnerOf(tree.RootNode()); o != nil {
+		if _, ok := o.highlightMatches(q, tree.RootNode(), tree.Language(), tree.Source(), nil, &tiers, 0); ok {
+			return tiers
+		}
+	}
+	if matches := q.Execute(tree); len(matches) > 0 {
+		tiers.base = make([]HighlightRange, 0, len(matches)*2)
+		tiers.addMatches(q, matches, 0)
+	}
+	return tiers
+}

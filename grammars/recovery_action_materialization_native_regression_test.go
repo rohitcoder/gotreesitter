@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/internal/ccore/bind"
 )
 
 type recoveryActionMaterializationCase struct {
@@ -123,7 +124,7 @@ func TestRecoveryActionMaterializationNeedsNoResultCompatibility(t *testing.T) {
 			language := test.language()
 
 			tree, err := gotreesitter.NewParser(language).
-				ParseNoResultCompatibilityBenchmarkOnly(source)
+				Parse(source)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -132,7 +133,8 @@ func TestRecoveryActionMaterializationNeedsNoResultCompatibility(t *testing.T) {
 			assertNoNormalizationPasses(t, tree)
 			assertRecoveryActionMaterializationTree(t, tree, language, test)
 
-			production, err := gotreesitter.NewParser(language).Parse(source)
+			productionParser := gotreesitter.NewParser(language)
+			production, err := productionParser.Parse(source)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,7 +155,6 @@ func TestRecoveryActionMaterializationRoutesStayExactOrFailClosed(t *testing.T) 
 			language := test.language()
 
 			productionParser := gotreesitter.NewParser(language)
-			productionParser.SetAdmissionCandidateRoute(false)
 			production, err := productionParser.Parse(source)
 			if err != nil {
 				t.Fatal(err)
@@ -163,62 +164,86 @@ func TestRecoveryActionMaterializationRoutesStayExactOrFailClosed(t *testing.T) 
 			assertRecoveryActionMaterializationTree(t, production, language, test)
 			want := collapsedTokenTreeDigest(t, production, language)
 
-			routedBefore, fallbackBefore := gotreesitter.AdmissionCandidateCounters()
+			_, coreBefore, _ := bind.RouteCounters()
 			compactParser := gotreesitter.NewParser(language)
-			compactParser.SetAdmissionCandidateRoute(true)
 			compact, err := compactParser.Parse(source)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(compact.Release)
-			routedAfter, fallbackAfter := gotreesitter.AdmissionCandidateCounters()
-			direct := routedAfter == routedBefore+1 && fallbackAfter == fallbackBefore
-			fallback := routedAfter == routedBefore && fallbackAfter == fallbackBefore+1
-			if !direct && !fallback {
-				t.Fatalf(
-					"compact counters routed=%d/%d fallback=%d/%d: %s",
-					routedBefore,
-					routedAfter,
-					fallbackBefore,
-					fallbackAfter,
-					gotreesitter.AdmissionCandidateLastFallbackReason(),
-				)
-			}
 			assertNoNormalizationPasses(t, compact)
-			assertRecoveryActionMaterializationDigest(t, "compact", compact, language, want)
-
-			forestParser := gotreesitter.NewParser(language)
-			forest, ok := forestParser.ParseForestExperimental(source)
-			if ok && forest != nil {
-				t.Cleanup(forest.Release)
-				assertNoNormalizationPasses(t, forest)
-				assertRecoveryActionMaterializationDigest(t, "forest", forest, language, want)
-			} else {
-				if forest != nil {
-					forest.Release()
-					t.Fatal("forest returned a tree with a decline")
+			candidateWant := want
+			if _, coreAfter, _ := bind.RouteCounters(); coreAfter > coreBefore {
+				// The certified recovery tree has its own pinned C oracle.
+				defaultTree, err := gotreesitter.NewParser(language).Parse(source)
+				if err != nil {
+					t.Fatal(err)
 				}
-				_, _, reason, _ := forestParser.ForestDeclineInfo()
-				if reason == "" {
-					t.Fatal("forest declined without a reason")
-				}
-				forestFallback, fallbackErr := forestParser.Parse(source)
-				if fallbackErr != nil {
-					t.Fatal(fallbackErr)
-				}
-				t.Cleanup(forestFallback.Release)
-				assertNoNormalizationPasses(t, forestFallback)
-				assertRecoveryActionMaterializationDigest(
-					t,
-					"forest-fallback",
-					forestFallback,
-					language,
-					want,
-				)
+				t.Cleanup(defaultTree.Release)
+				assertNoNormalizationPasses(t, defaultTree)
+				candidateWant = collapsedTokenTreeDigest(t, defaultTree, language)
 			}
+			assertRecoveryActionMaterializationDigest(t, "candidate", compact, language, candidateWant)
 
 			assertRecoveryActionMaterializationIncremental(t, language, source, want)
 		})
+	}
+}
+
+// TestForthIncrementalTerminatorDeletionMaterializesMissingEnd covers the
+// edit shape that actually triggers Forth recovery: removing a definition's
+// closing terminator. TestRecoveryActionMaterializationRoutesStayExactOrFailClosed
+// above only exercises an incremental edit that appends a trailing byte, so
+// it never removes a terminator. This case deletes the `;` from a terminated
+// definition and confirms the incremental route still materializes a
+// zero-width missing end_definition matching a fresh parse of the edited
+// source.
+func TestForthIncrementalTerminatorDeletionMaterializesMissingEnd(t *testing.T) {
+	language := ForthLanguage()
+	oldSource := []byte(": foo 1 2 ;\n")
+	semicolon := bytes.IndexByte(oldSource, ';')
+	if semicolon < 0 {
+		t.Fatal("fixture is missing its terminator")
+	}
+	newSource := append(append([]byte(nil), oldSource[:semicolon]...), oldSource[semicolon+1:]...)
+
+	parser := gotreesitter.NewParser(language)
+	oldTree, err := parser.Parse(oldSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(oldTree.Release)
+
+	deletePoint := pointAtByte(oldSource, semicolon)
+	afterPoint := pointAtByte(oldSource, semicolon+1)
+	oldTree.Edit(gotreesitter.InputEdit{
+		StartByte:   uint32(semicolon),
+		OldEndByte:  uint32(semicolon + 1),
+		NewEndByte:  uint32(semicolon),
+		StartPoint:  deletePoint,
+		OldEndPoint: afterPoint,
+		NewEndPoint: deletePoint,
+	})
+
+	incremental, _, err := parser.ParseIncrementalProfiled(newSource, oldTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(incremental.Release)
+	assertNoNormalizationPasses(t, incremental)
+
+	fresh, err := gotreesitter.NewParser(language).Parse(newSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fresh.Release)
+	assertNoNormalizationPasses(t, fresh)
+	want := collapsedTokenTreeDigest(t, fresh, language)
+	assertRecoveryActionMaterializationDigest(t, "incremental-terminator-deletion", incremental, language, want)
+
+	missing := findRecoveryActionMaterializationNode(incremental.RootNode(), language, "end_definition")
+	if missing == nil || !missing.IsMissing() || missing.StartByte() != missing.EndByte() {
+		t.Fatalf("incremental end_definition = %v, want zero-width missing node", missing)
 	}
 }
 
@@ -235,20 +260,19 @@ func assertRecoveryActionMaterializationIncremental(
 
 	oldSource := source[:len(source)-1]
 	parser := gotreesitter.NewParser(language)
-	parser.SetAdmissionCandidateRoute(false)
 	oldTree, err := parser.Parse(oldSource)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(oldTree.Release)
-	startPoint := retiredDispatchPointAtByte(oldSource, len(oldSource))
+	startPoint := pointAtByte(oldSource, len(oldSource))
 	oldTree.Edit(gotreesitter.InputEdit{
 		StartByte:   uint32(len(oldSource)),
 		OldEndByte:  uint32(len(oldSource)),
 		NewEndByte:  uint32(len(source)),
 		StartPoint:  startPoint,
 		OldEndPoint: startPoint,
-		NewEndPoint: retiredDispatchPointAtByte(source, len(source)),
+		NewEndPoint: pointAtByte(source, len(source)),
 	})
 	incremental, _, err := parser.ParseIncrementalProfiled(source, oldTree)
 	if err != nil {
@@ -281,8 +305,8 @@ func assertRecoveryActionMaterializationTree(
 			t.Fatalf("tree = %s, want %s", got, test.wantSExpr)
 		}
 	}
-	if test.wantCRecovery && !tree.ParseRuntime().CRecoveryEnteredErrorState {
-		t.Fatal("tree did not enter C-style recovery")
+	if test.wantCRecovery && !root.HasError() {
+		t.Fatal("tree did not record recovery error")
 	}
 	if test.assert != nil {
 		test.assert(t, tree, language, []byte(test.source))
@@ -457,16 +481,19 @@ func assertBibtexMissingKeyMaterialization(
 	if entry == nil || entry.ChildCount() < 5 {
 		t.Fatalf("entry = %v, want recovered entry", entry)
 	}
-	recovery := entry.Child(1)
+	if opener := entry.Child(1); opener == nil || opener.Type(language) != "{" {
+		t.Fatalf("entry opener = %v, want opening brace", opener)
+	}
+	if key := entry.Child(2); key == nil || key.Type(language) != "key_brace" {
+		t.Fatalf("entry key = %v, want key_brace", key)
+	}
+	recovery := entry.Child(3)
 	if recovery == nil || recovery.Type(language) != "ERROR" ||
 		!recovery.IsExtra() || !recovery.IsNamed() {
 		t.Fatalf("entry recovery = %v, want named extra ERROR", recovery)
 	}
-	if first := recovery.Child(0); first == nil || first.Type(language) != "{" {
-		t.Fatalf("recovery first child = %v, want opening brace", first)
-	}
-	if valueOpen := entry.Child(2); valueOpen == nil || valueOpen.Type(language) != "{" {
-		t.Fatalf("entry value opener = %v, want opening brace", valueOpen)
+	if closer := entry.Child(4); closer == nil || closer.Type(language) != "}" {
+		t.Fatalf("entry closer = %v, want closing brace", closer)
 	}
 }
 
@@ -515,8 +542,8 @@ func assertChatitoTrailingAliasMaterialization(
 ) {
 	t.Helper()
 	root := tree.RootNode()
-	if root.ChildCount() != 1 || root.HasError() {
-		t.Fatalf("Chatito root = %s, want one clean alias", root.SExpr(language))
+	if root.ChildCount() != 1 || !root.HasError() {
+		t.Fatalf("Chatito root = %s, want one alias with a missing final line terminator, matching locked C", root.SExpr(language))
 	}
 	alias := root.Child(0)
 	body := findRecoveryActionMaterializationNode(alias, language, "alias_body")

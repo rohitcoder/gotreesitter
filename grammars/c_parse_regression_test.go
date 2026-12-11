@@ -23,12 +23,13 @@ func TestParseFileCUnknownHeaderTypeCastKeepsCallBranch(t *testing.T) {
 	assertCCastUnknownTypeIsCallExpression(t, []byte("void f(void) { x = (clusterState)(y); }\n"), "clusterState")
 }
 
-func TestParseFileCLocalTypedefCastStaysCastExpression(t *testing.T) {
-	assertCCastLocalTypedefStaysCast(t, []byte("typedef int local_t;\nvoid f(void) { x = (local_t)(y); }\n"), "local_t")
-}
-
 func TestParseFileCHeaderTypeCastWithoutArgumentListStaysCastExpression(t *testing.T) {
-	assertCCastLocalTypedefStaysCast(t, []byte("void f(int content_size) { x = (off_t)content_size; }\n"), "off_t")
+	src := []byte("void f(int content_size) { x = (off_t)content_size; }\n")
+	bt, err := ParseFile("parser.c", src)
+	if err != nil {
+		t.Fatalf("ParseFile error: %v", err)
+	}
+	assertCCastLocalTypedefStaysCast(t, bt, src, "off_t")
 }
 
 func TestParseFileCCommentFollowedByDeclarationKeepsDeclarationBounds(t *testing.T) {
@@ -282,18 +283,14 @@ func assertCCastUnknownTypeIsCallExpression(t *testing.T, src []byte, wantIdent 
 	}
 }
 
-func assertCCastLocalTypedefStaysCast(t *testing.T, src []byte, wantIdent string) {
+func assertCCastLocalTypedefStaysCast(t *testing.T, bt *gotreesitter.BoundTree, src []byte, wantIdent string) {
 	t.Helper()
-	bt, err := ParseFile("parser.c", src)
-	if err != nil {
-		t.Fatalf("ParseFile error: %v", err)
-	}
 	defer bt.Release()
 
 	lang := CLanguage()
 	root := bt.RootNode()
 	if root == nil {
-		t.Fatal("ParseFile returned nil root for C cast expression")
+		t.Fatal("nil root for C cast expression")
 	}
 	if root.HasError() {
 		t.Fatalf("expected error-free C parse tree, got %s", root.SExpr(lang))

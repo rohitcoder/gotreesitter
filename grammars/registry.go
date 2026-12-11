@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars/internal/standaloneregistry"
 )
 
 // GrammarSource describes where a LangEntry's language loader comes from.
@@ -87,6 +88,7 @@ func ensureBuiltinLanguagesRegistered() {
 // Register, which acquires the write lock.
 func ensureReady() {
 	ensureBuiltinLanguagesRegistered()
+	syncStandaloneExtensions()
 
 	registryMu.RLock()
 	ready := highlightInheritanceResolved && extIndex != nil
@@ -103,8 +105,38 @@ func ensureReady() {
 		resolveHighlightInheritance()
 	}
 	if extIndex == nil {
+		for i := range registry {
+			if registry[i].TokenSourceFactory == nil {
+				registry[i].TokenSourceFactory = defaultTokenSourceFactory(registry[i].Name)
+			}
+		}
 		buildExtIndex()
 	}
+}
+
+var (
+	standaloneExtensionSyncMu     sync.Mutex
+	standaloneExtensionGeneration atomic.Uint64
+)
+
+func syncStandaloneExtensions() {
+	if standaloneregistry.Generation() == standaloneExtensionGeneration.Load() {
+		return
+	}
+	standaloneExtensionSyncMu.Lock()
+	defer standaloneExtensionSyncMu.Unlock()
+	entries, generation := standaloneregistry.Snapshot()
+	if generation == standaloneExtensionGeneration.Load() {
+		return
+	}
+	for _, entry := range entries {
+		RegisterExtension(ExtensionEntry{
+			Name: entry.Name, Extensions: entry.Extensions, Aliases: entry.Aliases,
+			GenerateLanguage: entry.GenerateLanguage, GrammarSource: GrammarSource(entry.GrammarSource),
+			HighlightQuery: entry.HighlightQuery, InheritHighlights: entry.InheritHighlights, TagsQuery: entry.TagsQuery,
+		})
+	}
+	standaloneExtensionGeneration.Store(generation)
 }
 
 // Register adds a language to the registry. If an entry with the same name
@@ -119,6 +151,8 @@ func Register(entry LangEntry) {
 	if entry.GrammarSource == "" {
 		entry.GrammarSource = GrammarSourceUnknown
 	}
+	applyGrammarOwnership(&entry)
+	applyHighlightQueryFile(&entry)
 	if entry.TokenSourceFactory == nil {
 		entry.TokenSourceFactory = defaultTokenSourceFactory(entry.Name)
 	}
@@ -151,11 +185,10 @@ func Register(entry LangEntry) {
 	extIndex = nil
 }
 
-// RegisterExtension registers a grammargen-based grammar extension with the
-// language registry. This enables detection by file extension, markdown code
-// fence highlighting, and LSP support. The language is generated lazily on
-// first access. Its result, including a generation error, is cached so the
-// generator is invoked at most once.
+// RegisterExtension registers a grammar extension with the language registry.
+// This enables file detection, fence highlighting, tags, and LSP support. The
+// callback runs lazily on first access. Its result and error are cached.
+// GrammarSource defaults to GrammarSourceGrammargen.
 //
 // Usage from an extension package:
 //
@@ -175,13 +208,19 @@ type ExtensionEntry struct {
 	Extensions        []string // file extensions: [".dmj", ".dingo", ".fw"]
 	Aliases           []string // markdown fence aliases: ["dmj", "danmuji"]
 	GenerateLanguage  func() (*gotreesitter.Language, error)
+	GrammarSource     GrammarSource // empty defaults to GrammarSourceGrammargen
 	HighlightQuery    string
 	InheritHighlights string // parent language for highlight query composition (e.g. "go")
+	TagsQuery         string // tree-sitter tags query for symbol extraction
 }
 
 // RegisterExtension registers a grammar extension for file detection and
 // markdown code fence highlighting.
 func RegisterExtension(ext ExtensionEntry) {
+	grammarSource := ext.GrammarSource
+	if grammarSource == "" {
+		grammarSource = GrammarSourceGrammargen
+	}
 	var (
 		generateOnce sync.Once
 		cached       *gotreesitter.Language
@@ -201,9 +240,10 @@ func RegisterExtension(ext ExtensionEntry) {
 		Name:              ext.Name,
 		Extensions:        ext.Extensions,
 		Language:          loader,
-		GrammarSource:     GrammarSourceGrammargen,
+		GrammarSource:     grammarSource,
 		HighlightQuery:    ext.HighlightQuery,
 		InheritHighlights: ext.InheritHighlights,
+		TagsQuery:         ext.TagsQuery,
 	})
 
 	// Register aliases for markdown fence resolution under the write lock so
@@ -224,34 +264,32 @@ func RegisterExtension(ext ExtensionEntry) {
 var extensionAliases = map[string]string{}
 
 // defaultHighlightInherits records the upstream tree-sitter highlight
-// inheritance convention for grammars whose generated registry entries do
-// not populate InheritHighlights: their bundled highlights.scm contains only
-// language-specific additions and expects the parent's query ahead of it.
-// An entry's explicit InheritHighlights always takes priority.
+// inheritance convention for grammars whose queries carry no "; inherits:"
+// directive: their bundled highlights.scm contains only language-specific
+// additions and expects the parent's query ahead of it. A directive on the
+// first line of a query, or an entry's explicit InheritHighlights, takes
+// priority (see highlightParents).
 var defaultHighlightInherits = map[string]string{
-	"blade":      "html",
 	"cpp":        "c",
-	"cuda":       "cpp",
-	"glsl":       "c",
-	"objc":       "c",
-	"svelte":     "html",
-	"templ":      "go",
-	"typescript": "javascript",
 	"tsx":        "typescript",
+	"typescript": "javascript",
 }
 
-// blockedDefaultHighlightInherits keeps upstream inheritance metadata visible
-// when the locked child grammar cannot compile the current parent's query.
-// The edge remains fail-closed until the grammar/query revisions are aligned.
-var blockedDefaultHighlightInherits = map[string]string{
-	"cuda": "the locked CUDA grammar lacks C++'s module_name node",
+// highlightInheritDropNodes lists, per child language, node types that the
+// child's locked grammar lacks but the parent's query uses. Composition drops
+// the parent content that names them (see dropQueryPatterns). The locked CUDA
+// grammar lacks the C++20 module syntax: the module_name node, which stops the
+// C++ "(module_name ...)" pattern from compiling, and the "import", "export"
+// and "module" tokens, which the C reference compiler rejects.
+var highlightInheritDropNodes = map[string][]string{
+	"cuda": {"module_name", `"import"`, `"export"`, `"module"`},
 }
 
 // resolveHighlightInheritance composes highlight queries for languages that
 // inherit from a parent, walking multi-level chains (tsx -> typescript ->
 // javascript) regardless of registration order and guarding against cycles.
-// The parent is the entry's InheritHighlights, falling back to the upstream
-// convention in defaultHighlightInherits. MUST be called with registryMu
+// Parents come from highlightParents. A parent with no registry entry (for
+// example nvim's html_tags) is skipped. MUST be called with registryMu
 // .Lock() held. Callers are responsible for ensuring builtins are registered
 // first.
 func resolveHighlightInheritance() {
@@ -290,26 +328,27 @@ func resolveHighlightInheritance() {
 		}
 		state[name] = resolveVisiting
 		query := registry[i].rawHighlightQuery
-		parent := registry[i].InheritHighlights
-		blocked := false
-		if parent == "" {
-			parent = defaultHighlightInherits[name]
-			_, blocked = blockedDefaultHighlightInherits[name]
-		}
-		if parent != "" && !blocked {
+		var layers []string
+		for _, parent := range highlightParents(name, registry[i].InheritHighlights, query) {
 			parentQuery, parentCyclic := resolve(parent)
 			if parentCyclic {
 				// Fail closed for the entire invalid inheritance chain. Every
 				// affected language keeps exactly its own raw query.
 				cyclic[name] = true
-			} else if strings.TrimSpace(parentQuery) != "" {
-				if strings.TrimSpace(query) == "" {
-					// Prepend parent query so child overrides win (last match wins in tree-sitter).
-					query = parentQuery
-				} else {
-					query = parentQuery + "\n" + query
-				}
+				layers = nil
+				break
 			}
+			parentQuery = dropQueryPatterns(parentQuery, highlightInheritDropNodes[name])
+			if strings.TrimSpace(parentQuery) != "" {
+				layers = append(layers, parentQuery)
+			}
+		}
+		if len(layers) > 0 {
+			// Parents go first so child overrides win (last match wins in tree-sitter).
+			if strings.TrimSpace(query) != "" {
+				layers = append(layers, query)
+			}
+			query = strings.Join(layers, "\n")
 		}
 		composed[name] = query
 		state[name] = resolveDone
@@ -346,7 +385,31 @@ func DetectLanguage(filename string) *LangEntry {
 	ensureReady()
 	registryMu.RLock()
 	defer registryMu.RUnlock()
+	return detectLanguageLocked(filename)
+}
 
+// lookupExtLocked resolves a dot-suffix to a registry entry. It uses extIndex
+// when present. A concurrent Register can reset extIndex to nil between
+// ensureReady and the read lock in DetectLanguage, so it falls back to a scan
+// in registry order with first registration winning, exactly like
+// buildExtIndex. MUST be called with registryMu held (read or write).
+func lookupExtLocked(suffix string) *LangEntry {
+	if extIndex != nil {
+		return extIndex[suffix]
+	}
+	for i := range registry {
+		for _, ext := range registry[i].Extensions {
+			if ext == suffix {
+				return &registry[i]
+			}
+		}
+	}
+	return nil
+}
+
+// detectLanguageLocked is the body of DetectLanguage.
+// MUST be called with registryMu held (read or write).
+func detectLanguageLocked(filename string) *LangEntry {
 	// 1. Exact filename match (e.g., "Makefile", "Dockerfile", ".bashrc",
 	//    "nginx.conf"). Most specific, so checked first.
 	base := path.Base(filename)
@@ -367,7 +430,7 @@ func DetectLanguage(filename string) *LangEntry {
 	}
 	// suffixes[0] is shortest; check longest (highest index) first.
 	for i := nsuf - 1; i >= 0; i-- {
-		if entry, ok := extIndex[suffixes[i]]; ok {
+		if entry := lookupExtLocked(suffixes[i]); entry != nil {
 			return entry
 		}
 	}
@@ -431,9 +494,18 @@ func extractInterpreter(line string) string {
 
 	// If it's "env", the interpreter is the next non-flag, non-VAR=val argument.
 	if binary == "env" {
-		for _, arg := range parts[1:] {
+		for i := 1; i < len(parts); i++ {
+			arg := parts[i]
 			if strings.HasPrefix(arg, "-") {
-				continue // skip flags like -S, -u
+				// Skip flags like -S; a flag that takes a separate
+				// value (-u, --unset, -C, --chdir) also skips its value.
+				if name, _, hasEq := strings.Cut(arg, "="); !hasEq {
+					switch name {
+					case "-u", "--unset", "-C", "--chdir":
+						i++
+					}
+				}
+				continue
 			}
 			if strings.Contains(arg, "=") {
 				continue // skip VAR=value env assignments
@@ -491,8 +563,14 @@ func normalizeLinguistKey(name string) string {
 // alias, or gotreesitter grammar name. Returns nil if unknown.
 //
 // Accepts: "C++", "cpp", "Go", "golang", "Shell", "bash", "F#", "fsharp", etc.
-// Direct grammar names always take priority over linguist aliases to prevent
-// shadowing (e.g., "eex" resolves to the eex grammar, not heex via alias).
+// The name is trimmed and lowercased, then looked up in this order, and the
+// first match wins:
+//  1. a registered grammar name;
+//  2. a linguist name or alias, which maps to a grammar name;
+//  3. an extension alias (e.g., "dmj" for danmuji).
+//
+// A direct grammar name therefore takes priority over a linguist alias, so
+// "eex" resolves to the eex grammar, not to heex via an alias.
 func DetectLanguageByName(name string) *LangEntry {
 	ensureReady()
 	key := normalizeLinguistKey(name)

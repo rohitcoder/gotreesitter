@@ -34,7 +34,7 @@ func TestTypstNestedListNeedsNoResultCompatibility(t *testing.T) {
 	source := []byte(typstNestedListSource)
 	language := TypstLanguage()
 	tree, err := gotreesitter.NewParser(language).
-		ParseNoResultCompatibilityBenchmarkOnly(source)
+		Parse(source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,6 @@ func TestTypstNestedListNativeRoutes(t *testing.T) {
 	language := TypstLanguage()
 
 	productionParser := gotreesitter.NewParser(language)
-	productionParser.SetAdmissionCandidateRoute(false)
 	production, err := productionParser.Parse(source)
 	if err != nil {
 		t.Fatal(err)
@@ -56,43 +55,9 @@ func TestTypstNestedListNativeRoutes(t *testing.T) {
 	t.Cleanup(production.Release)
 	assertTypstNestedListTree(t, "production", production, language, source)
 
-	routedBefore, fallbackBefore := gotreesitter.AdmissionCandidateCounters()
-	compactParser := gotreesitter.NewParser(language)
-	compactParser.SetAdmissionCandidateRoute(true)
-	compact, err := compactParser.Parse(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(compact.Release)
-	routedAfter, fallbackAfter := gotreesitter.AdmissionCandidateCounters()
-	if routedAfter != routedBefore+1 || fallbackAfter != fallbackBefore {
-		t.Fatalf(
-			"compact route counters routed=%d/%d fallback=%d/%d: %s",
-			routedBefore,
-			routedAfter,
-			fallbackBefore,
-			fallbackAfter,
-			gotreesitter.AdmissionCandidateLastFallbackReason(),
-		)
-	}
-	assertTypstNestedListTree(t, "compact", compact, language, source)
-
-	forestParser := gotreesitter.NewParser(language)
-	forest, ok := forestParser.ParseForestExperimental(source)
-	if !ok || forest == nil {
-		offset, symbol, reason, _ := forestParser.ForestDeclineInfo()
-		t.Fatalf("forest declined at %d symbol=%d reason=%s", offset, symbol, reason)
-	}
-	t.Cleanup(forest.Release)
-	if !forest.ParseRuntime().ForestFastPath {
-		t.Fatal("forest parse did not report the forest route")
-	}
-	assertTypstNestedListTree(t, "forest", forest, language, source)
-
 	baseSource := append([]byte(nil), source...)
 	baseSource[2] = 'f'
 	incrementalParser := gotreesitter.NewParser(language)
-	incrementalParser.SetAdmissionCandidateRoute(false)
 	oldTree, err := incrementalParser.Parse(baseSource)
 	if err != nil {
 		t.Fatal(err)
@@ -111,9 +76,9 @@ func TestTypstNestedListNativeRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(incremental.Release)
-	if !profile.ReuseUnsupported ||
-		profile.ReuseUnsupportedReason != "external_scanner_unsupported" {
-		t.Fatalf("incremental reuse status = %+v", profile)
+	if profile.ReuseUnsupported || !profile.OldTreeReuseRoute ||
+		profile.ReusedSubtrees == 0 || profile.ReusedBytes == 0 {
+		t.Fatalf("incremental route did not reuse the old tree: %+v", profile)
 	}
 	assertTypstNestedListTree(t, "incremental", incremental, language, source)
 }
