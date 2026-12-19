@@ -2,10 +2,14 @@
 
 package grammargen
 
-// GoGrammar returns the go grammar.
+// GoGrammar returns the older Go recipe, compiled by grammargen's
+// own table builder. It carries the same overlays as GoCoreGrammar.
 func GoGrammar() *Grammar {
 	g := goUpstreamGrammar(false)
 	applyGoMethodTypeParameters(g)
+	applyGoNewExpressionArguments(g)
+	applyGoConstGroupTerminators(g, goTerminator(false))
+	applyGoEmptyInitializers(g)
 	return g
 }
 
@@ -2726,12 +2730,66 @@ func goUpstreamCoreGrammar() *Grammar {
 }
 
 // GoCoreGrammar builds Go's canonical owned grammar: the pinned upstream grammar
-// text plus the method_declaration type_parameters overlay, with no external
+// text plus the source overlays in docs/grammar-ownership.md, with no external
 // token and internal/tablebuild enabled.
 func GoCoreGrammar() *Grammar {
 	g := goUpstreamCoreGrammar()
 	applyGoMethodTypeParameters(g)
+	applyGoNewExpressionArguments(g)
+	applyGoConstGroupTerminators(g, goTerminator(true))
+	applyGoEmptyInitializers(g)
 	return g
+}
+
+// Go 1.26 allows new to take an expression. The rule prefers the type
+// reading of an argument that can be read both ways, such as T, pkg.T
+// and *T, as in tree-sitter/tree-sitter-go#202. It mirrors the last
+// hunk of grammars/patches/tree-sitter-go-syntax.patch, and the grammar
+// shares this list with make. Both recipes apply it. The dynamic
+// precedence must stay on the productions whose first argument is _type: if the
+// _expression productions carried it too, both readings would tie and
+// new(T) would give identifier.
+func applyGoNewExpressionArguments(g *Grammar) {
+	first := Choice(PrecDynamic(2, Sym("_type")), Sym("_expression"))
+	g.Define("special_argument_list", Seq(
+		Str("("),
+		Optional(Seq(first, Repeat(Seq(Str(","), Sym("_expression"))), Optional(Str(",")))),
+		Str(")"),
+	))
+}
+
+// applyGoEmptyInitializers makes the initializer of the if, expression switch
+// and type switch headers optional, so `if ; x {}` and `switch ; v.(type) {}`
+// parse, as in tree-sitter/tree-sitter-go#205. It mirrors the initializer hunks
+// of grammars/patches/tree-sitter-go-syntax.patch.
+func applyGoEmptyInitializers(g *Grammar) {
+	for _, header := range []struct {
+		name string
+		init int
+	}{
+		{"if_statement", 1},
+		{"expression_switch_statement", 1},
+		{"_type_switch_header", 0},
+	} {
+		prefix := g.Rules[header.name].Children[header.init]
+		field := prefix.Children[0].Children[0]
+		if field.Kind != RuleField || field.Value != "initializer" || field.Children[0].Value != "_simple_statement" {
+			panic("go: unexpected initializer in " + header.name)
+		}
+		field.Children[0] = Optional(field.Children[0])
+	}
+}
+
+func applyGoConstGroupTerminators(g *Grammar, terminator *Rule) {
+	specs := Optional(Seq(
+		Sym("const_spec"),
+		Repeat(Seq(terminator, Sym("const_spec"))),
+		Optional(terminator),
+	))
+	g.Define("const_declaration", Seq(
+		Str("const"),
+		Choice(Sym("const_spec"), Seq(Str("("), specs, Str(")"))),
+	))
 }
 
 // applyGoMethodTypeParameters adds optional type_parameters to

@@ -3,29 +3,29 @@
 # legacy:<decline reasons>, '-' when no decline counter moved (the core was not asked).
 # Grammars without a registered token source use an end-of-input stub: the route is chosen before a token is read.
 # entry_point	core	compact	legacy	skip	error
-# parser_parse	206	0	0	0	0
-# parser_parse_strict	206	0	0	0	0
-# parser_parse_utf16	206	0	0	0	0
-# parser_parse_token_source	206	0	0	0	0
-# parser_parse_token_source_factory	206	0	0	0	0
-# parser_parse_timeout_set	206	0	0	0	0
-# parser_parse_cancellation_flag_set	206	0	0	0	0
-# parser_parse_memory_budget_set	206	0	0	0	0
-# parser_parse_work_limits_set	206	0	0	0	0
-# parser_parse_logger_set	206	0	0	0	0
-# parser_parse_progress_callback_set	206	0	0	0	0
-# parser_parse_cancelled_before_start	206	0	0	0	0
-# parser_incremental_clean_edit	159	0	0	47	0
-# parser_incremental_with_old_tree_option	159	0	0	47	0
-# parser_incremental_token_source	159	0	0	47	0
-# parser_incremental_edit_to_error	149	0	0	57	0
-# parser_incremental_edit_from_error	149	0	0	57	0
-# parser_included_ranges_parse	203	0	0	3	0
-# parser_included_ranges_incremental	203	0	0	3	0
-# lang_entry_parse	206	0	0	0	0
-# lang_entry_parse_context	206	0	0	0	0
-# highlighter_highlight	206	0	0	0	0
-# highlighter_incremental	159	0	0	47	0
+# parser_parse	204	0	0	0	0
+# parser_parse_strict	204	0	0	0	0
+# parser_parse_utf16	204	0	0	0	0
+# parser_parse_token_source	204	0	0	0	0
+# parser_parse_token_source_factory	204	0	0	0	0
+# parser_parse_timeout_set	204	0	0	0	0
+# parser_parse_cancellation_flag_set	204	0	0	0	0
+# parser_parse_memory_budget_set	204	0	0	0	0
+# parser_parse_work_limits_set	204	0	0	0	0
+# parser_parse_logger_set	204	0	0	0	0
+# parser_parse_progress_callback_set	204	0	0	0	0
+# parser_parse_cancelled_before_start	204	0	0	0	0
+# parser_incremental_clean_edit	158	0	0	46	0
+# parser_incremental_with_old_tree_option	158	0	0	46	0
+# parser_incremental_token_source	158	0	0	46	0
+# parser_incremental_edit_to_error	148	0	0	56	0
+# parser_incremental_edit_from_error	148	0	0	56	0
+# parser_included_ranges_parse	201	0	0	3	0
+# parser_included_ranges_incremental	201	0	0	3	0
+# lang_entry_parse	204	0	0	0	0
+# lang_entry_parse_context	204	0	0	0	0
+# highlighter_highlight	204	0	0	0	0
+# highlighter_incremental	158	0	0	46	0
 ada	parser_parse	core:fresh
 ada	parser_parse_strict	core:fresh
 ada	parser_parse_utf16	core:fresh
@@ -486,29 +486,6 @@ caddy	lang_entry_parse	core:fresh
 caddy	lang_entry_parse_context	core:fresh
 caddy	highlighter_highlight	core:fresh
 caddy	highlighter_incremental	skip:base_has_error
-cairo	parser_parse	core:fresh
-cairo	parser_parse_strict	core:fresh
-cairo	parser_parse_utf16	core:fresh
-cairo	parser_parse_token_source	core:fresh
-cairo	parser_parse_token_source_factory	core:fresh
-cairo	parser_parse_timeout_set	core:fresh
-cairo	parser_parse_cancellation_flag_set	core:fresh
-cairo	parser_parse_memory_budget_set	core:fresh
-cairo	parser_parse_work_limits_set	core:fresh
-cairo	parser_parse_logger_set	core:fresh
-cairo	parser_parse_progress_callback_set	core:fresh
-cairo	parser_parse_cancelled_before_start	core:fresh
-cairo	parser_incremental_clean_edit	skip:base_has_error
-cairo	parser_incremental_with_old_tree_option	skip:base_has_error
-cairo	parser_incremental_token_source	skip:base_has_error
-cairo	parser_incremental_edit_to_error	skip:base_has_error
-cairo	parser_incremental_edit_from_error	skip:base_has_error
-cairo	parser_included_ranges_parse	core:fresh
-cairo	parser_included_ranges_incremental	core:incr
-cairo	lang_entry_parse	core:fresh
-cairo	lang_entry_parse_context	core:fresh
-cairo	highlighter_highlight	core:fresh
-cairo	highlighter_incremental	skip:base_has_error
 capnp	parser_parse	core:fresh
 capnp	parser_parse_strict	core:fresh
 capnp	parser_parse_utf16	core:fresh
@@ -2947,29 +2924,6 @@ mojo	lang_entry_parse	core:fresh
 mojo	lang_entry_parse_context	core:fresh
 mojo	highlighter_highlight	core:fresh
 mojo	highlighter_incremental	core:incr
-move	parser_parse	core:fresh
-move	parser_parse_strict	core:fresh
-move	parser_parse_utf16	core:fresh
-move	parser_parse_token_source	core:fresh
-move	parser_parse_token_source_factory	core:fresh
-move	parser_parse_timeout_set	core:fresh
-move	parser_parse_cancellation_flag_set	core:fresh
-move	parser_parse_memory_budget_set	core:fresh
-move	parser_parse_work_limits_set	core:fresh
-move	parser_parse_logger_set	core:fresh
-move	parser_parse_progress_callback_set	core:fresh
-move	parser_parse_cancelled_before_start	core:fresh
-move	parser_incremental_clean_edit	core:incr
-move	parser_incremental_with_old_tree_option	core:incr
-move	parser_incremental_token_source	core:fresh
-move	parser_incremental_edit_to_error	core:incr
-move	parser_incremental_edit_from_error	core:incr
-move	parser_included_ranges_parse	core:fresh
-move	parser_included_ranges_incremental	core:incr
-move	lang_entry_parse	core:fresh
-move	lang_entry_parse_context	core:fresh
-move	highlighter_highlight	core:fresh
-move	highlighter_incremental	core:incr
 nginx	parser_parse	core:fresh
 nginx	parser_parse_strict	core:fresh
 nginx	parser_parse_utf16	core:fresh

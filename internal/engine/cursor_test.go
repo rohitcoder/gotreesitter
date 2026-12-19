@@ -1340,3 +1340,213 @@ func TestSnapshotAndClonePreserveFieldLookup(t *testing.T) {
 		t.Fatalf("cloneSyntheticSubtree dropped/mis-remapped fieldLookup: got %v", gotCloned)
 	}
 }
+
+// TestOverlayEditAtChildBoundary checks that a non-insertion edit at a
+// child boundary does not resize the preceding child through the overlay
+// route (Node.Edit and borrowed-root Tree.Edit), matching the ordinary
+// core edit route. Pure insertions keep extending the first touched
+// child, per C/subtree.c:707,732-735,817-828.
+func TestOverlayEditAtChildBoundary(t *testing.T) {
+	t.Run("no-op", func(t *testing.T) {
+		changed := func(borrow bool) bool {
+			tree := arithmeticCoreView(t, "1+2")
+			defer tree.Release()
+			root := tree.RootNode()
+			if borrow {
+				tree = NewTree(root, []byte("1+2"), tree.Language())
+				defer tree.Release()
+			}
+			at := Point{Column: 1}
+			tree.Edit(InputEdit{StartByte: 1, OldEndByte: 1, NewEndByte: 1, StartPoint: at, OldEndPoint: at, NewEndPoint: at})
+			if (root.owner.overlay != nil) != borrow {
+				t.Fatalf("unexpected edit route, wanted overlay=%t", borrow)
+			}
+			return root.Child(0).HasChanges()
+		}
+		if want, got := changed(false), changed(true); !want || got != want {
+			t.Fatalf("first expression changed: ordinary=%t borrowed=%t, want both true", want, got)
+		}
+	})
+
+	cases := []struct {
+		name             string
+		edit             InputEdit
+		wantFirstEnd     uint32
+		wantFirstEndCol  uint32
+		wantRootEnd      uint32
+		wantRootEndCol   uint32
+		wantFirstChanged bool
+	}{
+		{
+			name: "replacement",
+			edit: InputEdit{StartByte: 1, OldEndByte: 2, NewEndByte: 3,
+				StartPoint: Point{Column: 1}, OldEndPoint: Point{Column: 2}, NewEndPoint: Point{Column: 3}},
+			wantFirstEnd: 1, wantFirstEndCol: 1, wantRootEnd: 4, wantRootEndCol: 4,
+		},
+		{
+			name: "deletion",
+			edit: InputEdit{StartByte: 1, OldEndByte: 2, NewEndByte: 1,
+				StartPoint: Point{Column: 1}, OldEndPoint: Point{Column: 2}, NewEndPoint: Point{Column: 1}},
+			wantFirstEnd: 1, wantFirstEndCol: 1, wantRootEnd: 2, wantRootEndCol: 2,
+		},
+		{
+			name: "single-byte replacement",
+			edit: InputEdit{StartByte: 1, OldEndByte: 2, NewEndByte: 2,
+				StartPoint: Point{Column: 1}, OldEndPoint: Point{Column: 2}, NewEndPoint: Point{Column: 2}},
+			wantFirstEnd: 1, wantFirstEndCol: 1, wantRootEnd: 3, wantRootEndCol: 3,
+		},
+		{
+			name:             "insertion",
+			edit:             InputEdit{StartByte: 1, OldEndByte: 1, NewEndByte: 2, StartPoint: Point{Column: 1}, OldEndPoint: Point{Column: 1}, NewEndPoint: Point{Column: 2}},
+			wantFirstEnd:     2,
+			wantFirstEndCol:  2,
+			wantRootEnd:      4,
+			wantRootEndCol:   4,
+			wantFirstChanged: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Capture HasChanges from the ordinary (sparse core) route,
+			// which runs the C subtree-edit port (C/subtree.c:716,788,
+			// 826-827), and require every route to agree with it.
+			ordinaryChanged := make(map[string]bool, 4)
+			{
+				tree := arithmeticCoreView(t, "1+2")
+				root := tree.RootNode()
+				heldFirst := root.Child(0)
+				if heldFirst == nil {
+					t.Fatal("setup: missing first child")
+				}
+				heldLeaf := heldFirst.Child(0)
+				if heldLeaf == nil {
+					t.Fatal("setup: missing leaf under first child")
+				}
+				tree.Edit(tc.edit)
+				fetchedFirst := root.Child(0)
+				if fetchedFirst == nil {
+					t.Fatal("setup: missing first child after ordinary edit")
+				}
+				fetchedLeaf := fetchedFirst.Child(0)
+				if fetchedLeaf == nil {
+					t.Fatal("setup: missing leaf after ordinary edit")
+				}
+				ordinaryChanged["heldFirst"] = heldFirst.HasChanges()
+				ordinaryChanged["fetchedFirst"] = fetchedFirst.HasChanges()
+				ordinaryChanged["heldLeaf"] = heldLeaf.HasChanges()
+				ordinaryChanged["fetchedLeaf"] = fetchedLeaf.HasChanges()
+				tree.Release()
+			}
+			routes := []struct {
+				name string
+				edit func(tree *Tree, edit InputEdit)
+			}{
+				{"ordinary", func(tree *Tree, edit InputEdit) { tree.Edit(edit) }},
+				{"node", func(tree *Tree, edit InputEdit) { tree.RootNode().Edit(edit) }},
+				{"borrowed", func(tree *Tree, edit InputEdit) {
+					borrowed := NewTree(tree.RootNode(), []byte("1+2"), tree.Language())
+					borrowed.Edit(edit)
+				}},
+			}
+			for _, route := range routes {
+				t.Run(route.name, func(t *testing.T) {
+					tree := arithmeticCoreView(t, "1+2")
+					defer tree.Release()
+					root := tree.RootNode()
+					heldFirst := root.Child(0)
+					if heldFirst == nil {
+						t.Fatal("setup: missing first child")
+					}
+					heldLeaf := heldFirst.Child(0)
+					if heldLeaf == nil {
+						t.Fatal("setup: missing leaf under first child")
+					}
+					route.edit(tree, tc.edit)
+					// For the borrowed route the edited tree is a NewTree
+					// wrapper; root still points at the shared core root,
+					// whose spans now go through the overlay.
+					fetchedFirst := root.Child(0)
+					if fetchedFirst == nil {
+						t.Fatal("missing first child after edit")
+					}
+					fetchedLeaf := fetchedFirst.Child(0)
+					if fetchedLeaf == nil {
+						t.Fatal("missing leaf after edit")
+					}
+					check := func(label string, n *Node) {
+						t.Helper()
+						if n.StartByte() != 0 || n.EndByte() != tc.wantFirstEnd ||
+							n.StartPoint() != (Point{}) || n.EndPoint() != (Point{Column: tc.wantFirstEndCol}) {
+							t.Errorf("%s span = %d-%d %d,%d-%d,%d, want 0-%d col %d",
+								label, n.StartByte(), n.EndByte(), n.StartPoint().Row, n.StartPoint().Column,
+								n.EndPoint().Row, n.EndPoint().Column, tc.wantFirstEnd, tc.wantFirstEndCol)
+						}
+						if got, want := n.HasChanges(), ordinaryChanged[label]; got != want {
+							t.Errorf("%s HasChanges = %t, want %t (ordinary route)", label, got, want)
+						}
+					}
+					check("heldFirst", heldFirst)
+					check("fetchedFirst", fetchedFirst)
+					check("heldLeaf", heldLeaf)
+					check("fetchedLeaf", fetchedLeaf)
+					if root.EndByte() != tc.wantRootEnd || root.EndPoint() != (Point{Column: tc.wantRootEndCol}) {
+						t.Errorf("root end = %d %+v, want %d col %d", root.EndByte(), root.EndPoint(), tc.wantRootEnd, tc.wantRootEndCol)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOverlayHeapLeafLookahead(t *testing.T) {
+	lang := buildArithmeticLanguage()
+	ccoreTablesMu.Lock()
+	st := ccoreLanguageTablesForLocked(lang)
+	ccoreTablesMu.Unlock()
+	src := []byte("1+234")
+	changed := func(look, at uint32, overlay bool) bool {
+		t.Helper()
+		p, err := st.getForStream(lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := &nextOnlyTokenSource{tokens: []Token{
+			{Symbol: 1, EndByte: 1, ExternalScannerToken: true, lexerLookaheadEndByte: 1 + look},
+			{Symbol: 2, StartByte: 1, EndByte: 2},
+			{Symbol: 1, StartByte: 2, EndByte: 5},
+			{StartByte: 5, EndByte: 5},
+		}}
+		stream := newCcoreStreamAdapter(ts, src, nil)
+		ct, stop := p.ParseWithStream(src, ccore.TokenStreamFunc(stream.nextToken))
+		if stop != "" || ct == nil || ct.Root() == 0 {
+			t.Fatalf("stream parse failed: %s", stop)
+		}
+		var end ccoreConvEnd
+		tree := ccorePublishTree(ct, src, lang, st, &ccore.Ledger{}, &end)
+		defer tree.Release()
+		root := tree.RootNode()
+		leaf := root.Child(0).Child(0)
+		if root.HasError() || leaf == nil || leaf.EndByte() != 1 || leaf.value.H&1 != 0 {
+			t.Fatal("expected a heap leaf ending at byte 1")
+		}
+		edit := InputEdit{StartByte: at, OldEndByte: at + 1, NewEndByte: at + 1,
+			StartPoint: Point{Column: at}, OldEndPoint: Point{Column: at + 1}, NewEndPoint: Point{Column: at + 1}}
+		if overlay {
+			root.Edit(edit)
+		} else {
+			tree.Edit(edit)
+		}
+		if (root.owner.overlay != nil) != overlay {
+			t.Fatalf("unexpected edit route, wanted overlay=%t", overlay)
+		}
+		return root.Child(0).Child(0).HasChanges()
+	}
+	for _, look := range []uint32{0, 2} {
+		for _, at := range []uint32{look, look + 1} {
+			want, got := changed(look, at, false), changed(look, at, true)
+			if got != want || want != (at < 1+look) {
+				t.Errorf("lookahead=%d edit=%d: ordinary=%t overlay=%t", look, at, want, got)
+			}
+		}
+	}
+}

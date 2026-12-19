@@ -156,6 +156,7 @@ type LanguageHost struct {
 	EncodeGob             func(host unsafe.Pointer, w io.Writer, stripLargeStateGotos bool) error
 	EncodeFieldsGob       func(f *LanguageFields, w io.Writer) error
 	DecodeGob             func(r io.Reader) (*Language, error)
+	NewHostLanguage       func(f *LanguageFields) *Language
 	HostSizeof            func() int64
 }
 
@@ -173,10 +174,6 @@ func RegisterLanguageHost(h LanguageHost) {
 	}
 	copyHost := h
 	langHost = &copyHost
-}
-
-func currentLanguageHost() *LanguageHost {
-	return langHost
 }
 
 // NewLanguage constructs a standalone *Language backed directly by fields.
@@ -763,15 +760,4 @@ func (l *Language) nonTerminalAliasMap() [][]Symbol {
 		return l.standalone.NonTerminalAliasMap
 	}
 	return nil
-}
-
-func (l *Language) sameLanguage(other *Language) bool {
-	if l == other {
-		return true
-	}
-	if l == nil || other == nil {
-		return false
-	}
-	a, b := l.langName(), other.langName()
-	return a != "" && a == b
 }

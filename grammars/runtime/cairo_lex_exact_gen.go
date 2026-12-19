@@ -17,5 +17,5 @@ import (
 var cairoLexExact []byte
 
 func registerCairoLexExact() {
-	lexexact.Register(lexexact.MustHash("1a15d320b03dd5743bbe2c51e67c1253ccd3209d99bc9f2ad3f650e0beab757a"), cairoLexExact)
+	lexexact.Register(lexexact.MustHash("d56615f812adba61bdb4b06ea34a5490d070d052be77724e74813f9af22c0606"), cairoLexExact)
 }

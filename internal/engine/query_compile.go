@@ -3,13 +3,16 @@ package engine
 import (
 	"fmt"
 	"unicode"
+
+	"github.com/odvcencio/gotreesitter/internal/query"
 )
 
 type queryParser struct {
-	input string
-	pos   int
-	lang  *Language
-	q     *Query
+	repeatQuantPositions []int // Byte positions of + and * in the current top-level pattern.
+	input                string
+	pos                  int
+	lang                 *Language
+	q                    *Query
 }
 
 func (p *queryParser) parse() error {
@@ -19,11 +22,28 @@ func (p *queryParser) parse() error {
 			break
 		}
 
+		p.repeatQuantPositions = p.repeatQuantPositions[:0]
 		ch := p.input[p.pos]
 
 		if ch == '(' && p.pos+1 < len(p.input) && p.input[p.pos+1] == '#' {
-			if len(p.q.patterns) == 0 {
-				return fmt.Errorf("query: predicate must follow a pattern at position %d", p.pos)
+			if len(p.q.patterns) == 0 || len(p.q.patterns[len(p.q.patterns)-1].steps) == 0 {
+				// Bare predicate-only pattern: C accepts it, emitting no
+				// step (C/query.c:2537-2540); ts_query_new then appends
+				// the pattern's DONE step.
+				startByte := uint32(p.pos)
+				pred, err := p.parsePredicate()
+				if err != nil {
+					return err
+				}
+				if err := p.rejectZeroStepSuffix(startByte); err != nil {
+					return err
+				}
+				pat := Pattern{startByte: startByte, endByte: uint32(p.pos), predicates: []QueryPredicate{pred}}
+				if err := p.validatePatternPredicates(&pat); err != nil {
+					return err
+				}
+				p.q.patterns = append(p.q.patterns, pat)
+				continue
 			}
 			pred, err := p.parsePredicate()
 			if err != nil {
@@ -38,6 +58,48 @@ func (p *queryParser) parse() error {
 			continue
 		}
 
+		// Grouped predicate-only pattern ((#...)): C's grouped-sequence
+		// recursion reaches the same predicate branch and emits no step
+		// (C/query.c:2491-2529, C/query.c:2537-2540). Peek without
+		// consuming on mismatch so ordinary grouped patterns keep their
+		// existing path through parsePattern.
+		if ch == '(' {
+			save := p.pos
+			p.pos++ // consume '('
+			p.skipWhitespaceAndComments()
+			if p.pos+1 < len(p.input) && p.input[p.pos] == '(' && p.input[p.pos+1] == '#' {
+				pat := &Pattern{startByte: uint32(save)}
+				for {
+					p.skipWhitespaceAndComments()
+					if p.pos >= len(p.input) {
+						return fmt.Errorf("query: a group that starts with a predicate may hold only predicates in this engine at position %d", p.pos)
+					}
+					if p.input[p.pos] == ')' {
+						p.pos++ // consume ')'
+						break
+					}
+					if p.input[p.pos] != '(' || p.pos+1 >= len(p.input) || p.input[p.pos+1] != '#' {
+						return fmt.Errorf("query: a group that starts with a predicate may hold only predicates in this engine at position %d", p.pos)
+					}
+					pred, err := p.parsePredicate()
+					if err != nil {
+						return err
+					}
+					pat.predicates = append(pat.predicates, pred)
+				}
+				if err := p.rejectZeroStepSuffix(pat.startByte); err != nil {
+					return err
+				}
+				pat.endByte = uint32(p.pos)
+				if err := p.validatePatternPredicates(pat); err != nil {
+					return err
+				}
+				p.q.patterns = append(p.q.patterns, *pat)
+				continue
+			}
+			p.pos = save
+		}
+
 		switch {
 		case ch == '(':
 			// A top-level pattern.
@@ -49,6 +111,9 @@ func (p *queryParser) parse() error {
 			applyWildcardRootSkip(pat)
 			pat.startByte = startByte
 			pat.endByte = uint32(p.pos)
+			if err := p.checkPatternTermination(pat); err != nil {
+				return err
+			}
 			if err := p.validatePatternPredicates(pat); err != nil {
 				return err
 			}
@@ -63,6 +128,9 @@ func (p *queryParser) parse() error {
 			}
 			pat.startByte = startByte
 			pat.endByte = uint32(p.pos)
+			if err := p.checkPatternTermination(pat); err != nil {
+				return err
+			}
 			if err := p.validatePatternPredicates(pat); err != nil {
 				return err
 			}
@@ -77,6 +145,9 @@ func (p *queryParser) parse() error {
 			}
 			pat.startByte = startByte
 			pat.endByte = uint32(p.pos)
+			if err := p.checkPatternTermination(pat); err != nil {
+				return err
+			}
 			if err := p.validatePatternPredicates(pat); err != nil {
 				return err
 			}
@@ -93,6 +164,9 @@ func (p *queryParser) parse() error {
 			}
 			pat.startByte = startByte
 			pat.endByte = uint32(p.pos)
+			if err := p.checkPatternTermination(pat); err != nil {
+				return err
+			}
 			if err := p.validatePatternPredicates(pat); err != nil {
 				return err
 			}
@@ -107,6 +181,9 @@ func (p *queryParser) parse() error {
 			}
 			pat.startByte = startByte
 			pat.endByte = uint32(p.pos)
+			if err := p.checkPatternTermination(pat); err != nil {
+				return err
+			}
 			if err := p.validatePatternPredicates(pat); err != nil {
 				return err
 			}
@@ -412,7 +489,6 @@ func canInlineSyntheticGroupedChildRoot(step *QueryStep) bool {
 		len(step.absentFields) == 0 &&
 		len(step.captureIDs) == 0 &&
 		len(step.alternatives) == 0 &&
-		step.altIndex == nil &&
 		step.textMatch == ""
 }
 
@@ -527,13 +603,83 @@ func (b *patternBodyParser) parseFieldChild(fieldName string) error {
 	return nil
 }
 
+// checkPatternTermination rejects a top-level pattern that has a '+' or
+// '*' when either (1) pinned C would not return from ts_query_new on the
+// pattern's source, or would build a step graph on which its cursor loops
+// (query.FindSourceRepeatLoop, which reads the source the way C does), or
+// (2) the plan the cursor will run (query.BuildFromAST) has a
+// zero-consumption cycle. Check 1 is needed because the AST is not the
+// structure C builds: a single-element group keeps only its last
+// quantifier and an unquantified group is inlined. A source that C rejects
+// for another reason gets check 2 only. Go guards; pinned C has no such
+// check.
+func (p *queryParser) checkPatternTermination(pat *Pattern) error {
+	if pat == nil || len(p.repeatQuantPositions) == 0 {
+		return nil
+	}
+	if off, loops := query.FindSourceRepeatLoop(p.input[pat.startByte:pat.endByte], p.nameIsSupertype); loops {
+		return fmt.Errorf("query: repetition of nullable pattern at position %d", int(pat.startByte)+int(off))
+	}
+	var armPreds []coreArmPredGroup
+	noCapture := func(string) uint16 { return query.NoStep }
+	lowered := lowerQuerySteps(pat.steps, nil, nil, noCapture, &armPreds)
+	cycle, cyclic := query.FindLowerRepeatCycle([]query.LowerPattern{{Steps: lowered}})
+	if !cyclic {
+		return nil
+	}
+	pos := int(pat.startByte)
+	if cycle.RepeatOrdinal >= 0 && cycle.RepeatCount == len(p.repeatQuantPositions) {
+		pos = p.repeatQuantPositions[cycle.RepeatOrdinal]
+	}
+	return fmt.Errorf("query: repetition of nullable pattern at position %d", pos)
+}
+
+func (p *queryParser) nameIsSupertype(name string) bool {
+	sym, ok := p.lang.querySymbolByName(name)
+	return ok && p.lang.symbolIsSupertype(sym)
+}
+
+// rejectZeroStepSuffix rejects a quantifier or capture suffix on a
+// predicate-only (zero-step) pattern, which would have no step to attach
+// to; mirrors internal/query's zero-step suffix check
+// (internal/query/compile.go:1331-1334) for the DONE-only pattern C
+// builds (C/query.c:2537-2540).
+//
+// Rejecting a capture or quantifier after a predicate-only pattern
+// differs from C on purpose: for `((#is? local)) @c` the pinned C
+// runtime stops on an assertion when array_get indexes the first step
+// (C/query.c:2959), `((#is? local))?` stops the same way at
+// C/query.c:3007, and `((#is? local))+` does not terminate (measured
+// by the review against the pinned runtime). A clean error is
+// preferable to an abort or a hang. For `((#is? local))*` the pinned
+// C runtime accepts the pattern and returns matches (measured by
+// the review against the pinned runtime: 42 matches on the test
+// input where the pattern without `*` gives 21), so this engine
+// rejects a query that C runs. The rejection is kept so that one
+// rule covers all four suffixes, so for `*` this engine still
+// differs from C.
+func (p *queryParser) rejectZeroStepSuffix(startByte uint32) error {
+	p.skipWhitespaceAndComments()
+	if p.pos < len(p.input) {
+		switch p.input[p.pos] {
+		case '+', '*', '?', '@':
+			return fmt.Errorf("query: predicate-only pattern cannot take a quantifier or capture at position %d", startByte)
+		}
+	}
+	return nil
+}
+
 func (p *queryParser) parseStepSuffix(pat *Pattern, rootIdx int) error {
 	return p.parseStepSuffixInto(patternRootStep(pat, rootIdx))
 }
 
 func (p *queryParser) parseStepSuffixInto(step *QueryStep) error {
 	p.skipWhitespaceAndComments()
+	quantPos := p.pos
 	if quantifier, ok := p.readStepQuantifier(); ok {
+		if quantifier == queryQuantifierOneOrMore || quantifier == queryQuantifierZeroOrMore {
+			p.repeatQuantPositions = append(p.repeatQuantPositions, quantPos)
+		}
 		if step != nil {
 			step.quantifier = quantifier
 		}

@@ -1,0 +1,6 @@
+# Grammar blobs this fork ships that languages.lock does not pin, one name per
+# line. Their loaders are in fork_carried_grammars.go. The blob inventory test
+# (internal/engine) and the CI blob coverage check accept exactly these names
+# beside the lock entries.
+daml
+func

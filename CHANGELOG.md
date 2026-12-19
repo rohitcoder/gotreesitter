@@ -9,21 +9,171 @@ versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Canopy (`m31labs.dev/canopy/pkg/facts`): TypeScript and TSX declaration
+  facts expose the written type and its byte range for annotated bindings,
+  class fields and interface properties. These declaration facts were
+  removed from `gotreesitter` (see Removed below) and are no longer part
+  of `gotreesitter`.
+
+- `overlay` package: layered views of a set of parsed documents. `Fork` gives each worker its own view without copying trees; a changed file is re-parsed incrementally from the base tree; `ChangedRanges` reports where tokens or structure differ. `Parent`, `ChangedSince`, `ChangedRangesSince`, and `Flatten` expose a layer's lineage so a coordinator can compare a worker's view with an ancestor, merge its changes, and promote the result to a new root layer. See the API guide. `Options.FreshParse` (via `NewWithOptions`) parses changed files in full so a tree depends only on its bytes and language, and `Document(name)` returns the visible document (bytes, language and token source) without parsing for promotion.
+- Canopy (`m31labs.dev/canopy/pkg/facts`): TypeScript and TSX class method
+  signatures expose their explicit modifiers: `SignatureFact.Modifiers`
+  lists `ModifierFact` entries (keyword text, node type and byte range) in
+  source order, selected by the new `SignatureRule.ModifierNodeTypes` in
+  Canopy ([#2084](https://github.com/odvcencio/gotreesitter/pull/2084)).
+  `SignatureRule`/`SignatureFact` were removed from `gotreesitter` (see
+  Removed below) and are not part of `gotreesitter`.
+
+### Removed
+
+- Moved syntax-fact and code-understanding extraction (`FactProgram`,
+  `FactSet`, `FactKind`, `DeclarationRule`/`DeclarationFact`,
+  `SignatureRule`/`SignatureFact`, `CallArgumentRule`/`CallArgumentFact`,
+  `ExtractDefinitionSpans`, `ExtractCalls`, `ExtractHeritage`,
+  `EnclosingDefinition`, `Tree.EnclosingDefinition`, `ExtractImports*`,
+  `internal/declarationfacts`, `internal/syntaxfacts`, and
+  `grammars.{DeclarationRules,SignatureRules,CallArgumentRules}`) out of
+  `gotreesitter` to
+  [`m31labs.dev/canopy/pkg/facts`](https://github.com/odvcencio/canopy/tree/main/pkg/facts)
+  ([canopy#40](https://github.com/odvcencio/canopy/pull/40),
+  [#2109](https://github.com/odvcencio/gotreesitter/pull/2109)).
+
 ### Changed
 
 - Documentation: retired pages for removed code, fixed stale paths, and added
   doc comments for undocumented API ([#1991](https://github.com/odvcencio/gotreesitter/pull/1991)).
+- **Behaviour change:** `QueryCursor.NextCapture` now returns captures in
+  document order across matches, by start byte and then pattern index, as
+  C's `ts_query_cursor_next_capture` returns them. It checks predicates on
+  the captures a match holds when a capture is returned; a match that
+  fails is dropped, captures already returned from it stay returned, and
+  `NextCapture` can therefore return nothing for a match that `NextMatch`
+  returns (text predicates follow the C bindings here). It skips captures
+  outside the cursor's byte or point range, while `NextMatch` is
+  unchanged. One node can be returned more than once: each match that
+  captures it returns it, including matches that never finish. Matches
+  that split from one match after the node was returned share that
+  return, so a node can also come back fewer times than `NextMatch`
+  matches hold it. `NextMatch` after
+  `NextCapture` skips the matches `NextCapture` started, which differs
+  from C. With `SetMatchLimit`, each match counts once on its first
+  capture that passes the predicates, even when that capture is disabled
+  or removed by a directive, and the stream ends at the first capture of
+  the match after the limit, so later captures of matches already counted
+  are not returned and `NextCapture` and `NextMatch` can return different
+  sets. `NextCapture` no longer buffers a match's captures and, for a
+  pattern without directives, allocates nothing per capture. To keep the
+  old order, call `NextMatch` and loop over each match's captures; see
+  `docs/v1-migration.md`
+  ([#2098](https://github.com/odvcencio/gotreesitter/pull/2098)).
+- `grammars`: `DetectLanguage`, `DetectLanguageByName` and
+  `DetectLanguageByShebang` return a shared read-only entry; an entry
+  held across a later `Register` of the same name keeps the old
+  registration. To change a registration, copy the entry, replace (do
+  not write into) its `Extensions` or `Shebangs` slice, and call
+  `Register` ([#2091](https://github.com/odvcencio/gotreesitter/pull/2091)).
 - Documentation: correct ErrReuse and ownership counts, replace dead code
   references, and record the recent fixes
   ([#1995](https://github.com/odvcencio/gotreesitter/pull/1995)).
+- **Breaking (taproot):** `taproot.Parse`, `taproot.ParseFromBlob`,
+  `taproot/walk.ParseWithLanguage`, and `taproot/walk.ParseFromBlob` no
+  longer return a root/Walker for a stopped-early parse. Such a parse
+  returns a nil root, a nil Walker, and an error matching
+  `gotreesitter.ErrParseStoppedEarly`; check it with `errors.Is` before
+  using the root. Completed parses are unchanged, including returning
+  root and Walker with a syntax error for error/missing nodes. See
+  `docs/v1-migration.md`.
+- `grep`: In an S-expression pattern's replace template only, `@name`
+  is substituted when the whole capture-name run after `@` is a capture name.
+  Otherwise, the longest prefix that ends just before a `.` or `-` and is a capture name
+  is substituted, and the rest stays literal.
+  `$name` is no longer substituted in those templates
+  ([#2070](https://github.com/odvcencio/gotreesitter/pull/2070)).
+- `tsquery` generator: It returns an error for an empty capture name.
+  It returns an error for whitespace other than space, tab, CR and LF,
+  and for a top-level field name that does not start with an ASCII letter or underscore.
+  It also reports an unexpected character and a duplicate generated field name as errors.
+  It now collects a capture that follows a top-level `*`, `+` or `?`
+  ([#2070](https://github.com/odvcencio/gotreesitter/pull/2070)).
+- Lua patterns in `#lua-match?`: inside a character class `%b`, `%f` and `%0`-`%9`
+  are literal characters, and ranges and literal `-` follow Lua 5.1's rule;
+  `%0` outside a class is rejected
+  ([#2070](https://github.com/odvcencio/gotreesitter/pull/2070)).
+- Lua patterns in `#lua-match?`: a class range that ends in a non-ASCII character and is followed by `-` and another class character (for example `[a-ã-à]`) returns an error instead of matching a different set. Ranges such as `[a-ã]` and `[a-zà-ÿ]` are unchanged
+  ([#2074](https://github.com/odvcencio/gotreesitter/pull/2074)).
+- `grammargen.ImportGrammarJSON` and `ImportGrammarJS` select C-compatible
+  parse actions for a grammar named `go`, so an imported copy of the pinned
+  tree-sitter-go grammar gives `type_identifier` for the type argument of
+  `new(T)` and `make(T, n)`, as the C parser does. Shipped blobs do not
+  change ([#2066](https://github.com/odvcencio/gotreesitter/pull/2066)).
 
 ### Fixed
 
+- `grammargen`: grammargen's own table builder now settles two tokens that
+  match the same text the way tree-sitter does: by explicit precedence, then
+  by implicit precedence (an immediate string, a string, an immediate
+  pattern, any other pattern), then by the token's position in the grammar.
+  grammargen ranked an inline `token.immediate` pattern above every string,
+  and ordered the rest by where it emitted each token. With tree-sitter-c,
+  the newline that ends a preprocessor call line lexed as the immediate
+  `/\r?\n/` pattern where tree-sitter gives the `"\n"` string. Shipped
+  parsers do not change
+  ([#2108](https://github.com/odvcencio/gotreesitter/pull/2108)).
+- `grammargen`: grammargen's own table builder now keeps a declared
+  reduce/reduce conflict when one side comes from an inline rule that the
+  builder kept as a hidden rule: a choice with more than 16 alternatives, or
+  a rule still referenced at the inline expansion depth limit. Tree-sitter
+  inlines such a rule, so it matches the conflict against the rules that use
+  it. grammargen matched the kept rule itself, found no declared conflict,
+  and settled the conflict while it built the tables. With tree-sitter-c,
+  whose `_expression_not_binary` has 24 alternatives, `_abc;` parsed as a
+  declaration with a bare type where tree-sitter gives an expression
+  statement. Shipped parsers do not change
+  ([#2104](https://github.com/odvcencio/gotreesitter/pull/2104)).
+- `grammargen`: a grammar with a bare `"\x00"` terminal now parses when
+  grammargen's own table builder builds it; a NUL pattern that forms its
+  own token, such as `/\u0000/` in the imported `cooklang` grammar, counts
+  as one. tree-sitter-go, for example, ends a statement
+  with `choice('\n', ';', '\0')`. The builder made that terminal a token
+  that matches no characters and gave the lexer no end-of-input arms, so
+  the parser could read the empty token in place of the end of input or
+  between two tokens. Depending on the grammar, every parse stopped on a
+  work limit (the imported `gitattributes` and `cooklang` grammars), a NUL
+  byte in the input gave an error, or two statements without a terminator
+  between them parsed without an error. Such a grammar now gets explicit
+  end-of-input lexer arms, as with `ExplicitLexerEOF`, and the NUL terminal
+  matches a NUL byte. Shipped blobs do not change
+  ([#2101](https://github.com/odvcencio/gotreesitter/pull/2101)).
+- `grammargen`: a `prec.dynamic` inside one arm of a `choice` applies only
+  to the productions of that arm. grammargen's own table builder used to give
+  it to the rule's other arms that had no precedence of their own, so the two
+  readings of an ambiguous input could tie. An imported Go grammar that
+  carries the `new` rule of tree-sitter/tree-sitter-go#202 now gives
+  `type_identifier` for `new(T)`, and `GoGrammar()` carries that rule too.
+  Blobs built by the tree-sitter table builder port never had the defect,
+  and no shipped blob changes
+  ([#2099](https://github.com/odvcencio/gotreesitter/pull/2099)).
 - Go call references now resolve through explicit type arguments
   ([#1988](https://github.com/odvcencio/gotreesitter/pull/1988)).
+- `grammars`: a data race between language lookups and `Register`, the
+  lazy token-source fill and highlight-inheritance resolution
+  ([#2091](https://github.com/odvcencio/gotreesitter/pull/2091)).
+- Lua patterns in `#lua-match?` (`internal/luapattern`): a character
+  class with a leading `-` followed by a non-ASCII range compiles
+  instead of being rejected
+  ([#2091](https://github.com/odvcencio/gotreesitter/pull/2091)).
 - Test and harness gates that compared nothing now fail. CI and sweep scripts
   fail when grep, build, or xargs report no result, and parity phases must
   compare at least one language ([#1989](https://github.com/odvcencio/gotreesitter/pull/1989)).
+- Incremental parsing: an edit whose bytes are a no-op but whose points
+  differ no longer marks the root as changed when the root has no
+  lookahead, matching C's `ts_subtree_edit`
+  ([#2092](https://github.com/odvcencio/gotreesitter/pull/2092)).
+- Node predicates: `#not-has-parent?` and `#not-has-ancestor?` now fail
+  for a capture whose node cannot be resolved, as the public evaluator
+  does ([#2092](https://github.com/odvcencio/gotreesitter/pull/2092)).
 - `v1guard` follows language names into same-package method calls, and fails
   when the base has no registry instead of skipping the growth check
   ([#1990](https://github.com/odvcencio/gotreesitter/pull/1990)).
@@ -37,11 +187,63 @@ versioning.
   fixed ([#1993](https://github.com/odvcencio/gotreesitter/pull/1993)).
 - `grep` and `corpuscheck` parse quoted text correctly and stop rewriting
   unchanged files ([#1994](https://github.com/odvcencio/gotreesitter/pull/1994)).
-- Java heritage spans, compact import forms, and registry glue defects
-  are fixed ([#1996](https://github.com/odvcencio/gotreesitter/pull/1996)).
+- Java heritage spans and compact import forms (Canopy fact extraction,
+  `m31labs.dev/canopy/pkg/facts`; `FactHeritage`/`ExtractHeritage` and the
+  import extractors were removed from `gotreesitter` — see Removed above),
+  and registry glue defects in `gotreesitter`, are fixed
+  ([#1996](https://github.com/odvcencio/gotreesitter/pull/1996)).
+- Canopy (`m31labs.dev/canopy/pkg/facts`): Java heritage facts
+  (`FactHeritage`, `ExtractHeritage`) now come from the parse tree's
+  `superclass`, `super_interfaces` and `extends_interfaces`
+  nodes instead of a scan of the declaration text. A comment in or beside a
+  heritage list no longer becomes a parent or hides one, an annotation
+  argument that holds `{` or `:` no longer drops a class's parents, and
+  `pkg . Base` keeps its whole name. On a tree whose source is shorter than
+  the tree, Java returns the parents that lie inside the source; it returned
+  none before. On a tree with syntax errors, the rows follow the recovered
+  parse tree, as they do for Python and TypeScript. Java enums now report
+  their `implements` list in Canopy. `FactHeritage`/`ExtractHeritage` were
+  removed from `gotreesitter` (see Removed above)
+  ([#2102](https://github.com/odvcencio/gotreesitter/issues/2102),
+  [#2103](https://github.com/odvcencio/gotreesitter/issues/2103),
+  [#2105](https://github.com/odvcencio/gotreesitter/pull/2105)).
 - `grammargen` and Java: range checks, a rune-safe prefix test, DSL arity,
   accurate conflict messages, and Java number literals
   ([#1997](https://github.com/odvcencio/gotreesitter/pull/1997)).
+- Query text predicates now return what tree-sitter CLI 0.27.1 returns on
+  every route: an `#any-*` string predicate (`#any-eq?`, `#any-not-eq?`,
+  `#any-match?`, `#any-not-match?`) never rejects a match, and a text
+  predicate on a capture with zero nodes passes
+  ([#2009](https://github.com/odvcencio/gotreesitter/pull/2009)).
+- The faithful table builder always writes C's end-of-input lexer step
+  (`ADVANCE_MAP(0, ...)`); the `go` and `http` blobs are regenerated, so a
+  Go file truncated mid-selector (for example `var _ = fmt.P` at end of
+  input) now parses as C does instead of as an ERROR
+  ([#2008](https://github.com/odvcencio/gotreesitter/pull/2008)).
+- Queries now match the pinned C runtime above 65,535 steps (C's 16-bit
+  wrap included), keep at most 3 captures and 8 negated fields per step as
+  C does (extra ones are dropped), and a text predicate on a dropped
+  capture passes as in the CLI
+  ([#2010](https://github.com/odvcencio/gotreesitter/pull/2010)).
+- The faithful builder's size limits now admit every grammar the generator
+  builds (ada, nim); the census tool compares all 206 grammars (205 equal
+  to tree-sitter generate 0.27.1, wat rejected by both)
+  ([#2007](https://github.com/odvcencio/gotreesitter/pull/2007)).
+- Case-insensitive pattern flags are kept through grammar.json import and
+  export; Java number literals split at underscores as the pinned grammar
+  does ([#2004](https://github.com/odvcencio/gotreesitter/pull/2004)).
+- Go grammar accepts the Go 1.26 form `new(expression)`, such as
+  `new(42)` and `new(a.b.C)`, which used to produce an `ERROR` node. An
+  argument that can be read as a type or as an expression, such as
+  `new(T)`, `new(pkg.T)` and `new(*T)`, is still a type. The change
+  mirrors tree-sitter/tree-sitter-go#202, which upstream has not merged
+  yet ([#2097](https://github.com/odvcencio/gotreesitter/pull/2097)).
+- The Go grammar accepts an empty initializer in `if` and `switch` headers,
+  such as `if ; x {}` and `switch ; v.(type) {}`, which Go allows and the
+  pinned grammar rejected; the change mirrors the open upstream pull request
+  tree-sitter/tree-sitter-go#205. The Go blob and its certificate are
+  regenerated
+  ([#2066](https://github.com/odvcencio/gotreesitter/pull/2066)).
 
 ## [1.0.0-rc.3] - 2026-12-06
 

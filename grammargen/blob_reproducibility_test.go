@@ -44,10 +44,8 @@ var blobReproducibilityCases = []blobReproducibilityCase{
 		name:     "go",
 		blobPath: "../grammars/grammar_blobs/go.bin",
 		lrSplit:  false,
-		// The recipe is GoCoreGrammar: upstream's grammar text, built by
-		// internal/tablebuild (Grammar.TableBuilder), which has no LR split
-		// option. TestGoCoreBlobEqualsPinnedTables compares the same build
-		// with the pinned parser.c.
+		// GoCoreGrammar includes the local overlays. TestGoCoreBlobEqualsPinnedTables
+		// checks the unmodified upstream grammar against the pinned parser.c.
 	},
 	{
 		name:     "javascript",
@@ -62,6 +60,11 @@ var blobReproducibilityCases = []blobReproducibilityCase{
 	{
 		name:     "nickel",
 		blobPath: "../grammars/grammar_blobs/nickel.bin",
+		lrSplit:  false,
+	},
+	{
+		name:     "python",
+		blobPath: "../grammars/grammar_blobs/python.bin",
 		lrSplit:  false,
 	},
 	{
@@ -345,6 +348,8 @@ func builtinGrammarByName(name string) (func() *Grammar, bool) {
 		return GnGrammar, true
 	case "properties":
 		return PropertiesGrammar, true
+	case "python":
+		return PythonGrammar, true
 	case "requirements":
 		return RequirementsGrammar, true
 	case "squirrel":

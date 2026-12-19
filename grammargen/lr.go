@@ -39,6 +39,50 @@ func packLR0CoreEntry(prodIdx, dot int) lr0CoreEntry {
 	return lr0CoreEntry(uint32(prodIdx) | uint32(dot)<<24)
 }
 
+// maxPackedLR0ProdIdx is the largest production index the 24-bit packed
+// LR(0) core can hold, and maxPackedLR0ProductionCount is the largest
+// production count indexed from zero (indices 0..maxPackedLR0ProdIdx).
+const (
+	maxPackedLR0ProdIdx         = 0x00FFFFFF
+	maxPackedLR0ProductionCount = maxPackedLR0ProdIdx + 1 // 0x01000000
+)
+
+// checkLR0ProductionCountLimit reports an error when productionCount would
+// require a production index above the 24-bit packed LR(0) limit.
+func checkLR0ProductionCountLimit(grammarName string, productionCount int) error {
+	if productionCount > maxPackedLR0ProductionCount {
+		return fmt.Errorf(
+			"grammar %q: production count %d exceeds the packed LR(0) production limit of %d productions (max production index %d); "+
+				"split the grammar into smaller grammars",
+			grammarName, productionCount, maxPackedLR0ProductionCount, maxPackedLR0ProdIdx)
+	}
+	return nil
+}
+
+// validateLRRepresentationLimits rejects productions that LR table
+// construction or assembly cannot represent, before any builder runs.
+// C/parser.h:73-79 defines uint8_t child_count, so a production may have
+// at most 255 right-hand-side symbols. The 24-bit packed index above is a
+// Go generator implementation limit.
+func validateLRRepresentationLimits(ng *NormalizedGrammar) error {
+	if ng == nil {
+		return nil
+	}
+	if err := checkLR0ProductionCountLimit(ng.GrammarName, len(ng.Productions)); err != nil {
+		return err
+	}
+	for _, prod := range ng.Productions {
+		prodName := ""
+		if prod.LHS >= 0 && prod.LHS < len(ng.Symbols) {
+			prodName = ng.Symbols[prod.LHS].Name
+		}
+		if err := checkProductionChildCount(ng.GrammarName, prodName, len(prod.RHS)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ce lr0CoreEntry) prodIdx() uint32 {
 	return uint32(ce) & 0x00FFFFFF
 }
@@ -289,10 +333,6 @@ func (a *lrAction) ensureShiftContributors() {
 	}
 }
 
-func (a *lrAction) addShiftContributor(lhs, prec int, hasPrec bool, assoc Assoc) {
-	a.addShiftContributorWithNamed(lhs, prec, hasPrec, false, assoc)
-}
-
 func (a *lrAction) addShiftContributorWithNamed(lhs, prec int, hasPrec, precIsNamed bool, assoc Assoc) {
 	if a == nil || lhs <= 0 {
 		return
@@ -402,6 +442,9 @@ func buildLRTablesWithProvenance(ng *NormalizedGrammar) (*LRTables, *lrContext, 
 }
 
 func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackProvenance bool) (*LRTables, *lrContext, error) {
+	if err := validateLRRepresentationLimits(ng); err != nil {
+		return nil, nil, err
+	}
 	newCtx := func() *lrContext {
 		ctx := &lrContext{
 			bgCtx:           bgCtx,
@@ -674,12 +717,6 @@ func buildLRTablesInternal(bgCtx context.Context, ng *NormalizedGrammar, trackPr
 	// budget limit takes minutes. Route them directly to LALR.
 	if len(ng.Productions) > 5000 {
 		usePreciseExternalBuilder = false
-	}
-	if os.Getenv("GOT_LR_FORCE_EXTERNAL_LALR") == "1" {
-		usePreciseExternalBuilder = false
-	}
-	if os.Getenv("GOT_LR_FORCE_PRECISE_EXTERNAL") == "1" {
-		usePreciseExternalBuilder = len(ng.ExternalSymbols) > 0
 	}
 	if len(ng.Productions) > 400 && !usePreciseExternalBuilder {
 		itemSets = ctx.buildItemSetsLALR()
@@ -1204,6 +1241,9 @@ type conflictResolutionCache struct {
 	auxParents     [][]int
 	auxComputed    []bool
 	auxVisiting    []bool
+	// declaredConflictParents memoizes resolveDeclaredConflictParents for
+	// inline rules kept as wrappers.
+	declaredConflictParents map[int][]int
 
 	firstSets                    [][]uint64
 	repeatStartLookaheadSets     [][]uint64
@@ -2561,9 +2601,6 @@ func (ctx *lrContext) isAnnotationArgumentCarrierSet(set *lrItemSet) bool {
 }
 
 func (ctx *lrContext) annotationArgTagForTransition(sourceState int, closedSet *lrItemSet) uint32 {
-	if os.Getenv("GOT_LR_DISABLE_CONTEXT_TAGS") == "1" {
-		return 0
-	}
 	if len(ctx.ng.Productions) < 2000 || sourceState < 0 || sourceState >= len(ctx.itemSets) {
 		return 0
 	}
@@ -2735,9 +2772,6 @@ func (ctx *lrContext) stateHasRecursiveRepeatSource(set *lrItemSet, lhs int) boo
 }
 
 func (ctx *lrContext) repeatWrapperSourceTagForTransition(sourceState, sym int, closedSet *lrItemSet) uint32 {
-	if os.Getenv("GOT_LR_DISABLE_CONTEXT_TAGS") == "1" {
-		return 0
-	}
 	if len(ctx.ng.Productions) < 2000 || sourceState < 0 || sourceState >= len(ctx.itemSets) {
 		return 0
 	}
@@ -2790,9 +2824,6 @@ func (ctx *lrContext) stateEntersConditionalTypeRHS(state, sym int) bool {
 }
 
 func (ctx *lrContext) conditionalTypeContextTagForTransition(sourceState, sym int, closedSet *lrItemSet) uint32 {
-	if os.Getenv("GOT_LR_DISABLE_CONTEXT_TAGS") == "1" {
-		return 0
-	}
 	if len(ctx.ng.Productions) < 2000 || sourceState < 0 || sourceState >= len(ctx.itemSets) {
 		return 0
 	}
@@ -2838,9 +2869,6 @@ func (ctx *lrContext) entersTemplateAnnotationTypeContinuation(sourceState, sym 
 }
 
 func (ctx *lrContext) templateContextTagForTransition(sourceState, sym int, closedSet *lrItemSet) uint32 {
-	if os.Getenv("GOT_LR_DISABLE_CONTEXT_TAGS") == "1" {
-		return 0
-	}
 	if len(ctx.ng.Productions) < 2000 || sourceState < 0 || sourceState >= len(ctx.itemSets) {
 		return 0
 	}
@@ -2873,9 +2901,6 @@ func (ctx *lrContext) templateContextTagForTransition(sourceState, sym int, clos
 }
 
 func (ctx *lrContext) operatorLiteralMergeTag(set *lrItemSet) uint32 {
-	if os.Getenv("GOT_LR_DISABLE_CONTEXT_TAGS") == "1" {
-		return 0
-	}
 	if len(ctx.ng.Productions) < 2000 || ctx.operatorIdentSym < 0 || ctx.operatorStarSym < 0 || ctx.nonNullLiteralSym < 0 {
 		return 0
 	}
@@ -3024,7 +3049,6 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 	ctx.ensureProvenance()
 
 	tokenCount := ctx.tokenCount
-	disableStateMerging := os.Getenv("GOT_LR_DISABLE_STATE_MERGE") == "1"
 
 	// Hash tables for state lookup.
 	// fullMap: fullHash → chain of states with that hash (exact LR(1) match)
@@ -3050,11 +3074,6 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 	} else if len(ctx.ng.ExternalSymbols) > 0 {
 		exactPrefixStates = 1024
 	}
-	if v := os.Getenv("GOT_LR_EXACT_PREFIX_STATES"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			exactPrefixStates = n
-		}
-	}
 	preciseStateBudget := 0
 	if len(ctx.ng.ExternalSymbols) > 0 {
 		// Preserve the precise external path where it converges quickly, but
@@ -3069,7 +3088,7 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 		}
 	}
 	activateMergeMaps := func() {
-		if disableStateMerging || len(ctx.itemSets) < exactPrefixStates {
+		if len(ctx.itemSets) < exactPrefixStates {
 			return
 		}
 		// Intentionally do not backfill the canonical prefix into the merge maps.
@@ -3091,9 +3110,7 @@ func (ctx *lrContext) buildItemSets() []lrItemSet {
 			coreMap = make(map[uint64]*stateHashEntry)
 		}
 	}
-	if !disableStateMerging {
-		activateMergeMaps()
-	}
+	activateMergeMaps()
 	ctx.needCompletionLAHash = useExtendedMerging
 
 	// Initial item set: closure of [S' → .S, $end]
@@ -3894,9 +3911,6 @@ func resolveActionConflict(lookaheadSym int, actions []lrAction, ng *NormalizedG
 		}
 		if shouldKeepExpressionStructInitializerConflict(lookaheadSym, shifts, reduces, ng) {
 			return actions, nil
-		}
-		if preferred, ok := preferredClosureParametersReduce(shifts, reduces, ng); ok {
-			return preferred, nil
 		}
 
 		// Tree-sitter keeps S/R as GLR when the reduce LHS and a shift LHS
@@ -6269,22 +6283,6 @@ func firstSetIntersectsTargets(firstSet []uint64, targets map[int]bool) bool {
 	return false
 }
 
-func preferredClosureParametersReduce(shifts, reduces []lrAction, ng *NormalizedGrammar) ([]lrAction, bool) {
-	if ng == nil || len(shifts) == 0 || len(reduces) == 0 {
-		return nil, false
-	}
-	var preferred []lrAction
-	for _, reduce := range reduces {
-		if symbolNameMatches(reduce.lhsSym, ng, "closure_parameters") {
-			preferred = append(preferred, reduce)
-		}
-	}
-	if len(preferred) == 0 {
-		return nil, false
-	}
-	return preferred, true
-}
-
 func shouldKeepExpressionStructInitializerConflict(lookaheadSym int, shifts, reduces []lrAction, ng *NormalizedGrammar) bool {
 	if ng == nil || lookaheadSym < 0 || lookaheadSym >= len(ng.Symbols) || ng.Symbols[lookaheadSym].Name != "{" {
 		return false
@@ -8409,7 +8407,7 @@ func isConflictAuxSymbol(sym int, ng *NormalizedGrammar) bool {
 		return false
 	}
 	info := ng.Symbols[sym]
-	return info.GeneratedRepeatAux || strings.Contains(info.Name, "_token")
+	return info.GeneratedRepeatAux || info.GeneratedAux
 }
 
 func (cache *conflictResolutionCache) resolveAuxToParents(sym int, ng *NormalizedGrammar) []int {
@@ -8510,18 +8508,88 @@ func reduceLHSInAnyConflictGroup(reduces []lrAction, ng *NormalizedGrammar, cach
 	return result
 }
 
+// resolveDeclaredConflictParents is resolveAuxToParents for matching a
+// reduce/reduce conflict with the declared conflicts. It also maps an inline
+// rule that expandInlineRules kept as a wrapper (SymbolInfo.inlineWrapper) to
+// the rules that reference it: tree-sitter inlines that rule, so the
+// conflicting item carries the symbol of the rule it was inlined into
+// (item.rs ParseItem::substitute_production; build_parse_table.rs
+// handle_conflict). Tree-sitter
+// takes only the rules whose items are in the conflicting state; this takes
+// every rule of the grammar that references the wrapper.
+func resolveDeclaredConflictParents(sym int, ng *NormalizedGrammar, cache *conflictResolutionCache, visiting map[int]bool) []int {
+	if sym < 0 || sym >= len(ng.Symbols) || !ng.Symbols[sym].inlineWrapper || cache == nil || sym >= len(cache.rhsParents) {
+		return resolveAuxToParents(sym, ng, cache)
+	}
+	// Only a top-level call is memoized: a nested call returns nothing for a
+	// wrapper that this call already visited, so its result can be partial.
+	topLevel := visiting == nil
+	if topLevel {
+		if parents, ok := cache.declaredConflictParents[sym]; ok {
+			return parents
+		}
+		visiting = make(map[int]bool)
+	}
+	if visiting[sym] {
+		return nil
+	}
+	visiting[sym] = true
+	seen := make(map[int]bool)
+	var parents []int
+	for _, parentSym := range cache.rhsParents[sym] {
+		for _, p := range resolveDeclaredConflictParents(parentSym, ng, cache, visiting) {
+			if !seen[p] {
+				seen[p] = true
+				parents = append(parents, p)
+			}
+		}
+	}
+	if len(parents) == 0 {
+		if !topLevel {
+			// Every rule that uses sym was already visited in this call.
+			return nil
+		}
+		parents = []int{sym}
+	} else {
+		sort.Ints(parents)
+	}
+	if topLevel {
+		if cache.declaredConflictParents == nil {
+			cache.declaredConflictParents = make(map[int][]int)
+		}
+		cache.declaredConflictParents[sym] = parents
+	}
+	return parents
+}
+
 func allInDeclaredConflict(reduces []lrAction, ng *NormalizedGrammar, cache *conflictResolutionCache) bool {
 	if len(reduces) < 2 || cache == nil {
 		return false
 	}
+	// Tree-sitter keeps only the reductions of the highest precedence before
+	// it compares a conflict with the declared conflicts (build_parse_table.rs
+	// add_actions). Where a rule that uses a kept inline rule continues after
+	// it, tree-sitter has a shift instead of the kept rule's reduction, and
+	// handle_conflict settles a shift against reductions of equal precedence
+	// by their associativity before it compares the declared conflicts. So a
+	// kept inline rule stands for the rules that use it only when the
+	// reductions tie on precedence and none of the others has an
+	// associativity.
+	mapInlineWrappers := reducesTieOnStaticPrecedence(reduces, ng) &&
+		!otherReducesHaveAssociativity(reduces, ng)
 	for _, cgroup := range cache.groups {
 		allFound := true
 		for _, r := range reduces {
 			lhs := ng.Productions[r.prodIdx].LHS
-			// Resolve auxiliary symbols (repeat helpers, alias wrappers) to their
-			// parent symbols for conflict group matching, mirroring the logic in
-			// shiftReduceInConflictGroup.
-			parentLHSs := resolveAuxToParents(lhs, ng, cache)
+			// Resolve auxiliary symbols (repeat helpers, alias wrappers) and
+			// inline rules kept as wrappers to their parent symbols for
+			// conflict group matching.
+			var parentLHSs []int
+			if mapInlineWrappers {
+				parentLHSs = resolveDeclaredConflictParents(lhs, ng, cache, nil)
+			} else {
+				parentLHSs = resolveAuxToParents(lhs, ng, cache)
+			}
 			found := false
 			for _, parent := range parentLHSs {
 				for _, sym := range cgroup {
@@ -8540,6 +8608,29 @@ func allInDeclaredConflict(reduces []lrAction, ng *NormalizedGrammar, cache *con
 			}
 		}
 		if allFound {
+			return true
+		}
+	}
+	return false
+}
+
+// reducesTieOnStaticPrecedence reports whether every reduce has the static
+// precedence of the first one.
+func reducesTieOnStaticPrecedence(reduces []lrAction, ng *NormalizedGrammar) bool {
+	for _, r := range reduces[1:] {
+		if compareReduceStaticPrecedence(reduces[0], r, ng) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// otherReducesHaveAssociativity reports whether a reduce whose rule is not a
+// kept inline rule is left or right associative.
+func otherReducesHaveAssociativity(reduces []lrAction, ng *NormalizedGrammar) bool {
+	for _, r := range reduces {
+		prod := &ng.Productions[r.prodIdx]
+		if prod.Assoc != AssocNone && !ng.Symbols[prod.LHS].inlineWrapper {
 			return true
 		}
 	}

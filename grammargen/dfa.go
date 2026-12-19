@@ -40,8 +40,13 @@ func buildLexDFA(ctx context.Context, patterns []TerminalPattern, extraSymbols [
 	var allStates []gotreesitter.LexState
 	modeOffsets := make([]int, len(lexModes))
 
+	// Build every mode's DFA first so accept priorities can be ranked
+	// once, across all modes (see lexAcceptPriorityRanks), instead of
+	// once per mode.
+	modeDFAs := make([][]dfaState, 0, len(lexModes))
+	modeNulSymbols := make([][]gotreesitter.Symbol, 0, len(lexModes))
+
 	for mi, mode := range lexModes {
-		modeOffsets[mi] = len(allStates)
 		// Filter patterns to only those valid in this mode.
 		var modePatterns []TerminalPattern
 		var nulSymbols []gotreesitter.Symbol
@@ -119,14 +124,36 @@ func buildLexDFA(ctx context.Context, patterns []TerminalPattern, extraSymbols [
 		}
 		protectStringOperatorsFromLineComments(dfa, modePatterns)
 
+		modeDFAs = append(modeDFAs, dfa)
+		modeNulSymbols = append(modeNulSymbols, nulSymbols)
+	}
+
+	// One rank map for all modes: a token accepted in several modes must
+	// carry the same int16 accept priority in each of them, or
+	// minimizeLexStates below cannot merge its states across modes.
+	ranks, err := lexAcceptPriorityRanks(modeDFAs...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("convert lex DFA: %w", err)
+	}
+
+	for mi, mode := range lexModes {
+		modeOffsets[mi] = len(allStates)
+		nulSymbols := modeNulSymbols[mi]
 		// Convert to LexState format.
-		lexStates := convertDFAToLexStates(dfa, mode.skipWhitespace)
+		lexStates := convertDFAToLexStatesWithRanks(modeDFAs[mi], mode.skipWhitespace, ranks)
 		if mode.acceptEnd {
 			lexStates[0].EOF = len(lexStates)
 			lexStates = append(lexStates, gotreesitter.LexState{AcceptEOF: true, Default: -1, EOF: -1})
 		} else if len(nulSymbols) != 0 {
-			// A bare NUL arm sees lookahead zero at physical EOF as well
-			// as on a literal NUL byte. An explicit end arm takes priority.
+			// HEURISTIC. C reads lookahead 0 at the end of input, so a '\0'
+			// arm fires there only when render.rs add_lex_state puts it in an
+			// ADVANCE_MAP (8 or more leading single-character ranges);
+			// otherwise it renders "(!eof && lookahead == 00)" and the arm
+			// does not fire. This rule takes the arm in every mode without an
+			// end arm. Of the 70 lex states with a '\0' arm and no end arm in
+			// the pinned parsers of authzed, bitbake, brightscript, djot,
+			// earthfile, gitattributes, go and templ, 55 use ADVANCE_MAP and
+			// 15 use the guard. An explicit end arm takes priority.
 			for _, edge := range lexStates[0].Transitions {
 				if edge.Lo == 0 && slices.Contains(nulSymbols, lexStates[edge.NextState].AcceptToken) {
 					lexStates[0].EOF = edge.NextState
@@ -183,6 +210,16 @@ func isBareNUL(rule *Rule) bool {
 	return rule != nil && rule.Kind == RuleString && rule.Value == "\x00"
 }
 
+// hasBareNULTerminal reports whether any terminal is the bare NUL string.
+func hasBareNULTerminal(terminals []TerminalPattern) bool {
+	for _, t := range terminals {
+		if isBareNUL(t.Rule) {
+			return true
+		}
+	}
+	return false
+}
+
 // lexModeSpec describes what a lex mode should recognize.
 type lexModeSpec struct {
 	validSymbols     map[int]bool // terminal symbol IDs valid in this mode
@@ -227,6 +264,7 @@ func preferModePatterns(patterns []TerminalPattern, preferred map[int]bool) []Te
 	}
 	for _, pat := range patterns {
 		if !preferred[pat.SymbolID] {
+			pat.lexNotPreferred = true
 			out = append(out, pat)
 		}
 	}
@@ -799,10 +837,11 @@ func subsetConstruction(ctx context.Context, n *nfa, _ ...map[int]bool) ([]dfaSt
 		stateSets = append(stateSets, stored)
 
 		// Determine accept symbol (highest priority = lowest priority number).
-		// On same-priority ties in the same DFA state, prefer terminal
-		// extraction order. The runtime still performs longest-match across
-		// later DFA states with the same priority, so this only settles true
-		// same-length ambiguities.
+		// On same-priority ties in the same DFA state, prefer the lower
+		// tieOrder (lexTieOrder): preferred symbols first, then higher
+		// implicit precedence, then the tree-sitter token order. The runtime
+		// still performs longest-match across later DFA states with the same
+		// priority, so this only settles true same-length ambiguities.
 		accept := 0
 		bestPriority := int(^uint(0) >> 1) // max int
 		bestTieOrder := int(^uint(0) >> 1)
@@ -1112,7 +1151,92 @@ func sameIntSlice(a, b []int) bool {
 }
 
 // convertDFAToLexStates converts internal DFA states to gotreesitter LexState format.
+// It keeps the original signature for existing callers; production paths
+// use convertDFAToLexStatesWithRanks directly, and this wrapper and
+// convertDFAToLexStatesChecked now have only test callers.
 func convertDFAToLexStates(dfa []dfaState, addSkipTransitions bool) []gotreesitter.LexState {
+	states, err := convertDFAToLexStatesChecked(dfa, addSkipTransitions)
+	if err != nil {
+		panic(fmt.Sprintf("convertDFAToLexStates: %v", err))
+	}
+	return states
+}
+
+// lexAcceptPriorityRanks maps effective DFA accept priorities to int16
+// values, considering every DFA passed in together. buildLexDFA passes all
+// lex modes' DFAs so one shared map gives a given priority the same rank in
+// every mode; a single DFA may be passed on its own. Values that already
+// fit in int16 are preserved exactly: when every priority in every DFA
+// fits, the ranks are the identity and emitted priorities are unchanged.
+// Ranks are assigned only when at least one priority anywhere falls
+// outside int16 — in practice grammars with a token precedence of 33 or
+// more in magnitude (priority is -prec*1000, outside int16 once
+// |prec| >= 33). In that case distinct priorities (including skip
+// acceptances and the zero used by EOF/non-accepting states) are sorted and
+// assigned strictly increasing ranks anchored at zero, so ordering and
+// equality survive narrowing and zero keeps its meaning. An error is
+// returned when the ordering cannot be encoded that way.
+func lexAcceptPriorityRanks(dfas ...[]dfaState) (map[int]int16, error) {
+	seen := map[int]bool{0: true}
+	for _, dfa := range dfas {
+		for i := range dfa {
+			ds := &dfa[i]
+			if ds.accept > 0 && ds.acceptPriority < int(^uint(0)>>1) {
+				seen[ds.acceptPriority] = true
+			}
+		}
+	}
+	distinct := make([]int, 0, len(seen))
+	allFit := true
+	for v := range seen {
+		distinct = append(distinct, v)
+		if v > 32767 || v < -32768 {
+			allFit = false
+		}
+	}
+	sort.Ints(distinct)
+	ranks := make(map[int]int16, len(distinct))
+	if allFit {
+		for _, v := range distinct {
+			ranks[v] = int16(v)
+		}
+		return ranks, nil
+	}
+	if len(distinct) > 65536 {
+		return nil, fmt.Errorf("lex accept priorities cannot be encoded in int16: %d distinct priorities", len(distinct))
+	}
+	zeroIdx := 0
+	for i, v := range distinct {
+		if v == 0 {
+			zeroIdx = i
+			break
+		}
+	}
+	for i, v := range distinct {
+		rank := i - zeroIdx
+		if rank < -32768 || rank > 32767 {
+			return nil, fmt.Errorf("lex accept priorities cannot be encoded preserving zero ordering: %d distinct priorities", len(distinct))
+		}
+		ranks[v] = int16(rank)
+	}
+	return ranks, nil
+}
+
+// convertDFAToLexStatesChecked converts internal DFA states to gotreesitter
+// LexState format, reporting any accept-priority encoding error.
+func convertDFAToLexStatesChecked(dfa []dfaState, addSkipTransitions bool) ([]gotreesitter.LexState, error) {
+	ranks, err := lexAcceptPriorityRanks(dfa)
+	if err != nil {
+		return nil, err
+	}
+	return convertDFAToLexStatesWithRanks(dfa, addSkipTransitions, ranks), nil
+}
+
+// convertDFAToLexStatesWithRanks converts internal DFA states to
+// gotreesitter LexState format using an accept-priority rank map built by
+// lexAcceptPriorityRanks (possibly over several DFAs at once, so every
+// mode shares one map).
+func convertDFAToLexStatesWithRanks(dfa []dfaState, addSkipTransitions bool, ranks map[int]int16) []gotreesitter.LexState {
 	states := make([]gotreesitter.LexState, len(dfa))
 	totalTransitions := 0
 	for i := range dfa {
@@ -1129,14 +1253,7 @@ func convertDFAToLexStates(dfa []dfaState, addSkipTransitions bool) []gotreesitt
 		ds := &dfa[i]
 		prio := int16(0)
 		if ds.accept > 0 && ds.acceptPriority < int(^uint(0)>>1) {
-			// Clamp to int16 range.
-			if ds.acceptPriority > 32767 {
-				prio = 32767
-			} else if ds.acceptPriority < -32768 {
-				prio = -32768
-			} else {
-				prio = int16(ds.acceptPriority)
-			}
+			prio = ranks[ds.acceptPriority]
 		}
 		ls := gotreesitter.LexState{
 			AcceptToken:    gotreesitter.Symbol(ds.accept),
@@ -1313,7 +1430,7 @@ func pruneImmediateTransitions(dfa []dfaState, immediateSyms, preferredSyms map[
 				kept = append(kept, t)
 			} else if bestReachablePriority[t.nextState] < curPrio {
 				// Keep transition to non-immediate token with better priority.
-				// This preserves paths like '\' (character IMMTOKEN prio -500)
+				// This preserves paths like '\' (character IMMTOKEN prio 0)
 				// continuing to '\0' (escape_sequence TOKEN prio -1000).
 				kept = append(kept, t)
 			}

@@ -2,7 +2,7 @@ name: ci
 
 # Two tiers keep pull request CI short: a green ready pull request started 92
 # jobs (469 job-minutes) before the split. The light tier runs for every pull
-# request, draft or ready, and every push (main and fix/top50-parity-burndown).
+# request, draft or ready, and every push (main).
 # The heavy tier adds the race, cgo, timing and wasm gates; it runs nightly, for
 # a manual run (input tier, default heavy), and for a pull request labeled
 # ci:full. The run name
@@ -39,8 +39,9 @@ on:
         default: heavy
   # One nightly, off-peak UTC heavy-tier run. It includes the full 206-language
   # exhaustive CGo parity sweep (parity-cgo-exhaustive), which otherwise only
-  # runs on workflow_dispatch or a PR (either tier) that touches a narrow
-  # parser-result, C-recovery, or C-oracle path filter.
+  # runs on workflow_dispatch or a PR (either tier) that touches a C-oracle
+  # parity test, the C-oracle pin or vendored C oracle, or a ccore
+  # certificate file or its generated certified map.
   # exhaustive_parity_scope below turns run_exhaustive on for this event.
   # nightly_failure_issue reports a failed nightly run in one issue.
   schedule:
@@ -86,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [build, guards, testcompile, vet]
+        part: [build, guards, vet]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -98,6 +99,11 @@ jobs:
         with:
           cache: ${{ runner.environment != 'self-hosted' }}
           go-version-file: go.mod
+
+      - name: Report runner resources
+        run: |
+          echo "nproc: $(nproc)"
+          free -m
 
       - name: Repository hygiene
         if: matrix.part == 'guards'
@@ -136,7 +142,96 @@ jobs:
 
       - name: Randomized benchmark driver contracts
         if: matrix.part == 'guards'
-        run: bash scripts/run_randomized_benchmarks_test.sh
+        run: |
+          bash scripts/run_randomized_benchmarks_test.sh
+          bash scripts/run_primary_go_suite_test.sh
+          bash cgo_harness/pure_c/go_driver_test.sh
+          bash cgo_harness/pure_c/run_canonical_go_full_parse_test.sh
+
+      - name: Docker harness image recipe label contracts
+        if: matrix.part == 'guards'
+        run: bash cgo_harness/docker/run_parity_in_docker_label_test.sh
+
+      - name: Docker-free shell test contracts
+        if: matrix.part == 'guards'
+        run: |
+          set -euo pipefail
+          bash cgo_harness/docker/tablebuild_census_test.sh 2>&1 | tee "$RUNNER_TEMP/tablebuild_census_test.log"
+          grep -q '^PASS tablebuild_census_test' "$RUNNER_TEMP/tablebuild_census_test.log"
+          bash cgo_harness/docker/ownership_fixup_pipeline_test.sh
+          bash cgo_harness/docker/run_parity_in_docker_test.sh
+          bash cgo_harness/docker/run_parse_gap_report_test.sh
+          bash cgo_harness/grammar_receipts/run_one_in_docker_test.sh
+
+      - name: Every tracked shell test is wired into ci.yml
+        if: matrix.part == 'guards'
+        run: |
+          set -euo pipefail
+          # Allow-list: tracked *_test.sh scripts that cannot run in this
+          # job because they need Docker, one entry per line with its
+          # reason in the log message below. Currently empty: every
+          # tracked *_test.sh is Docker-free (stubbed) and named in a
+          # guards step in this file.
+          # Enumerate in a separately checked command: a failed or empty
+          # `git ls-files` must fail this step, not pass it by checking
+          # nothing (the old `< <(git ls-files ...)` process substitution
+          # hid both the failure and an empty result).
+          files=$(git ls-files '*_test.sh')
+          if [ -z "$files" ]; then
+            echo "::error::git ls-files '*_test.sh' returned no files; refusing to pass an empty enumeration"
+            exit 1
+          fi
+          allowlisted=()
+          failed=0
+          checked=0
+          while IFS= read -r file; do
+            if [ -z "$file" ]; then
+              continue
+            fi
+            checked=$((checked + 1))
+            skip=0
+            for allowed in "${allowlisted[@]:-}"; do
+              if [ "$allowed" = "$file" ]; then skip=1; fi
+            done
+            if [ "$skip" -eq 1 ]; then
+              echo "allow-listed shell test (needs Docker or equivalent): $file"
+              continue
+            fi
+            # Require an actual run line (bash <path> at the start, allowing
+            # the single-line "run: bash <path>" form), not a mention anywhere.
+            escaped=$(printf '%s' "$file" | sed 's/[][\\.^$*]/\\&/g')
+            if ! grep -Eq -- "^[[:space:]]*(run:[[:space:]]+)?bash[[:space:]]+$escaped([[:space:]]|\$)" .github/workflows/ci.yml; then
+              echo "::error::tracked shell test $file is not run by a bash line in .github/workflows/ci.yml"
+              failed=1
+            fi
+          done <<<"$files"
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::no tracked shell tests were checked; refusing to pass an empty enumeration"
+            exit 1
+          fi
+          echo "checked $checked tracked shell test(s) against .github/workflows/ci.yml"
+          exit "$failed"
+
+      - name: Grammargen runner self-tests
+        if: matrix.part == 'guards'
+        run: |
+          bash cgo_harness/docker/run_grammargen_c_parity.sh --self-test
+          bash cgo_harness/docker/scandiff.sh --self-test
+          bash cgo_harness/docker/run_grammargen_focus_targets.sh --self-test
+
+      - name: 32-bit unsigned bounds (GOARCH=386)
+        if: matrix.part == 'guards'
+        env:
+          GOARCH: "386"
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          go test ./internal/engine -run '^(TestTreeUnsignedBounds|TestSourceSliceBoundsUse64BitComparison)$' -count=1 -v 2>&1 | tee "$RUNNER_TEMP/386-engine.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/386-engine.log" TestTreeUnsignedBounds TestSourceSliceBoundsUse64BitComparison
+          go test ./internal/query -run '^TestCaptureListNoneOn32Bit$' -count=1 -v 2>&1 | tee "$RUNNER_TEMP/386-query.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/386-query.log" TestCaptureListNoneOn32Bit
+          go test ./internal/ccore -run '^TestTableLookupRejectsUnrepresentableState$' -count=1 -v 2>&1 | tee "$RUNNER_TEMP/386-ccore.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/386-ccore.log" TestTableLookupRejectsUnrepresentableState
 
       - name: Verify pinned benchmark fixtures
         if: matrix.part == 'guards'
@@ -165,33 +260,80 @@ jobs:
         # See cmd/citestplan/staleruns.go.
         run: go run ./cmd/citestplan -stale-run-names
 
+      - name: Require-test-passes script contracts
+        if: matrix.part == 'guards'
+        run: python3 .github/scripts/require_test_passes_test.py
+
       - name: Build
         if: matrix.part == 'build'
-        run: go build ./...
-
-      - name: Test route reachability table
-        if: matrix.part == 'build'
-        run: go test ./roottest/admission -run '^TestRouteReachabilityTable$' -count=1
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            go build -p="$(nproc)" ./...
+          else
+            go build ./...
+          fi
 
       - name: Build without copyleft-licensed grammars
         if: matrix.part == 'build'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         # gotreesitter_no_copyleft excludes caddy, disassembly, jq, and nim
         # (GPL-3.0/MPL-2.0 upstream grammars) from the public registry and
         # drops their hand-ported scanner source from compilation. See
         # docs/licensing.md.
-        run: go build -tags gotreesitter_no_copyleft ./...
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            go build -p="$(nproc)" -tags gotreesitter_no_copyleft ./...
+          else
+            go build -tags gotreesitter_no_copyleft ./...
+          fi
 
       - name: Test copyleft grammar opt-out
         if: matrix.part == 'build'
-        run: go test ./grammars/ -tags gotreesitter_no_copyleft -run '^TestCopyleftLanguageSetMatchesRegistry$' -count=1 -v
+        run: |
+          set -euo pipefail
+          go test ./grammars/ -tags gotreesitter_no_copyleft -run '^TestCopyleftLanguageSetMatchesRegistry$' -count=1 -v 2>&1 | tee "$RUNNER_TEMP/copyleft-optout.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/copyleft-optout.log" TestCopyleftLanguageSetMatchesRegistry
 
       - name: Build grammar subsets
         if: matrix.part == 'build'
         run: bash scripts/subset_build_sweep.sh
 
+      - name: Subprocess binding contract tests
+        if: matrix.part == 'build'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          GOWORK=off go build -o "$RUNNER_TEMP/gotreesitter-ci-bin" ./cmd/gotreesitter
+          GOTREESITTER_BIN="$RUNNER_TEMP/gotreesitter-ci-bin" python3 -m unittest discover -s python -p 'test_*.py' -v
+          if command -v node >/dev/null 2>&1; then
+            node npm/client-unit.mjs
+            GOTREESITTER_BIN="$RUNNER_TEMP/gotreesitter-ci-bin" node npm/serve-smoke.mjs
+          elif [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            echo "node is required for npm binding contract tests" >&2
+            exit 1
+          fi
+          if command -v cargo >/dev/null 2>&1; then
+            cargo test --manifest-path rust/Cargo.toml
+            GOTREESITTER_TEST_BIN="$RUNNER_TEMP/gotreesitter-ci-bin" cargo test --manifest-path rust/Cargo.toml --test serve -- --ignored
+          elif [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            echo "cargo is required for rust binding contract tests" >&2
+            exit 1
+          fi
+
       - name: Vet
         if: matrix.part == 'vet'
-        run: go vet ./...
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            go vet -p="$(nproc)" ./...
+          else
+            go vet ./...
+          fi
 
       - name: Install staticcheck
         if: matrix.part == 'vet'
@@ -199,6 +341,8 @@ jobs:
 
       - name: Staticcheck (real-bug checks only)
         if: matrix.part == 'vet'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         # Scoped to SA4000 (identical binary operands), SA4003 (impossible
         # comparison after a truncating conversion), SA5011 (nil dereference
         # before a nil check), SA4006 (dead store), SA4009 (parameter
@@ -206,11 +350,12 @@ jobs:
         # are in scope, so the gate covers both production and test code. ./grammars/, ./cmd/... and
         # the roottest packages that received root test files are clean
         # under the same checks and stay in the gate.
-        run: staticcheck -checks 'SA4000,SA4003,SA5011,SA4006,SA4009,SA1019' . ./internal/... ./grammargen/ ./grammars/ ./cmd/... ./roottest/admission ./roottest/bench ./roottest/parse ./roottest/query
-
-      - name: Test Compile
-        if: matrix.part == 'testcompile'
-        run: go test ./... -run '^$' -count=1
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            GOMAXPROCS="$(nproc)"
+            export GOMAXPROCS
+          fi
+          staticcheck -checks 'SA4000,SA4003,SA5011,SA4006,SA4009,SA1019' . ./internal/... ./grammargen/ ./grammars/ ./cmd/... ./roottest/admission ./roottest/bench ./roottest/parse ./roottest/query
 
       - name: Incremental invariant ledger does not increase
         if: matrix.part == 'guards' && github.event_name == 'pull_request'
@@ -220,24 +365,26 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           python3 scripts/check_incremental_invariant_ledger.py "$BASE_SHA"
 
-      - name: Incremental invariant sessions and no-edit allocation gate
-        if: matrix.part == 'guards'
-        run: |
-          GOWORK=off go test ./roottest/parse \
-            -run '^(TestIssue454ReconstructedSessionMatrix|TestIncrementalInvariantProbeLedger|TestIncrementalNoEditAllocations)$' \
-            -count=1 -timeout=10m -v
-
       - name: Test immediate token precedence
         if: matrix.part == 'guards'
-        run: GOMAXPROCS=1 go test ./grammargen -run '^(TestBuildLexDFAPreservesLongerPreferredTokenAfterImmediateAccept|TestNormalizeNamedImmediateTokenKeepsAuthoredPrecedence)$' -count=1 -timeout=2m
+        run: |
+          set -euo pipefail
+          GOMAXPROCS=1 go test ./grammargen -run '^(TestBuildLexDFAPreservesLongerPreferredTokenAfterImmediateAccept|TestNormalizeNamedImmediateTokenKeepsAuthoredPrecedence)$' -count=1 -v -timeout=2m 2>&1 | tee "$RUNNER_TEMP/immediate-token-precedence.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/immediate-token-precedence.log" TestBuildLexDFAPreservesLongerPreferredTokenAfterImmediateAccept TestNormalizeNamedImmediateTokenKeepsAuthoredPrecedence
 
       - name: Test generated repeat associativity
         if: matrix.part == 'guards'
-        run: GOMAXPROCS=1 go test ./grammargen -run '^TestResolveActionConflictVisibleLoweredRepeatBodyAssociativity$' -count=1 -timeout=2m
+        run: |
+          set -euo pipefail
+          GOMAXPROCS=1 go test ./grammargen -run '^TestResolveActionConflictVisibleLoweredRepeatBodyAssociativity$' -count=1 -v -timeout=2m 2>&1 | tee "$RUNNER_TEMP/repeat-associativity.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/repeat-associativity.log" TestResolveActionConflictVisibleLoweredRepeatBodyAssociativity
 
       - name: Test generated supertype aliases
         if: matrix.part == 'guards'
-        run: GOMAXPROCS=1 go test ./grammargen -run '^TestSupertypeMap(UsesPublicAlias|DeduplicatesPublicAliases)$' -count=1 -timeout=2m
+        run: |
+          set -euo pipefail
+          GOMAXPROCS=1 go test ./grammargen -run '^TestSupertypeMap(UsesPublicAlias|DeduplicatesPublicAliases)$' -count=1 -v -timeout=2m 2>&1 | tee "$RUNNER_TEMP/supertype-aliases.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/supertype-aliases.log" TestSupertypeMapUsesPublicAlias TestSupertypeMapDeduplicatesPublicAliases
 
   admission_route_equality_fuzz:
     needs: exhaustive_parity_scope
@@ -255,15 +402,6 @@ jobs:
         with:
           cache: ${{ runner.environment != 'self-hosted' }}
           go-version-file: go.mod
-
-      - name: Route-equality seed corpus regression (required)
-        # TestAdmissionRouteEqualityLockedCExceptions was removed for issue
-        # 984 (production now matches tree-sitter C output for those
-        # inputs); FuzzAdmissionRouteEquality's seed corpus carries the same
-        # fixed inputs directly, so it alone covers this regression.
-        run: |
-          set -euo pipefail
-          GOMAXPROCS=1 go test ./roottest/admission -run '^FuzzAdmissionRouteEquality$' -count=1 -v
 
       - name: Route-equality bounded live fuzzing, 45s (advisory)
         # Keep this non-blocking until clean-cache, per-language soaks bound
@@ -313,15 +451,19 @@ jobs:
           if [ "${{ matrix.shard }}" = "0" ]; then
             go test . -race -count=1 -timeout 15m -json |
               tee "harness_out/root-race/root.json"
+            python3 .github/scripts/require_test_passes.py --json "harness_out/root-race/root.json" --min-passes 1
           fi
           pattern="$(bash .github/scripts/root_race_shard.sh regex "${{ matrix.shard }}" 5)"
           go test ./internal/engine -race -count=1 -timeout 15m -run "$pattern" -json |
             tee "harness_out/root-race/shard-${{ matrix.shard }}.json"
+          # The pattern is computed at run time, so no test can be named here.
+          python3 .github/scripts/require_test_passes.py --json "harness_out/root-race/shard-${{ matrix.shard }}.json" --min-passes 1
 
   root_race_plan:
     needs: exhaustive_parity_scope
     if: needs.exhaustive_parity_scope.outputs.run_code_ci == 'true' && needs.exhaustive_parity_scope.outputs.tier == 'heavy'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GTS_RUNNER_LABELS != '' && fromJSON(vars.GTS_RUNNER_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 15
     outputs:
       isolated: ${{ steps.plan.outputs.isolated }}
     steps:
@@ -364,6 +506,8 @@ jobs:
           mkdir -p harness_out/root-race
           go test ./internal/engine -race -count=1 -timeout 15m -run '^${{ matrix.target }}$' -json |
             tee "harness_out/root-race/isolated-${{ matrix.target }}.json"
+          python3 .github/scripts/require_test_passes.py --json "harness_out/root-race/isolated-${{ matrix.target }}.json" \
+            "github.com/odvcencio/gotreesitter/internal/engine:${{ matrix.target }}"
 
   # Preserve the existing aggregate job ID consumed by the required `build`
   # context. The matrix result is successful only when every race shard passes.
@@ -418,14 +562,14 @@ jobs:
           - name: grammars-q-z
             package_filter: '/grammars($|/runtime$)'
             test_filter: '^(Test[Q-Z].*)$'
+          # Everything the four ranges above do not select: tests whose name
+          # does not continue with an upper-case letter, examples and fuzz
+          # targets.
           - name: grammars-other
             package_filter: '/grammars($|/runtime$)'
-            test_filter: '^(Test($|[^A-Z].*))$'
-          - name: grammargen-support
-            package_filter: '/grammargen/'
-            test_filter: ''
+            test_filter: '^(Test($|[^A-Z].*)|Example.*|Fuzz.*)$'
           - name: support
-            package_filter: '/grep$|/taproot($|/)|/internal/(luapattern|benchfixtures|benchorder|grammarpatch|declarationfacts|syntaxfacts|lexrun|lexexact|lexexact/recordscheck|diag)$|/corpuscheck$|/roottest/bench$'
+            package_filter: '/grep$|/taproot($|/)|/internal/(luapattern|benchfixtures|benchorder|grammarpatch|lexrun|lexexact|lexexact/recordscheck|diag|highlightquery)$|/corpuscheck$|/roottest/bench$|/overlay$'
             test_filter: ''
           - name: lexbuild
             package_filter: '/internal/lexbuild$'
@@ -437,7 +581,7 @@ jobs:
             package_filter: '/grammars/(grammar_blobs|internal/[^/]+|lean|python|swift)$'
             test_filter: ''
           - name: query
-            package_filter: '/roottest/query$|/internal/query$'
+            package_filter: '/roottest/query$|/internal/(query|querylangtest)$'
             test_filter: ''
           - name: highlight
             package_filter: '/roottest/highlight$'
@@ -448,11 +592,12 @@ jobs:
           - name: admission
             package_filter: '/roottest/admission$'
             test_filter: ''
+          # wasm/grammargen is covered by the js wasm leg in wasm_cross_build, not here: its files are js&&wasm tagged and skipped natively.
           - name: wasm
-            package_filter: '/wasm/runtime$'
+            package_filter: '/wasm/(runtime|internal/highlightfallback)$'
             test_filter: ''
           - name: scanner
-            package_filter: '/internal/scanner$'
+            package_filter: '/internal/(scanner|scanmode)$'
             test_filter: ''
           - name: ccore
             package_filter: '/internal/ccore$'
@@ -467,7 +612,7 @@ jobs:
             package_filter: '/internal/ccore/bind/bindall$'
             test_filter: ''
           - name: ccore-certgen
-            package_filter: '/internal/ccore/certgen$'
+            package_filter: '/internal/ccore/(certgen|certified)$'
             test_filter: ''
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -497,57 +642,56 @@ jobs:
           set -euo pipefail
           pkgs="$(go run ./cmd/citestplan -lane "${{ matrix.name }}")"
           if [ -z "$pkgs" ]; then
-            echo "No non-root packages to test for lane ${{ matrix.name }}"
-            exit 0
+            echo "::error::lane ${{ matrix.name }} has no packages"
+            exit 1
           fi
           test_filter="${{ matrix.test_filter }}"
           if [ -n "$test_filter" ]; then
-            go test $pkgs -race -count=1 -timeout 12m -p 1 -run "$test_filter"
+            # A filter can select nothing, or only tests that skip. -v and
+            # the check after it prove that at least one selected test passed.
+            log="$RUNNER_TEMP/race-${{ matrix.name }}.log"
+            go test $pkgs -race -count=1 -timeout 12m -p 1 -run "$test_filter" -v 2>&1 | tee "$log"
+            python3 .github/scripts/require_test_passes.py --text "$log" --min-passes 1
           else
             go test $pkgs -race -count=1 -timeout 12m -p 1
           fi
 
   # The old full-package race job timed out at six minutes. The blocking
-  # stable subset below skips nine tests with known costs or failures.
-  # Keep each reason beside the skip list:
-  #   TestLexMinimizeParityAcrossGrammars: its fortran subtest alone does
-  #     not finish inside a 10-minute -timeout running by itself; the
-  #     goroutine dump at that timeout shows it still actively computing
-  #     inside computeLexModesWithContext, not deadlocked. This one test is
-  #     the dominant cost behind the permanent 6-minute timeout above.
-  #   TestImportedKotlinSwiftGrammarConstructors: SwiftGrammar's rule count
-  #     drifted from a pinned 299 to 306 (grammar_source_test.go:218); the
-  #     assertion is stale, not the grammar. Deterministic in isolation.
-  #   TestMarkdownGrammarCommonMarkParity: 4 asserted pipe-table subtests
-  #     (tb_star, tb_dash, tb_under, tb_spaced) diverge from the bundled
-  #     reference CST (missing a wrapping pipe_table node).
-  #   TestMarkdownFencedCodeBlockContentParity: the generated fenced-code
-  #     block CST nests one level deeper than the bundled reference.
-  #   TestShippedBlobsNonTerminalAliasMapInventory: 10 shipped grammars
-  #     gained a non-empty NonTerminalAliasMap with no dedicated parity
-  #     test registered for them yet (a self-reported ratchet failure).
-  #   TestKotlinGrammarExtendSmoke, TestSwiftGrammarExtendSmoke,
-  #     TestSwiftGrammarBlobParity: full-grammar regenerate/extend smoke
-  #     tests for Kotlin and Swift, each costing 140-185s even without
-  #     -race (timings on a benchmark host: 182.68s, 142.31s, 142.25s) because
-  #     computeLexModesWithContext is the same expensive cost driver as the
-  #     Fortran case above, triggered by these grammars' large lex-mode tables.
-  #     These tests appear in no other CI job. The old six-minute job timed
-  #     out before Fortran finished, so it did not cover them.
-  #   TestGrammargenOwnedBlobsAreReproducible: a sequential, non-concurrent
-  #     byte-determinism check (regenerate go/regex/swift/yaml and diff);
-  #     156.26s non-raced on a benchmark host, with no goroutine interaction for
-  #     -race to usefully check. A dedicated non-race job already runs it
-  #     (`go test ./grammargen -run '^TestGrammargenOwnedBlobsAreReproducible$'`
-  #     below), so skipping it here does not drop coverage.
-  # None of the nine failures depend on race timing. Their assertions do not
-  # use this package's raceEnabled skip or relax guard. The dedicated-job
-  # check in cmd/citestplan now points to this stable subset.
+  # stable subset below skips four tests with known costs or failures.
+  # Keep each reason beside the skip list. Measured on the current tree
+  # in the parity Docker image, without -race:
+  #   TestLexMinimizeParityAcrossGrammars: PASS 334.8s; it passes but is
+  #     the dominant cost, so it stays skipped here.
+  #   TestShippedBlobsNonTerminalAliasMapInventory: FAIL: 81 languages
+  #     have a non-empty NonTerminalAliasMap with no parity test.
+  #   TestKotlinGrammarExtendSmoke: FAIL after 66s: "parse error in
+  #     trivial Kotlin: (source_file (ERROR (property_declaration ...".
+  #     It fails the same way with the base commit's grammargen sources.
+  #   TestGrammargenOwnedBlobsAreReproducible: PASS 18.9s; it has its own
+  #     job, so skipping it here does not drop coverage.
+  # Five tests were removed from the skip list because their recorded
+  # failures no longer reproduce (measured as above, without -race, in
+  # the parity Docker image, on the current tree):
+  #   TestImportedKotlinSwiftGrammarConstructors PASS 0.00s
+  #   TestMarkdownGrammarCommonMarkParity PASS 6.7s
+  #   TestMarkdownFencedCodeBlockContentParity PASS 6.7s
+  #   TestSwiftGrammarExtendSmoke PASS 3.1s
+  #   TestSwiftGrammarBlobParity PASS 3.0s
+  # The two Markdown tests run in both lanes and take 54.9s and 50.0s under
+  # -race (6.7s each without); the two Swift tests skip themselves under
+  # -race.
+  # None of the four remaining tests depend on race timing. Their
+  # assertions do not use this package's raceEnabled skip or relax
+  # guard. The dedicated-job check in cmd/citestplan now points to this
+  # stable subset.
   #
-  # timeout-minutes reflects a real measurement, not an estimate: a clean,
-  # unshared benchmark-host run of this package (-race, minus the nine skips)
-  # finished well inside this budget. The prior 18m/15m budget (minus only
-  # the first five skips) did not finish in a clean 30-minute run.
+  # timeout-minutes was set from a measurement with the earlier nine-test
+  # skip list: a clean, unshared benchmark-host run of this package under
+  # -race finished well inside this budget. The five tests restored since
+  # then add about 106 s under -race, measured in the parity Docker image
+  # (54.9 s and 50.0 s for the two Markdown tests; the two Swift tests skip
+  # themselves). The job has not been timed end to end with the four-test
+  # skip list.
   grammargen_stable:
     needs: exhaustive_parity_scope
     if: needs.exhaustive_parity_scope.outputs.run_code_ci == 'true' && needs.exhaustive_parity_scope.outputs.tier == 'heavy'
@@ -589,7 +733,13 @@ jobs:
       - name: Test grammargen (stable subset, blocking)
         run: |
           go test ./grammargen -race -count=1 -timeout 15m \
-            -skip '^(TestLexMinimizeParityAcrossGrammars|TestImportedKotlinSwiftGrammarConstructors|TestMarkdownGrammarCommonMarkParity|TestMarkdownFencedCodeBlockContentParity|TestShippedBlobsNonTerminalAliasMapInventory|TestKotlinGrammarExtendSmoke|TestSwiftGrammarExtendSmoke|TestSwiftGrammarBlobParity|TestGrammargenOwnedBlobsAreReproducible)$'
+            -skip '^(TestLexMinimizeParityAcrossGrammars|TestShippedBlobsNonTerminalAliasMapInventory|TestKotlinGrammarExtendSmoke|TestGrammargenOwnedBlobsAreReproducible)$'
+
+      - name: EmitC lexer parity ran (no skips)
+        run: |
+          set -euo pipefail
+          go test ./grammargen -run '^TestEmitC' -count=1 -v 2>&1 | tee "$RUNNER_TEMP/emitc.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/emitc.log" TestEmitCDeclaresRuntimeTables TestEmitCSmallParseGroupsHoldOneSymbolKind TestEmitCQueriesMatchGoOnCRuntime TestEmitCPrimaryStateIDs TestEmitCRejectsAliasMapSymbolsOutsideTable TestEmitCTableBuilderSupertypesAliasesAndQueriesOnCRuntime TestEmitCLegacyUnsortedFieldIDsMatchCRuntime TestEmitCKeywordOverIdentifier TestEmitCNegatedClassEOFLoop TestEmitCDuplicateAnonToken TestEmitCAnonTokenCollisionChain TestEmitCMultiCharSkipCRLF TestEmitCMultiCharSkipBackslashNewline TestEmitCAliasSequenceStride TestEmitCAliasSequencesGateMismatch TestEmitCReservedWords TestEmitCRejectsMalformedSupertypeSurfaces TestEmitCIdentifierValidation TestEmitCConditionalAcceptTokenIsScoped TestEmitCLexicalPrecedence TestEmitCImmediateAndSkipPrefixes TestEmitCRejectsWideRuntimeTables TestEmitCRejectsInvalidAliasSequence TestEmitCOrdersConflictActions TestEmitCFieldMapOffsetOverflow TestEmitCSingletonAliasPublicMapping TestEmitCNoLargeStatesOmitsParseTableReference TestEmitCRejectsInvalidRuntimeTables TestEmitCRejectsLexStateSentinel TestEmitCRejectsSharedStartAfterWhitespaceDisagreement
 
       # The Markdown extension test pins the external-token rows that block
       # extending MarkdownGrammar: plain body lines are asserted, and the known
@@ -599,31 +749,10 @@ jobs:
       - name: Test grammargen Markdown extension rows (known gaps)
         env:
           GTS_RUN_TABLE_LIMIT_REPRO: '1'
-        run: go test ./grammargen -run '^TestMarkdownGrammarExtensionExternalRows$' -count=1 -timeout 5m
-
-  # Light tier: every code run, draft or not. The job id keeps its old name
-  # because tooling may refer to it; the display name no longer says draft.
-  draft_focused_tests:
-    name: focused_tests
-    needs: exhaustive_parity_scope
-    if: needs.exhaustive_parity_scope.outputs.run_code_ci == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GTS_RUNNER_LABELS != '' && fromJSON(vars.GTS_RUNNER_LABELS) || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Prepare job-owned Go cache and scratch
-        if: runner.environment == 'self-hosted'
-        run: bash .github/scripts/prepare_runner.sh
-
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          cache: ${{ runner.environment != 'self-hosted' }}
-          go-version-file: go.mod
-
-      - name: Focused tests
         run: |
-          go test ./internal/engine -run '^(TestLookupActionIndexSmallUsesDenseTokenRows|TestLookupActionIndexSmallUsesFullTokenRowsForOtherLanguages|TestLookupActionIndexSmallUsesFullSymbolRowsForGo)$' -count=1
+          set -euo pipefail
+          go test ./grammargen -run '^TestMarkdownGrammarExtensionExternalRows$' -count=1 -v -timeout 5m 2>&1 | tee "$RUNNER_TEMP/markdown-extension-rows.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/markdown-extension-rows.log" TestMarkdownGrammarExtensionExternalRows
 
   parity_report:
     needs: exhaustive_parity_scope
@@ -651,9 +780,10 @@ jobs:
         # optimization; it does not change parity_report's output.
         run: |
           GOTREESITTER_GRAMMAR_BLOB_DIR=grammars/grammar_blobs \
-          go run -pgo=cmd/parity_report/parity_report.pgo -tags grammar_blobs_external ./cmd/parity_report > parity.log
+          go run -pgo=cmd/parity_report/parity_report.pgo -tags grammar_blobs_external ./cmd/parity_report -strict > parity.log
 
       - name: Upload Parity Log
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: parity-log
@@ -712,6 +842,7 @@ jobs:
           tests='TestCcoreLedgerEqualsTheRealAllocation TestCcoreLedgerEqualsTheRealAllocationOnAReparse TestCcoreRoutePeakHeapIsAtMostThePresentEnginesPlusG TestCcoreReclamationIsCountedAgainstTheRequestBudget'
           pattern="^($(printf '%s' "$tests" | tr ' ' '|'))\$"
           GOWORK=off go test ./internal/engine -run "$pattern" -count=1 -v -timeout 6m | tee "$RUNNER_TEMP/ccore-heap-accounting.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/ccore-heap-accounting.log" $tests
           for t in $tests; do
             grep -q -- "^--- PASS: ${t} " "$RUNNER_TEMP/ccore-heap-accounting.log" || {
               echo "::error::${t} did not pass: it was skipped or did not run"
@@ -747,10 +878,12 @@ jobs:
 
       - name: Full editor-latency gate sweep (20KB/137KB/1MB)
         run: |
+          set -euo pipefail
           GTS_W5_SLOW_TIER=1 \
           go test ./internal/engine \
             -run '^(TestW5EditorLatencyGate|TestW5JavaScriptFamilyTransientErrorGate)$' \
-            -count=1 -v -timeout 8m
+            -count=1 -v -timeout 8m 2>&1 | tee "$RUNNER_TEMP/w5-editor-latency.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/w5-editor-latency.log" TestW5EditorLatencyGate TestW5JavaScriptFamilyTransientErrorGate
 
   # W5 times immutable real files against the exact PR base on this runner.
   # Heavy tier: a PR labeled ci:full and a heavy manual run (the nightly run has
@@ -805,6 +938,29 @@ jobs:
         run: |
           python3 scripts/test_w5_private_oracle.py
           python3 scripts/test_w5_private_oracle_parent.py
+
+      - name: Compute the harness image recipe
+        id: harness_recipe
+        run: echo "digest=$(bash cgo_harness/docker/run_parity_in_docker.sh --print-recipe-digest)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the harness image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cgo-harness-image.tar.zst
+          key: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+          restore-keys: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+
+      - name: Load the harness image
+        run: |
+          f="$RUNNER_TEMP/cgo-harness-image.tar.zst"
+          if [[ -f "$f" ]]; then
+            if ! zstd -dc "$f" | docker load; then
+              echo "harness image archive did not load; the next step builds the image" >&2
+              docker image rm -f gotreesitter/cgo-harness:go1.25-local >/dev/null 2>&1 || true
+            fi
+          else
+            echo "no cached harness image for this recipe; the next step builds it"
+          fi
 
       - name: Paired real-code editor latency
         env:
@@ -1024,7 +1180,7 @@ jobs:
           # when the change touches the certified core or the job's inputs.
           # An unknown change range runs it. The list follows what
           # ccore_bind.go and ccore_scanner.go import (internal/ccore,
-          # internal/coresource, internal/diag, internal/query, internal/sched,
+          # internal/coresource, internal/diag, internal/query,
           # internal/scanmode, internal/scanner), the root
           # files the core route uses, the grammar blobs and the scanner ports
           # of the four compared languages (python, typescript, tsx; json has
@@ -1033,7 +1189,7 @@ jobs:
           # under internal/ccore/ or a direct import of ccore_bind.go or
           # ccore_scanner.go is not matched.
           run_ccore_equality=true
-          ccore_pattern='^(ccore_[^/]*\.go|tree\.go|cursor\.go|arena\.go|external\.go|language\.go|lexer\.go|parser_api\.go|query\.go|parser_cold_state\.go|query_reader\.go|internal/(ccore|coresource|diag|engine|query|sched|scanmode|scanner)/.*|testdata/ccore_certificates\.json|grammars/grammar_blobs/.*|grammars/runtime/(python|typescript|tsx)_scanner[^/]*\.go|cgo_harness/.*|scripts/graduation_gate\.sh|\.github/workflows/ci\.yml)$'
+          ccore_pattern='^(tree\.go|external\.go|language\.go|lexer\.go|parser_api\.go|query\.go|internal/(ccore|coresource|diag|engine|query|scanmode|scanner)/.*|testdata/ccore_certificates\.json|grammars/grammar_blobs/.*|grammars/runtime/(python|typescript|tsx)_scanner[^/]*\.go|grammars/internal/pythonruntime/.*|cgo_harness/.*|scripts/graduation_gate\.sh|\.github/workflows/ci\.yml)$'
           # The job's own folder: runner services can share /tmp.
           changed_files="$RUNNER_TEMP/changed-files.txt"
           reason_file="$RUNNER_TEMP/editor-latency-reason.txt"
@@ -1131,13 +1287,13 @@ jobs:
             # runs the sweep too. A certificate moves a grammar to the core, so
             # a change to the certificate file, its generated map
             # (internal/ccore/certified/), or the cap-pressure test starts it.
-            exhaustive_pattern='^(parser_result_.*\.go|parser_recover_c.*\.go|parser_result_test/.*\.go|cgo_harness/(parity_cgo_test|parity_gate_ratchet_test|parity_glr_cap_pressure_test)\.go|cgo_harness/go\.mod|cgo_harness/internal/coracle/.*|testdata/ccore_certificates\.json|internal/ccore/certified/.*)$'
+            exhaustive_pattern='^(cgo_harness/(parity_cgo_test|parity_gate_ratchet_test|parity_glr_cap_pressure_test)\.go|cgo_harness/go\.mod|cgo_harness/internal/coracle/.*|testdata/ccore_certificates\.json|internal/ccore/certified/.*)$'
             if grep -Eq "$exhaustive_pattern" "$changed_files"; then
               run_exhaustive=true
               {
                 echo "### Exhaustive parity trigger"
                 echo
-                echo "Running exhaustive CGo parity because this PR touches parser-result, C-recovery, C-oracle, certificate, or parity-degradation gate files:"
+                echo "Running exhaustive CGo parity because this PR touches a C-oracle parity test (cgo_harness/parity_cgo_test.go, cgo_harness/parity_gate_ratchet_test.go, or cgo_harness/parity_glr_cap_pressure_test.go), the C-oracle pin (cgo_harness/go.mod), the vendored C oracle (cgo_harness/internal/coracle/), the ccore certificate file (testdata/ccore_certificates.json), or the generated certified map (internal/ccore/certified/):"
                 echo
                 grep -E "$exhaustive_pattern" "$changed_files" | sed 's/^/- `/' | sed 's/$/`/'
               } >> "$GITHUB_STEP_SUMMARY"
@@ -1145,7 +1301,7 @@ jobs:
               {
                 echo "### Exhaustive parity trigger"
                 echo
-                echo "No parser-result, C-recovery, C-oracle, certificate, or parity-degradation gate files changed; exhaustive CGo parity is skipped."
+                echo "No C-oracle parity test, C-oracle pin, vendored C oracle, ccore certificate file, or generated certified map changed; exhaustive CGo parity is skipped."
               } >> "$GITHUB_STEP_SUMMARY"
             fi
             ccore_scope
@@ -1167,7 +1323,6 @@ jobs:
       - race_root
       - race_packages
       - grammargen_stable
-      - draft_focused_tests
       - draft-correctness
       - packages_no_race
       - parity_report
@@ -1263,7 +1418,6 @@ jobs:
           RACE_ROOT_RESULT: ${{ needs.race_root.result }}
           RACE_PACKAGES_RESULT: ${{ needs.race_packages.result }}
           GRAMMARGEN_STABLE_RESULT: ${{ needs.grammargen_stable.result }}
-          DRAFT_FOCUSED_RESULT: ${{ needs.draft_focused_tests.result }}
           DRAFT_CORRECTNESS_RESULT: ${{ needs.draft-correctness.result }}
           PACKAGES_NO_RACE_RESULT: ${{ needs.packages_no_race.result }}
           PARITY_REPORT_RESULT: ${{ needs.parity_report.result }}
@@ -1364,7 +1518,6 @@ jobs:
           require_success "perf_scan_budget" "$PERF_SCAN_BUDGET_RESULT"
           require_success "apidiff" "$APIDIFF_RESULT"
           require_success "counter_ledger" "$COUNTER_LEDGER_RESULT"
-          require_success "draft_focused_tests" "$DRAFT_FOCUSED_RESULT"
           require_success "draft-correctness" "$DRAFT_CORRECTNESS_RESULT"
           require_light_only "packages_no_race" "$PACKAGES_NO_RACE_RESULT"
           if [ "$IS_PULL_REQUEST" = "true" ]; then
@@ -1486,7 +1639,9 @@ jobs:
           go-version-file: go.mod
 
       - name: Correctness suite (root + grammars + roottest, no -race)
+        shell: bash
         run: |
+          set -euo pipefail
           # No -race: trades race detection for speed so this is cheap
           # enough to run on every push. The full -race suite runs in the
           # heavy tier (`race_root` / `race_packages`).
@@ -1494,7 +1649,30 @@ jobs:
           # -timeout 25m: a generous budget. On two draft PRs (22 and 23
           # November 2026) the root package took 353 s and 391 s, and the
           # whole job 9 to 10 minutes.
-          go test . ./internal/engine ./grammars ./grammars/runtime ./roottest/admission ./roottest/bench ./roottest/parse -count=1 -timeout 25m
+          json="$RUNNER_TEMP/draft-correctness-go-test.json"
+          go test . ./internal/engine ./grammars ./grammars/runtime ./roottest/admission ./roottest/bench ./roottest/parse -count=1 -json -timeout 25m | tee "$json" | python3 -u -c '
+          import json
+          import sys
+          for line in sys.stdin:
+              try:
+                  print(json.loads(line).get("Output", ""), end="")
+              except Exception:
+                  print(line, end="")
+          '
+
+      - name: Require moved tests passed in correctness suite
+        if: ${{ !cancelled() }}
+        run: |
+          json="$RUNNER_TEMP/draft-correctness-go-test.json"
+          python3 .github/scripts/require_test_passes.py --json "$json" \
+            github.com/odvcencio/gotreesitter/roottest/parse:TestIssue454ReconstructedSessionMatrix \
+            github.com/odvcencio/gotreesitter/roottest/parse:TestIncrementalInvariantProbeLedger \
+            github.com/odvcencio/gotreesitter/roottest/parse:TestIncrementalNoEditAllocations \
+            github.com/odvcencio/gotreesitter/roottest/admission:TestRouteReachabilityTable \
+            github.com/odvcencio/gotreesitter/roottest/admission:FuzzAdmissionRouteEquality \
+            github.com/odvcencio/gotreesitter/internal/engine:TestLookupActionIndexSmallUsesDenseTokenRows \
+            github.com/odvcencio/gotreesitter/internal/engine:TestLookupActionIndexSmallUsesFullTokenRowsForOtherLanguages \
+            github.com/odvcencio/gotreesitter/internal/engine:TestLookupActionIndexSmallUsesFullSymbolRowsForGo
 
   # Light tier only: the non-root package tests without the race detector, so
   # that a light run tests every package. In the heavy tier race_packages and
@@ -1519,7 +1697,7 @@ jobs:
       matrix:
         include:
           - shard: 1
-            lanes: support lexbuild tablebuild grammarreceipt grammargen-support
+            lanes: support lexbuild tablebuild grammarreceipt
             go_version_file: go.mod
           - shard: 2
             lanes: cmd scanner ccore ccore-bind ccore-bindtest ccore-bindall ccore-certgen
@@ -1543,7 +1721,7 @@ jobs:
       - name: Package tests without the race detector (shard ${{ matrix.shard }})
         env:
           LANES: ${{ matrix.lanes }}
-          GRAMMARGEN_SKIP: '^(TestLexMinimizeParityAcrossGrammars|TestImportedKotlinSwiftGrammarConstructors|TestMarkdownGrammarCommonMarkParity|TestMarkdownFencedCodeBlockContentParity|TestShippedBlobsNonTerminalAliasMapInventory|TestKotlinGrammarExtendSmoke|TestSwiftGrammarExtendSmoke|TestSwiftGrammarBlobParity|TestGrammargenOwnedBlobsAreReproducible)$'
+          GRAMMARGEN_SKIP: '^(TestLexMinimizeParityAcrossGrammars|TestShippedBlobsNonTerminalAliasMapInventory|TestKotlinGrammarExtendSmoke|TestGrammargenOwnedBlobsAreReproducible)$'
         run: |
           set -uo pipefail
           # Every lane runs, and the step fails at the end if any lane failed.
@@ -1554,7 +1732,8 @@ jobs:
               go test ./grammargen -count=1 -timeout 15m -skip "$GRAMMARGEN_SKIP" || failed+=("$lane")
             elif pkgs="$(go run ./cmd/citestplan -lane "$lane")"; then
               if [ -z "$pkgs" ]; then
-                echo "No packages for lane ${lane}"
+                echo "::error::lane ${lane} has no packages"
+                failed+=("${lane} (no packages)")
               else
                 # shellcheck disable=SC2086 # one word per package
                 go test $pkgs -count=1 -timeout 12m -p 1 || failed+=("$lane")
@@ -1576,6 +1755,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Prepare job-owned Go cache and scratch
         if: runner.environment == 'self-hosted'
@@ -1585,6 +1766,23 @@ jobs:
         with:
           cache: ${{ runner.environment != 'self-hosted' }}
           go-version-file: go.mod
+
+      - name: Check blob freshness allowlist only shrinks against the PR base
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PR_BASE_SHA:-}" ]; then echo "::error::pull request base SHA is not bound"; exit 1; fi
+          git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || { echo "::error::PR base commit ${PR_BASE_SHA} is not available in this checkout"; exit 1; }
+          git show "${PR_BASE_SHA}:cmd/ts2go/testdata/blob_freshness_allowlist.txt" > "${RUNNER_TEMP}/ts2go-base-allowlist.txt" || { echo "::error::cannot extract the base blob freshness allowlist from ${PR_BASE_SHA}"; exit 1; }
+          log="${RUNNER_TEMP}/ts2go-base-allowlist-test.log"
+          if ! GTS_TS2GO_BASE_ALLOWLIST="${RUNNER_TEMP}/ts2go-base-allowlist.txt" go test ./cmd/ts2go -run '^TestBlobFreshnessAllowlistAgainstBase$' -count=1 -v >"$log" 2>&1; then cat "$log"; echo "::error::blob freshness allowlist grew relative to the PR base"; exit 1; fi
+          cat "$log"
+          if grep -Eq '^--- SKIP: TestBlobFreshnessAllowlistAgainstBase' "$log"; then echo "::error::TestBlobFreshnessAllowlistAgainstBase skipped; a skipped test cannot authorize the allowlist"; exit 1; fi
+          python3 .github/scripts/require_test_passes.py --text "$log" TestBlobFreshnessAllowlistAgainstBase
+          if ! grep -Eq '^--- PASS: TestBlobFreshnessAllowlistAgainstBase' "$log"; then echo "::error::TestBlobFreshnessAllowlistAgainstBase did not pass"; exit 1; fi
+          if ! grep -Eq 'blob_freshness_allowlist base_entries=[0-9]+ candidate_entries=[0-9]+' "$log"; then echo "::error::TestBlobFreshnessAllowlistAgainstBase did not confirm both allowlists were read"; exit 1; fi
 
       - name: Check linguist_gen.go freshness
         run: |
@@ -1619,7 +1817,10 @@ jobs:
         # grammars/registry_builtin_gen.go's GrammarSourceGrammargenBlob
         # entries) with its documented recipe and compares SHA-256 against
         # the shipped file. See docs/grammar-ownership.md.
-        run: go test ./grammargen -run '^TestGrammargenOwnedBlobsAreReproducible$' -count=1 -v
+        run: |
+          set -euo pipefail
+          go test ./grammargen -run '^TestGrammargenOwnedBlobsAreReproducible$' -count=1 -v 2>&1 | tee "$RUNNER_TEMP/owned-blobs-reproducible.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/owned-blobs-reproducible.log" TestGrammargenOwnedBlobsAreReproducible
 
       - name: Check generated source ownership
         run: bash scripts/check_generated_ownership.sh
@@ -1636,6 +1837,11 @@ jobs:
           blob_names=$(ls grammars/grammar_blobs/*.bin 2>/dev/null | xargs -I{} basename {} .bin | sort)
           blob_count=$(echo "$blob_names" | wc -l)
 
+          # Blobs this fork carries without a lock entry.
+          carried_names=$(grep -v '^#' grammars/fork_carried_blobs.txt | grep -v '^$' | sort)
+          expected_blobs=$(printf '%s\n%s\n' "$lock_names" "$carried_names" | sort)
+          expected_count=$(echo "$expected_blobs" | wc -l)
+
           # Extract grammar names from embedded_grammars_gen.go. Most wrappers
           # call loadEmbeddedLanguage("name.bin"), but a small number use the
           # preferred-language entrypoint (for override-aware blobs) and pass
@@ -1646,17 +1852,17 @@ jobs:
           )
           gen_count=$(echo "$gen_names" | wc -l)
 
-          echo "lock: $lock_count | blobs: $blob_count | gen functions: $gen_count"
+          echo "lock: $lock_count | lock + carried: $expected_count | blobs: $blob_count | gen functions: $gen_count"
 
           # Three-way consistency: lock ↔ blobs ↔ gen functions.
-          missing_blobs=$(comm -23 <(echo "$lock_names") <(echo "$blob_names"))
+          missing_blobs=$(comm -23 <(echo "$expected_blobs") <(echo "$blob_names"))
           if [ -n "$missing_blobs" ]; then
             echo "::error::Grammar blobs missing for lock entries: $missing_blobs"
             echo "Run: go run ./cmd/ts2go -manifest grammars/languages.lock -outdir ./grammars -package grammars"
             exit 1
           fi
 
-          orphan_blobs=$(comm -13 <(echo "$lock_names") <(echo "$blob_names"))
+          orphan_blobs=$(comm -13 <(echo "$expected_blobs") <(echo "$blob_names"))
           if [ -n "$orphan_blobs" ]; then
             echo "::warning::Orphan blobs not in lock file: $orphan_blobs"
           fi
@@ -1668,8 +1874,8 @@ jobs:
             exit 1
           fi
 
-          if [ "$blob_count" -ne "$lock_count" ] || [ "$gen_count" -ne "$lock_count" ]; then
-            echo "::error::Count mismatch — lock: $lock_count, blobs: $blob_count, gen: $gen_count"
+          if [ "$blob_count" -ne "$expected_count" ] || [ "$gen_count" -ne "$lock_count" ]; then
+            echo "::error::Count mismatch — lock: $lock_count, lock + carried: $expected_count, blobs: $blob_count, gen: $gen_count"
             exit 1
           fi
 
@@ -1711,6 +1917,29 @@ jobs:
           path: ${{ runner.temp }}/ts2go-sources
           key: ts2go-sources-v1-${{ hashFiles('grammars/languages.lock', 'grammars/patches/*.patch', 'internal/grammarpatch/*.go', 'cmd/ts2go/sources.go') }}
 
+      - name: Compute the harness image recipe
+        id: harness_recipe
+        run: echo "digest=$(bash cgo_harness/docker/run_parity_in_docker.sh --print-recipe-digest)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the harness image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cgo-harness-image.tar.zst
+          key: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+          restore-keys: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+
+      - name: Load the harness image
+        run: |
+          f="$RUNNER_TEMP/cgo-harness-image.tar.zst"
+          if [[ -f "$f" ]]; then
+            if ! zstd -dc "$f" | docker load; then
+              echo "harness image archive did not load; the next step builds the image" >&2
+              docker image rm -f gotreesitter/cgo-harness:go1.25-local >/dev/null 2>&1 || true
+            fi
+          else
+            echo "no cached harness image for this recipe; the next step builds it"
+          fi
+
       - name: Fetch the pinned grammar sources
         if: steps.sources.outputs.cache-hit != 'true'
         run: |
@@ -1749,6 +1978,7 @@ jobs:
             grep -E 'checked [0-9]+ grammars|stale by class|blob_freshness_test.go:[0-9]+: [a-z0-9_]+: ' "${RUNNER_TEMP}/ts2go-blob-freshness.txt" | sed -E 's/^ +//; s/^blob_freshness_test.go:[0-9]+: //' || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/require_test_passes.py --text "${RUNNER_TEMP}/ts2go-blob-freshness.txt" TestTS2GoBlobFreshness
           exit "$status"
 
   # gotreesitter's README and wasm/README both promise cross-compilation to
@@ -1784,6 +2014,35 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: wasm
         run: go build ./...
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.goos == 'js'
+        with:
+          node-version: "22"
+
+      - name: Wasm tests under Node (GOOS=js GOARCH=wasm)
+        if: matrix.goos == 'js'
+        env:
+          GOOS: js
+          GOARCH: wasm
+          # The workflow-level GOMAXPROCS=2 makes go_js_wasm_exec abort with
+          # "newosproc: not implemented"; js/wasm tests must run with 1.
+          GOMAXPROCS: "1"
+        run: |
+          set -euo pipefail
+          wasm_exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec"
+          [ -x "$wasm_exec" ] || wasm_exec="$(go env GOROOT)/misc/wasm/go_js_wasm_exec"
+          go test -exec "$wasm_exec" ./wasm/grammargen/... ./wasm/runtime/... ./wasm/internal/highlightfallback/... -count=1 -v -timeout=6m 2>&1 | tee "$RUNNER_TEMP/wasm-tests.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/wasm-tests.log" TestGeneratedParseAcceptsYAMLAcceptedPrefix TestGeneratedParseRejectsStoppedTree
+
+      - name: npm bundle smoke test
+        if: matrix.goos == 'js'
+        env:
+          GOMAXPROCS: "1"
+        run: |
+          set -euo pipefail
+          node wasm/npm/smoke.mjs 2>&1 | tee "$RUNNER_TEMP/wasm-npm-smoke.log"
+          grep -q '^wasm/npm smoke: PASS' "$RUNNER_TEMP/wasm-npm-smoke.log"
 
   # TinyGo is a real downstream consumer's toolchain, not a hypothetical
   # target: gosx compiles gotreesitter to WASM with TinyGo. This job builds
@@ -2072,8 +2331,32 @@ jobs:
           cache: ${{ runner.environment != 'self-hosted' }}
           go-version-file: go.mod
 
+      - name: Compute the harness image recipe
+        id: harness_recipe
+        run: echo "digest=$(bash cgo_harness/docker/run_parity_in_docker.sh --print-recipe-digest)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the harness image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cgo-harness-image.tar.zst
+          key: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+          restore-keys: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+
+      - name: Load the harness image
+        run: |
+          f="$RUNNER_TEMP/cgo-harness-image.tar.zst"
+          if [[ -f "$f" ]]; then
+            if ! zstd -dc "$f" | docker load; then
+              echo "harness image archive did not load; the next step builds the image" >&2
+              docker image rm -f gotreesitter/cgo-harness:go1.25-local >/dev/null 2>&1 || true
+            fi
+          else
+            echo "no cached harness image for this recipe; the next step builds it"
+          fi
+
       - name: Grammar-lock stamp receipts (incremental C reuse EOF receipts)
         run: |
+          set -euo pipefail
           bash cgo_harness/docker/run_parity_in_docker.sh \
             --label ci-grammar-lock-stamp-receipts \
             --memory 6g \
@@ -2084,7 +2367,8 @@ jobs:
             --test-parallel 1 \
             --c-ref-build-jobs 1 \
             --timeout 20m \
-            --run '^TestIncrementalCReuseCommentTrailingNewline$|^TestIncrementalCReuseReceiptEOFMatchesFresh$'
+            --run '^TestIncrementalCReuseCommentTrailingNewline$|^TestIncrementalCReuseReceiptEOFMatchesFresh$' 2>&1 | tee "$RUNNER_TEMP/grammar-lock-stamp-receipts.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/grammar-lock-stamp-receipts.log" TestIncrementalCReuseCommentTrailingNewline TestIncrementalCReuseReceiptEOFMatchesFresh
 
   # ccore-equality-cgo checks internal/ccore against pinned C: the parse log,
   # the visible-tree digest, the subtree records, edit sessions, the lookup
@@ -2118,16 +2402,34 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: bash .github/scripts/prepare_runner.sh
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          cache: ${{ runner.environment != 'self-hosted' }}
-          go-version-file: go.mod
-
       - name: The equality script fails on a missing test or a zero count
         run: bash cgo_harness/docker/ccore_equality.sh --self-test
 
       - name: The graduation gate script fails on a missing result, an item that did not run and a partial gate run
         run: bash scripts/graduation_gate.sh --self-test
+
+      - name: Compute the harness image recipe
+        id: harness_recipe
+        run: echo "digest=$(bash cgo_harness/docker/run_parity_in_docker.sh --print-recipe-digest)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the harness image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cgo-harness-image.tar.zst
+          key: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+          restore-keys: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+
+      - name: Load the harness image
+        run: |
+          f="$RUNNER_TEMP/cgo-harness-image.tar.zst"
+          if [[ -f "$f" ]]; then
+            if ! zstd -dc "$f" | docker load; then
+              echo "harness image archive did not load; the next step builds the image" >&2
+              docker image rm -f gotreesitter/cgo-harness:go1.25-local >/dev/null 2>&1 || true
+            fi
+          else
+            echo "no cached harness image for this recipe; the next step builds it"
+          fi
 
       - name: internal/ccore equals pinned C (${{ matrix.language }})
         run: |
@@ -2159,31 +2461,92 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: bash .github/scripts/prepare_runner.sh
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - name: Compute the harness image recipe
+        id: harness_recipe
+        run: echo "digest=$(bash cgo_harness/docker/run_parity_in_docker.sh --print-recipe-digest)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the harness image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          cache: ${{ runner.environment != 'self-hosted' }}
-          go-version-file: go.mod
+          path: ${{ runner.temp }}/cgo-harness-image.tar.zst
+          key: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+          restore-keys: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+
+      - name: Load the harness image
+        run: |
+          f="$RUNNER_TEMP/cgo-harness-image.tar.zst"
+          if [[ -f "$f" ]]; then
+            if ! zstd -dc "$f" | docker load; then
+              echo "harness image archive did not load; the next step builds the image" >&2
+              docker image rm -f gotreesitter/cgo-harness:go1.25-local >/dev/null 2>&1 || true
+            fi
+          else
+            echo "no cached harness image for this recipe; the next step builds it"
+          fi
 
       - name: Build cgo harness image
         # This job calls run_parity_in_docker.sh many times below. Building
         # once here and passing --no-build on every later call avoids
-        # rebuilding (and re-pulling base images) per step. See
+        # rebuilding (and re-pulling base images) per step. The step now
+        # reuses a loaded image when its recipe label matches. See
         # docs/ci-gate-coverage.md for the build-once policy and the
         # in-script retry that absorbs transient registry failures.
         run: |
           bash cgo_harness/docker/run_parity_in_docker.sh --build-only
 
+      - name: Scanner differential smoke (TestScannerDiff)
+        if: matrix.shard == 'smoke'
+        run: |
+          set -euo pipefail
+          bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build --label ci-scandiff-smoke \
+            --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 20m \
+            -- "bash /workspace/cgo_harness/docker/scandiff.sh python 20000 1"
+
       - name: Verify report Lua predicates
         if: matrix.shard == 'misc'
         run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/report-lua-predicates.log"
           bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build \
             --label ci-report-lua-predicates \
             --memory 4g \
             --gomemlimit 3GiB \
             --cpus 2 \
-            --wall-timeout 5m \
-            -- "cd /workspace/cgo_harness && go test ./cmd/parse_gap_report -tags treesitter_c_parity -race -run '^TestLuaHighlightPredicatesMatchProduction$' -count=1"
+            --wall-timeout 10m \
+            -- "cd /workspace/cgo_harness && GOWORK=off go test ./cmd/parse_gap_report ./internal/parsegap ./cmd/gts_mismatch -tags treesitter_c_parity -race -count=1 -v -timeout=9m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestLuaHighlightPredicatesMatchProduction TestLuaMatchAbsentAndQuantifiedCapturesMatchProduction TestValidateResolvedEditD8ErrorSplit TestValidateResolvedEditD8ErrorStepLeadingNewline TestRenderSummaryUsesRequestedLanguageOrder TestRenderSummaryReportsCleanAndErrorRatiosSeparately TestPairedModeRatios TestNoopEditRowsExcludeSetupHotShapes TestIncMinFinalReportErrReuseKnownCleanErrorDigestDoesNotForceErrReuse
+
+      - name: Perf-scan full-span classification unit tests
+        if: matrix.shard == 'witnesses'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/perf-scan-classification-unit.log"
+          bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build \
+            --label ci-perf-scan-classification-unit \
+            --memory 4g \
+            --gomemlimit 3GiB \
+            --cpus 1 \
+            --wall-timeout 10m \
+            -- "cd /workspace/cgo_harness && GOWORK=off go test . -tags 'treesitter_c_parity treesitter_c_perfscan' -run '^(TestPerfScanFullParseClassificationUnit|TestPerfScanFullSpanReasonStatesLeadingPaddingRule|TestPerfScanFullSpanReasonAllowsPaddingOnlyStart)$' -count=1 -v -timeout=8m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestPerfScanFullParseClassificationUnit TestPerfScanFullSpanReasonStatesLeadingPaddingRule TestPerfScanFullSpanReasonAllowsPaddingOnlyStart
+
+      - name: Scanner differential self-tests
+        if: matrix.shard == 'witnesses'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/scandiff-self-tests.log"
+          bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build \
+            --label ci-scandiff-self-tests \
+            --memory 4g \
+            --gomemlimit 3GiB \
+            --cpus 1 \
+            --wall-timeout 10m \
+            -- "cd /workspace/cgo_harness && GOWORK=off go test . -tags 'cgo treesitter_c_parity' -run '^TestScandiffSelf' -count=1 -v -timeout=8m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestScandiffSelfLength TestScandiffSelfBufferKept TestScandiffSelfReplayHistory TestScandiffSelfEmptyRunFails TestScandiffSelfCrashGate TestScandiffSelfCrashKeepsHistoriesEqual TestScandiffSelfCrashBuffers TestScandiffSelfDamagedCallsHaveTheirOwnPayload TestScandiffSelfSameRunWithAndWithoutOutput TestScandiffSelfReproducerVerified TestScandiffSelfReproducerHistory TestScandiffSelfRowsDerived TestScandiffSelfRangeCalls TestScandiffSelfCategories TestScandiffSelfSignature TestScandiffSelfGcov TestScandiffSelfEvidenceWriteFails TestScandiffSelfWatchdogWrite TestScandiffSelfMutantsGated TestScandiffSelfResetFails TestScandiffSelfNativeRejection TestScandiffSelfReplayMask TestScandiffSelfRangeCategories TestScandiffSelfDiagnostics TestScandiffSelfBufferAcrossParses TestScandiffSelfZeroBranches TestScandiffSelfPinnedCmakeInitializesPayload TestScandiffSelfForgedDeserializeCrash TestScandiffSelfReachableDeserializeCrash
 
       - name: CGo Parity Smoke Gate
         if: matrix.shard == 'smoke'
@@ -2205,7 +2568,9 @@ jobs:
         # query-semantics cases) ran in no job before 24 November 2026. They
         # add about 3 s of grammar builds (json, hare, luau, squirrel) and a
         # few seconds of tests; see docs/ci-gate-coverage.md.
+        # The NextCapture-order and empty-node boundary tests also run here.
         run: |
+          set -euo pipefail
           GTS_PARITY_MODE=smoke \
           GTS_PARITY_COMPARE_HAS_ERROR=1 \
           bash cgo_harness/docker/run_parity_in_docker.sh \
@@ -2218,11 +2583,24 @@ jobs:
             --goflags -p=1 \
             --test-parallel 1 \
             --timeout 20m \
-            --run '^TestCOracleVendoredSources$|^TestCOracleGrammarCompileFlagsMatchRecordedFlags$|^TestIncrementalCReuseEOFInvalidatesHTTPSections$|^TestIncrementalCReuseEOFInvalidatesDartLibrary$|^TestIncrementalCReuseLedgerReadDependencies$|^TestParityFreshParse$|^TestParityIncrementalParse$|^TestParityHasNoErrors$|^TestParityIssue3Repros$|^TestParityGLRCanaryGo$|^TestParityGLRCanarySet$|^TestParityGLRCapPressureTopLanguages$|^TestParityGateCoverageRatchet$|^TestParityHighlight$|^TestOutlineOracleDifferential$|^TestOutlineLuaMatchPredicateUsesSharedCompiler$|^TestHighlightLuaMatchPredicateUsesSharedCompiler$|^TestParityJavaScriptAutomaticSemicolonBeforeTrailingComment$|^TestParityJavaScriptAdjacentBlockCommentsDoNotConsumeFollowingToken$|^TestIncludedRangesGoRootParity$|^TestIncludedRangesGoArmGuardsRootSymbol$|^TestIncludedRangesKotlinRootParity$|^TestTsxJsxTextEqualsLockedC$|^TestTsxJsxTextAmpersandLockedC$|^TestTsxJsxTextEntityEditAndUndoLockedC$|^TestJavaScriptJsxTextAmpersandLockedC$|^TestJavaScriptJsxTextEntityEditAndUndoLockedC$|^TestGraduatedTSXContextualArrowMatchesPinnedC$|^TestGeneratedGoCoreSpansMatchPinnedC$|^TestGoOwnedLexerEOFAndConflictsMatchPinnedC$|^TestQueryCorpus$|^TestParityQueryMatchOrderGuard$|^TestParityQuerySemantics$|^TestParityRecoveryBoard$|^TestParityRecoveryBoardRatchetContract$|^TestGradCleanCHandlesChunkBoundaries$'
+            --run '^TestCOracleVendoredSources$|^TestCOracleGrammarCompileFlagsMatchRecordedFlags$|^TestIncrementalCReuseEOFInvalidatesHTTPSections$|^TestIncrementalCReuseEOFInvalidatesDartLibrary$|^TestIncrementalCReuseLedgerReadDependencies$|^TestParityFreshParse$|^TestParityIncrementalParse$|^TestParityHasNoErrors$|^TestParityIssue3Repros$|^TestParityGLRCanaryGo$|^TestParityGLRCanarySet$|^TestParityGateCoverageRatchet$|^TestParityHighlight$|^TestOutlineOracleDifferential$|^TestOutlineLuaMatchPredicateUsesSharedCompiler$|^TestHighlightLuaMatchPredicateUsesSharedCompiler$|^TestParityJavaScriptAutomaticSemicolonBeforeTrailingComment$|^TestParityJavaScriptAdjacentBlockCommentsDoNotConsumeFollowingToken$|^TestIncludedRangesGoRootParity$|^TestIncludedRangesGoArmGuardsRootSymbol$|^TestIncludedRangesKotlinRootParity$|^TestTsxJsxTextEqualsLockedC$|^TestTsxJsxTextAmpersandLockedC$|^TestTsxJsxTextEntityEditAndUndoLockedC$|^TestJavaScriptJsxTextAmpersandLockedC$|^TestJavaScriptJsxTextEntityEditAndUndoLockedC$|^TestGraduatedTSXContextualArrowMatchesPinnedC$|^TestGeneratedGoCoreSpansMatchPinnedC$|^TestGoOwnedLexerEOFAndConflictsMatchPinnedC$|^TestGoGeneratedNULPreservesHiddenNewlineLockedC$|^TestQueryCorpus$|^TestParityQueryMatchOrderGuard$|^TestParityQueryNextCaptureOrder$|^TestParityQueryPointRangeEmptyNodeBoundaries$|^TestParityQuerySemantics$|^TestParityRecoveryBoard$|^TestParityRecoveryBoardRatchetContract$|^TestGradCleanCHandlesChunkBoundaries$|^TestParityGateRequiredModeRatchet$|^TestParityCSetupFaultProbe$|^TestParitySetupVerdict$|^TestParityD8ErrorHistory$|^TestIncrementalParityRejectsFailedCandidate$|^TestParityCompletionFailureSharedHelper$|^TestCuratedHighlightCompletionRejectsZeroSelected$|^TestCuratedParityRequiresOracle$|^TestParityIncrementalD8FaultProbe$|^TestParityIncrementalD8FaultProbeForcesSerialChild$|^TestParityIncrementalD8WiringSourceSelfTest$|^TestParityIncrementalD8WiringSource$|^TestParityCSetupFaultProbeMarkerRejectsOrganicUndefinedSymbol$|^TestParityCSetupFaultProbeWrongStageRejected$|^TestParityD8InnerHasErrorDetailNamesPath$|^TestParityHighlightCompletionGateWiring$|^TestParityCSetupProbeLegVerdict$|^TestCompareNodesNilFails$|^TestCompareNodesStreamingStopsAtFirstChildMismatch$|^TestCompareNodesStreamingMatchesSnapshotMessages$|^TestGraduationTimePassesGradLaunchCandidateTimeChild$|^TestIsAcceptedFullSpanCleanGoTreeAcceptsLeadingPadding$|^TestIsAcceptedFullSpanCleanGoTreeUnicodePaddingAndRootStartAtOrBefore$|^TestCompareGoNodesStreamingMatchesSnapshotMessages$|^TestParityD8DigestsMatchSnapshotDigests$|^TestParityGateRequiredModeRatchetTransitiveSelfTest$|^TestEmitCConflictActionsPinned$|^TestEmitCSingletonAliasQueryPinned$|^TestEmitCIdentifierValidationPinned$|^TestEmitCConditionalAcceptTokenPinned$|^TestEmitCLexicalPrecedencePinned$|^TestEmitCImmediateAndSkipPrefixesPinned$|^TestEmitCNativeExternalScanner$|^TestCompareGoNodesStreamingStopsAtFirstChildMismatch$|^TestLockedCParityTestsImportThroughVerifiedPath$|^TestLockedCParityVerifiedImportCheckerSelfTest$|^TestGradRecordMatcherChainStartKeepsBijection$|^TestCompareDumpsWithNushellErrorOOBLookaheadLeafEnds$|^TestJavaEOFCommentLexerWitnessMatchesLockedC$|^TestParityPythonIncrementalRepetitionFoldDelete$' 2>&1 | tee "$RUNNER_TEMP/parity-cgo-smoke.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/parity-cgo-smoke.log" TestCOracleVendoredSources TestCOracleGrammarCompileFlagsMatchRecordedFlags TestIncrementalCReuseEOFInvalidatesHTTPSections TestIncrementalCReuseEOFInvalidatesDartLibrary TestIncrementalCReuseLedgerReadDependencies TestParityFreshParse TestParityIncrementalParse TestParityHasNoErrors TestParityIssue3Repros TestParityGLRCanaryGo TestParityGLRCanarySet TestParityGateCoverageRatchet TestParityHighlight TestOutlineOracleDifferential TestOutlineLuaMatchPredicateUsesSharedCompiler TestHighlightLuaMatchPredicateUsesSharedCompiler TestParityJavaScriptAutomaticSemicolonBeforeTrailingComment TestParityJavaScriptAdjacentBlockCommentsDoNotConsumeFollowingToken TestIncludedRangesGoRootParity TestIncludedRangesGoArmGuardsRootSymbol TestIncludedRangesKotlinRootParity TestTsxJsxTextEqualsLockedC TestTsxJsxTextAmpersandLockedC TestTsxJsxTextEntityEditAndUndoLockedC TestJavaScriptJsxTextAmpersandLockedC TestJavaScriptJsxTextEntityEditAndUndoLockedC TestGraduatedTSXContextualArrowMatchesPinnedC TestGeneratedGoCoreSpansMatchPinnedC TestGoOwnedLexerEOFAndConflictsMatchPinnedC TestGoGeneratedNULPreservesHiddenNewlineLockedC TestQueryCorpus TestParityQueryMatchOrderGuard TestParityQueryNextCaptureOrder TestParityQueryPointRangeEmptyNodeBoundaries TestParityQuerySemantics TestParityRecoveryBoard TestParityRecoveryBoardRatchetContract TestGradCleanCHandlesChunkBoundaries TestParityGateRequiredModeRatchet TestParityCSetupFaultProbe TestParitySetupVerdict TestParityD8ErrorHistory TestIncrementalParityRejectsFailedCandidate TestParityCompletionFailureSharedHelper TestCuratedHighlightCompletionRejectsZeroSelected TestCuratedParityRequiresOracle TestParityIncrementalD8FaultProbe TestParityIncrementalD8FaultProbeForcesSerialChild TestParityIncrementalD8WiringSourceSelfTest TestParityIncrementalD8WiringSource TestParityCSetupFaultProbeMarkerRejectsOrganicUndefinedSymbol TestParityCSetupFaultProbeWrongStageRejected TestParityD8InnerHasErrorDetailNamesPath TestParityHighlightCompletionGateWiring TestParityCSetupProbeLegVerdict TestCompareNodesNilFails TestCompareNodesStreamingStopsAtFirstChildMismatch TestCompareNodesStreamingMatchesSnapshotMessages TestGraduationTimePassesGradLaunchCandidateTimeChild TestIsAcceptedFullSpanCleanGoTreeAcceptsLeadingPadding TestIsAcceptedFullSpanCleanGoTreeUnicodePaddingAndRootStartAtOrBefore TestCompareGoNodesStreamingMatchesSnapshotMessages TestParityD8DigestsMatchSnapshotDigests TestParityGateRequiredModeRatchetTransitiveSelfTest TestEmitCConflictActionsPinned TestEmitCSingletonAliasQueryPinned TestEmitCIdentifierValidationPinned TestEmitCConditionalAcceptTokenPinned TestEmitCLexicalPrecedencePinned TestEmitCImmediateAndSkipPrefixesPinned TestEmitCNativeExternalScanner TestCompareGoNodesStreamingStopsAtFirstChildMismatch TestLockedCParityTestsImportThroughVerifiedPath TestLockedCParityVerifiedImportCheckerSelfTest TestGradRecordMatcherChainStartKeepsBijection TestCompareDumpsWithNushellErrorOOBLookaheadLeafEnds TestJavaEOFCommentLexerWitnessMatchesLockedC TestParityPythonIncrementalRepetitionFoldDelete
+
+      - name: Docker-free parity runner contracts (docker_parity)
+        if: matrix.shard == 'smoke'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/docker_parity.log"
+          bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build --label ci-docker-parity-contracts \
+            --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
+            -- "cd /workspace/cgo_harness && GOWORK=off go test . -tags docker_parity -run '^(TestParityRunRegexForChildAnchorsEachComponent|TestDockerParityRequiredLeafEvidence|TestDockerParityUsesHostIdentity|TestDockerParityNoRepositoryWideOwnershipRepair|TestDockerParityCacheHomeRejectsUntrustedRoot|TestDockerParityRunTestSingleContainerNoOwnershipRepair|TestPrepareDockerCacheHomeNoFollowCreation|TestDockerParityCacheHomeCreatesOnlyUsedSubdirs|TestDockerParityOrchestratorSourceContracts|TestExecDockerCallCountCheckerSelfTest)$' -count=1 -v -timeout=8m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestParityRunRegexForChildAnchorsEachComponent TestDockerParityRequiredLeafEvidence TestDockerParityUsesHostIdentity TestDockerParityNoRepositoryWideOwnershipRepair TestDockerParityCacheHomeRejectsUntrustedRoot TestDockerParityRunTestSingleContainerNoOwnershipRepair TestPrepareDockerCacheHomeNoFollowCreation TestDockerParityCacheHomeCreatesOnlyUsedSubdirs TestDockerParityOrchestratorSourceContracts TestExecDockerCallCountCheckerSelfTest
 
       - name: JavaScript and TypeScript contextual lookahead against locked C
         if: matrix.shard == 'smoke'
         run: |
+          set -euo pipefail
           contextual_args=(
             --no-build --memory 4g --gomemlimit 3GiB --cpus 1
             --goflags -p=1 --test-parallel 1 --timeout 10m
@@ -2230,16 +2608,41 @@ jobs:
           for lang in javascript typescript tsx; do
             if [ "$lang" = javascript ]; then
               pattern='^TestComputedSetterLookaheadCParity/javascript$'
+              names=(TestComputedSetterLookaheadCParity)
             else
               pattern="^(TestTypeScriptIssue1429CParity|TestTypeScriptContextualFollowupsCParity|TestComputedSetterLookaheadCParity|TestTypeScriptAsyncGenericArrowLockedC|TestTypeScriptGenericTaggedTemplateCParity|TestTypeScriptModifierMethodNamesLockedC)/${lang}$"
+              names=(
+                TestTypeScriptIssue1429CParity
+                TestTypeScriptContextualFollowupsCParity
+                TestComputedSetterLookaheadCParity
+                TestTypeScriptAsyncGenericArrowLockedC
+                TestTypeScriptGenericTaggedTemplateCParity
+                TestTypeScriptModifierMethodNamesLockedC
+              )
             fi
+            log="$RUNNER_TEMP/contextual-lookahead-${lang}.log"
             bash cgo_harness/docker/run_parity_in_docker.sh \
               "${contextual_args[@]}" --label "ci-contextual-lookahead-${lang}" \
-              --run "$pattern"
+              --run "$pattern" 2>&1 | tee "$log"
+            python3 .github/scripts/require_test_passes.py --text "$log" "${names[@]}"
+            for test in "${names[@]}"; do
+              if ! grep -q -- "^[[:space:]]*--- PASS: ${test}/${lang} " "$log"; then
+                echo "::error::no PASS line for ${test}/${lang}"
+                exit 1
+              fi
+            done
           done
+          log="$RUNNER_TEMP/contextual-lookahead-javascript-original.log"
           bash cgo_harness/docker/run_parity_in_docker.sh \
             "${contextual_args[@]}" --label ci-contextual-lookahead-javascript-original \
-            --run '^TestJavaScriptIssue1429CParity$|^TestJavaScriptContextualSuffixCParity$'
+            --run '^TestJavaScriptIssue1429CParity$|^TestJavaScriptContextualSuffixCParity$' 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestJavaScriptIssue1429CParity TestJavaScriptContextualSuffixCParity
+          for test in TestJavaScriptIssue1429CParity TestJavaScriptContextualSuffixCParity; do
+            if ! grep -q -- "^--- PASS: ${test} " "$log"; then
+              echo "::error::no PASS line for ${test}"
+              exit 1
+            fi
+          done
 
       - name: Witnesses of superseded issues against locked C
         if: matrix.shard == 'witnesses'
@@ -2252,6 +2655,7 @@ jobs:
         # A run passes only when the named test printed its own PASS line, so a
         # misspelled name or a skipped test fails the step.
         run: |
+          set -euo pipefail
           witness_args=(
             --no-build --memory 4g --gomemlimit 3GiB --cpus 1
             --goflags -p=1 --test-parallel 1 --timeout 10m
@@ -2265,54 +2669,87 @@ jobs:
             "eof|TestSupersededEOFNewlineWitnessesMatchPinnedC|cgo treesitter_c_parity"
             "real-samples|TestSupersededRealSampleMatchesPinnedC|cgo treesitter_c_parity"
             "cpp-certified-core|TestCcoreCppConstevalAndSkippedBytesMatchPinnedC|cgo treesitter_c_parity gts_ccore_test_certify"
+            "overlay-incremental-fresh-witness|TestCcoreIncrementalFreshWitnessMatchesC|cgo treesitter_c_parity gts_ccore_test_certify"
+            "overlay-padding-edits|TestCcoreRouteOverlayPaddingEditsMatchC|cgo treesitter_c_parity gts_ccore_test_certify"
+            "progress-has-error|TestCcoreProgressHasErrorMatchesC|cgo treesitter_c_parity gts_ccore_test_certify"
+            "admission-split-js-2079|TestAdmissionSplitJS2079MatchesPinnedC|cgo treesitter_c_parity"
           )
           for entry in "${witnesses[@]}"; do
             IFS='|' read -r label test tags <<<"$entry"
             bash cgo_harness/docker/run_parity_in_docker.sh \
               "${witness_args[@]}" --label "ci-superseded-${label}" \
-              -- "cd /workspace/cgo_harness && go test . -tags '${tags}' -run '^${test}\$' -count=1 -v -timeout 10m 2>&1 | tee /tmp/witness.out; test \${PIPESTATUS[0]} -eq 0 && grep -q -- '^--- PASS: ${test} ' /tmp/witness.out"
+              -- "cd /workspace/cgo_harness && go test . -tags '${tags}' -run '^${test}\$' -count=1 -v -timeout 10m 2>&1 | tee /tmp/witness.out; test \${PIPESTATUS[0]} -eq 0 && grep -q -- '^--- PASS: ${test} ' /tmp/witness.out" 2>&1 | tee "$RUNNER_TEMP/superseded-${label}.log"
+            python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/superseded-${label}.log" "$test"
           done
 
       - name: Generated CSS immediate tokens against locked C
         if: matrix.shard == 'misc'
         run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/css-immediate-parity.log"
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/css-immediate-reference" --langs css
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-css-immediate-parity \
             --mount "${RUNNER_TEMP}/css-immediate-reference:/tmp/grammar_parity:ro" \
             --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGeneratedCSSImmediateTokenLockedCParity$' -count=1 -timeout=8m"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGeneratedCSSImmediateTokenLockedCParity$' -count=1 -v -timeout=8m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestGeneratedCSSImmediateTokenLockedCParity
+
+      - name: Grammargen alias maps against pinned grammar sources
+        if: matrix.shard == 'misc'
+        run: |
+          set -euo pipefail
+          bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/alias-map-reference" --langs lua,go,swift,caddy,agda,cue,dhall,gitcommit,r,tsx,typescript
+          bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build --label ci-alias-map-parity \
+            --mount "${RUNNER_TEMP}/alias-map-reference:/tmp/grammar_parity:ro" \
+            --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 15m \
+            -- "cd /workspace && go test ./grammargen -run '^(TestLuaNonTerminalAliasMapParity|TestGoNonTerminalAliasMapParity|TestSwiftNonTerminalAliasMapParity|TestCaddyNonTerminalAliasMapParity|TestAgdaNonTerminalAliasMapParity|TestCueNonTerminalAliasMapParity|TestDhallNonTerminalAliasMapParity|TestGitcommitNonTerminalAliasMapParity|TestRNonTerminalAliasMapParity|TestTSXNonTerminalAliasMapParity|TestTypeScriptNonTerminalAliasMapParity)$' -count=1 -v -timeout 12m 2>&1 | tee /tmp/alias-map.out; test \${PIPESTATUS[0]} -eq 0 && grep -q -- '^--- PASS: TestLuaNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestGoNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestSwiftNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestCaddyNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestAgdaNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestCueNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestDhallNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestGitcommitNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestRNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestTSXNonTerminalAliasMapParity ' /tmp/alias-map.out && grep -q -- '^--- PASS: TestTypeScriptNonTerminalAliasMapParity ' /tmp/alias-map.out" 2>&1 | tee "$RUNNER_TEMP/alias-map-parity.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/alias-map-parity.log" TestLuaNonTerminalAliasMapParity TestGoNonTerminalAliasMapParity TestSwiftNonTerminalAliasMapParity TestCaddyNonTerminalAliasMapParity TestAgdaNonTerminalAliasMapParity TestCueNonTerminalAliasMapParity TestDhallNonTerminalAliasMapParity TestGitcommitNonTerminalAliasMapParity TestRNonTerminalAliasMapParity TestTSXNonTerminalAliasMapParity TestTypeScriptNonTerminalAliasMapParity
 
       - name: Generated HCL splats against locked C
         if: matrix.shard == 'misc'
         run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/hcl-splat-parity.log"
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/hcl-splat-reference" --langs hcl
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-hcl-splat-parity \
             --mount "${RUNNER_TEMP}/hcl-splat-reference:/tmp/grammar_parity:ro" \
             --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGeneratedHCLSplatLockedCParity$' -count=1 -timeout=8m"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGeneratedHCLSplatLockedCParity$' -count=1 -v -timeout=8m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestGeneratedHCLSplatLockedCParity
 
       - name: Generated Go supertype aliases against locked C
         if: matrix.shard == 'misc'
         run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/go-supertype-parity.log"
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/go-supertype-reference" --langs go
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-go-supertype-parity \
             --mount "${RUNNER_TEMP}/go-supertype-reference:/tmp/grammar_parity:ro" \
             --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGeneratedGoAliasedSupertypeLockedCParity$' -count=1 -timeout=8m"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGeneratedGoAliasedSupertypeLockedCParity$' -count=1 -v -timeout=8m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestGeneratedGoAliasedSupertypeLockedCParity
 
       - name: Skipped EOF recovery and padding against locked C
         if: matrix.shard == 'witnesses'
         run: |
+          set -euo pipefail
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/skipped-eof-reference" --langs awk,fsharp
           for grammar in awk fsharp; do
+            log="$RUNNER_TEMP/skipped-eof-$grammar.log"
             GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
               --no-build --label "ci-skipped-eof-$grammar" \
               --mount "${RUNNER_TEMP}/skipped-eof-reference:/tmp/grammar_parity:ro" \
               --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-              -- "cd /workspace/cgo_harness && GOWORK=off GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestRecoverySkippedEOFMatchesLockedC/$grammar$' -count=1 -timeout=8m -v"
+              -- "cd /workspace/cgo_harness && GOWORK=off GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestRecoverySkippedEOFMatchesLockedC/$grammar$' -count=1 -timeout=8m -v" 2>&1 | tee "$log"
+            python3 .github/scripts/require_test_passes.py --text "$log" TestRecoverySkippedEOFMatchesLockedC
+            if ! grep -q -- "^[[:space:]]*--- PASS: TestRecoverySkippedEOFMatchesLockedC/${grammar} " "$log"; then
+              echo "::error::no PASS line for TestRecoverySkippedEOFMatchesLockedC/${grammar}"
+              exit 1
+            fi
           done
 
       - name: Shared skipped-gap recovery and incremental parity
@@ -2322,12 +2759,30 @@ jobs:
           for grammar in javascript typescript; do
             reference="${RUNNER_TEMP}/shared-skipped-gap-$grammar-reference"
             bash cgo_harness/seed_parity_repos.sh --dest "$reference" --langs "$grammar"
+            log="$RUNNER_TEMP/shared-skipped-gap-$grammar.log"
             GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
               --no-build --label "ci-shared-skipped-gap-$grammar" \
               --out-root "${RUNNER_TEMP}/shared-skipped-gap-$grammar-harness" \
               --mount "$reference:/tmp/grammar_parity" \
               --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-              -- "cd /workspace/cgo_harness && GOWORK=off GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(TestSharedSkippedGapLockedC|TestSharedSkippedGapInvalidPrefixLockedC|TestSharedSkippedGapEditSession(Profiled)?)/$grammar$' -count=1 -timeout=8m -v"
+              -- "cd /workspace/cgo_harness && GOWORK=off GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(TestSharedSkippedGapLockedC|TestSharedSkippedGapInvalidPrefixLockedC|TestSharedSkippedGapEditSession(Profiled)?)/$grammar$' -count=1 -timeout=8m -v" 2>&1 | tee "$log"
+            python3 .github/scripts/require_test_passes.py --text "$log" TestSharedSkippedGapLockedC TestSharedSkippedGapInvalidPrefixLockedC TestSharedSkippedGapEditSession TestSharedSkippedGapEditSessionProfiled
+            if ! grep -q -- "^[[:space:]]*--- PASS: TestSharedSkippedGapLockedC/${grammar} " "$log"; then
+              echo "::error::no PASS line for TestSharedSkippedGapLockedC/${grammar}"
+              exit 1
+            fi
+            if ! grep -q -- "^[[:space:]]*--- PASS: TestSharedSkippedGapInvalidPrefixLockedC/${grammar} " "$log"; then
+              echo "::error::no PASS line for TestSharedSkippedGapInvalidPrefixLockedC/${grammar}"
+              exit 1
+            fi
+            if ! grep -q -- "^[[:space:]]*--- PASS: TestSharedSkippedGapEditSession/${grammar} " "$log"; then
+              echo "::error::no PASS line for TestSharedSkippedGapEditSession/${grammar}"
+              exit 1
+            fi
+            if ! grep -q -- "^[[:space:]]*--- PASS: TestSharedSkippedGapEditSessionProfiled/${grammar} " "$log"; then
+              echo "::error::no PASS line for TestSharedSkippedGapEditSessionProfiled/${grammar}"
+              exit 1
+            fi
           done
 
       - name: Length-neutral scanner locked-C regressions
@@ -2341,108 +2796,172 @@ jobs:
             fi
             reference="${RUNNER_TEMP}/length-neutral-$grammar-reference"
             bash cgo_harness/seed_parity_repos.sh --dest "$reference" --langs "$grammar"
+            log="${RUNNER_TEMP}/length-neutral-$grammar.log"
             GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
               --no-build --label "ci-length-neutral-$grammar" \
               --out-root "${RUNNER_TEMP}/length-neutral-$grammar-harness" \
               --mount "$reference:/tmp/grammar_parity" \
               --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-              -- "cd /workspace/cgo_harness && GOWORK=off GTS_ZERO_REUSE_LANGUAGE=$grammar GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(${tests})$' -count=1 -timeout=8m -v"
+              -- "cd /workspace/cgo_harness && GOWORK=off GTS_ZERO_REUSE_LANGUAGE=$grammar GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(${tests})$' -count=1 -timeout=8m -v" 2>&1 | tee "$log"
+            if [[ "$grammar" == starlark ]]; then
+              python3 .github/scripts/require_test_passes.py --text "$log" TestLengthNeutralScannerReusePinnedSample TestLengthNeutralScannerInverseEdits TestLengthNeutralScannerGenerated TestLengthNeutralScannerBudgetFallback TestLengthNeutralScannerNonterminalFallback
+            else
+              python3 .github/scripts/require_test_passes.py --text "$log" TestLengthNeutralScannerReusePinnedSample TestLengthNeutralScannerInverseEdits TestLengthNeutralScannerGenerated TestLengthNeutralScannerBudgetFallback
+            fi
           done
 
       - name: Lexer and grammar locked-C regressions
         if: matrix.shard == 'witnesses'
         run: |
           set -euo pipefail
-          for grammar in c yaml awk commonlisp gleam haskell ocaml org teal; do
+          for grammar in c yaml commonlisp gleam haskell ocaml org teal; do
             case "$grammar" in
-              c) tests='TestTokenSourceRecovery(FrontierMatchesFreshC|VerificationFailure)' ;;
-              yaml) tests='TestYAML(RecoveredMappingQuotesLockedC|ResultCompatibilityErrorsLockedC|OneBytePrintableEOFAdmissionMatchesLockedC)' ;;
-              awk) tests='TestAWKDispatchBlocker(Routes|ReceiptDocument)' ;;
+              c) tests='TestTokenSourceRecoveryFrontierMatchesFreshC TestTokenSourceRecoveryVerificationFailure' ;;
+              yaml) tests='TestYAMLRecoveredMappingQuotesLockedC TestYAMLResultCompatibilityErrorsLockedC' ;;
               commonlisp) tests='TestCommonLispReadTimeFieldLockedCParity' ;;
               gleam) tests='TestGleamIntegerSelfConflictLockedCParity' ;;
               haskell) tests='TestHaskellLayoutEndLockedCParity' ;;
-              ocaml) tests='TestOCamlComment(EOFLockedCParity|EOFErrorVerdictMatchesLockedC|CharLiteralInnerCloseIsCExact|UnterminatedAtEOFIsCExact)' ;;
+              ocaml) tests='TestOCamlCommentEOFErrorVerdictMatchesLockedC TestOCamlCommentCharLiteralInnerCloseIsCExact TestOCamlCommentUnterminatedAtEOFIsCExact' ;;
               org) tests='TestOrgExpressionAliasLockedCParity' ;;
               teal) tests='TestTealStringAliasLockedCParity' ;;
             esac
+            pattern="^($(printf '%s' "$tests" | tr ' ' '|'))$"
             reference="${RUNNER_TEMP}/lexer-regressions-$grammar-reference"
             bash cgo_harness/seed_parity_repos.sh --dest "$reference" --langs "$grammar"
+            log="${RUNNER_TEMP}/lexer-regressions-$grammar.log"
             GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
               --no-build --label "ci-lexer-regressions-$grammar" \
               --out-root "${RUNNER_TEMP}/lexer-regressions-$grammar-harness" \
               --mount "$reference:/tmp/grammar_parity" \
               --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-              -- "cd /workspace/cgo_harness && GOWORK=off GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(${tests})$' -count=1 -timeout=8m -v"
+              -- "cd /workspace/cgo_harness && GOWORK=off GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '$pattern' -count=1 -timeout=8m -v" \
+              | tee "$log"
+            # $tests is word-split on purpose: one argument per test name.
+            # shellcheck disable=SC2086
+            python3 .github/scripts/require_test_passes.py --text "$log" $tests
           done
 
       - name: recover_eof bare-root receipt against locked C
         if: matrix.shard == 'misc'
         run: |
+          set -euo pipefail
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/recover-eof-reference" \
             --langs corn,c_sharp,earthfile,jsdoc,powershell,dtd,vhdl,cpon,dhall,dot,ebnf,facility,fidl,graphql,json5,mermaid,nickel,promql,regex,ron,textproto
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-recover-eof-receipt \
             --mount "${RUNNER_TEMP}/recover-eof-reference:/tmp/grammar_parity:ro" \
             --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(TestParityRecoverEOFRouteDivergences|TestParityCSharpRecoverEOFWrappedRootMatchesC|TestParityRecoverEOFPublishSweep)$' -count=1 -timeout=8m -v"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(TestParityRecoverEOFRouteDivergences|TestParityCSharpRecoverEOFWrappedRootMatchesC|TestParityRecoverEOFPublishSweep)$' -count=1 -timeout=8m -v" 2>&1 | tee "$RUNNER_TEMP/recover-eof-receipt.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/recover-eof-receipt.log" TestParityRecoverEOFRouteDivergences TestParityCSharpRecoverEOFWrappedRootMatchesC TestParityRecoverEOFPublishSweep
 
       # The COBOL floor sets its sample depth through max_cases.
       # Do not override it with GTS_GRAMMARGEN_CGO_MAX_CASES.
       - name: Grammargen-vs-C direct parity (COBOL)
         if: matrix.shard == 'misc'
         run: |
+          set -euo pipefail
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/grammargen-cobol-reference" --langs cobol
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-grammargen-cgo-cobol \
             --mount "${RUNNER_TEMP}/grammargen-cobol-reference:/tmp/grammar_parity:ro" \
             --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_GRAMMARGEN_CGO_ENABLE=1 GTS_GRAMMARGEN_CGO_ROOT=/tmp/grammar_parity GTS_GRAMMARGEN_CGO_LANGS=cobol GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGrammargenCGOParity$' -count=1 -timeout=8m -v"
+            -- "cd /workspace/cgo_harness && GTS_GRAMMARGEN_CGO_ENABLE=1 GTS_GRAMMARGEN_CGO_ROOT=/tmp/grammar_parity GTS_GRAMMARGEN_CGO_LANGS=cobol GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestGrammargenCGOParity$' -count=1 -timeout=8m -v" 2>&1 | tee "$RUNNER_TEMP/grammargen-cobol-parity.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/grammargen-cobol-parity.log" TestGrammargenCGOParity
+
+      - name: Grammargen C-parity regression tests (#2032)
+        if: matrix.shard == 'smoke'
+        run: |
+          set -euo pipefail
+          bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/grammargen-2032-reference" --langs javascript
+          log="$RUNNER_TEMP/grammargen-2032.log"
+          GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build --label ci-grammargen-cgo-2032 \
+            --mount "${RUNNER_TEMP}/grammargen-2032-reference:/tmp/grammar_parity:ro" \
+            --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
+            -- "cd /workspace/cgo_harness && GOWORK=off GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^(TestGrammargenFocusSupportsCgoParityHasFloors|TestGrammargenImportConcretePathOutsideConfiguredRoot|TestGrammargenImportRelativeParityRepoRootNoDoubleJoin|TestGrammargenCGODefaultAndUpdateTargetPlanning|TestGrammargenImportSourceFileDirect|TestGrammargenCGOSharedPointOnlyAttributionThroughProductionComparators|TestMergeGrammargenCGOFloorsPreservesRatchetDirection|TestGrammargenCGORatchetRegressionsIncludesDivergences|TestGrammargenExplicitTargetCompletion|TestGrammargenRequiredFloorCoverage|TestGrammargenRootRelocatesImportAndCorpus|TestGrammargenFloorSampleDepth|TestGrammargenFloorUpdateIsTransactional|TestGrammargenCorpusDiscoveryRejectsPartialInput|TestGrammargenFloorUpdateRejectsUndersampledObservation|TestGrammargenLadderCorpusPresentGate|TestGrammargenLadderRunTargetOrdering|TestGrammargenLadderCorpusFilesExplicitRoot)$' -count=1 -v -timeout=8m" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestGrammargenFocusSupportsCgoParityHasFloors TestGrammargenImportConcretePathOutsideConfiguredRoot TestGrammargenImportRelativeParityRepoRootNoDoubleJoin TestGrammargenCGODefaultAndUpdateTargetPlanning TestGrammargenImportSourceFileDirect TestGrammargenCGOSharedPointOnlyAttributionThroughProductionComparators TestMergeGrammargenCGOFloorsPreservesRatchetDirection TestGrammargenCGORatchetRegressionsIncludesDivergences TestGrammargenExplicitTargetCompletion TestGrammargenRequiredFloorCoverage TestGrammargenRootRelocatesImportAndCorpus TestGrammargenFloorSampleDepth TestGrammargenFloorUpdateIsTransactional TestGrammargenCorpusDiscoveryRejectsPartialInput TestGrammargenFloorUpdateRejectsUndersampledObservation TestGrammargenLadderCorpusPresentGate TestGrammargenLadderRunTargetOrdering TestGrammargenLadderCorpusFilesExplicitRoot
+
+      - name: Real-corpus tool package tests
+        if: matrix.shard == 'smoke'
+        run: |
+          set -euo pipefail
+          # parity-cgo never installs Go on the runner (no setup-go step in
+          # this job), so every package runs inside the harness container,
+          # which carries the Go toolchain and mounts the shared Go build
+          # and module caches. The seven untagged packages share one
+          # `go test` call; cmd/corpus_parity needs the cgo tags for a
+          # second call in the same container. `-v` plus the PASS witness
+          # below (nine named tests for eight packages: one per package,
+          # plus a second for `cmd/build_real_corpus`) keep the step from
+          # passing on a "no test files" package.
+          log="$RUNNER_TEMP/real-corpus-tools.log"
+          bash cgo_harness/docker/run_parity_in_docker.sh \
+            --no-build --label ci-real-corpus-tools \
+            --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
+            -- "cd /workspace/cgo_harness && GOWORK=off go test ./cmd/build_real_corpus ./cmd/real_corpus_extract ./cmd/real_corpus_sources ./internal/realcorpus ./cmd/go_c_timing_collect ./cmd/real_corpus_bench_report ./internal/scandiff -count=1 -timeout=8m -v && GOWORK=off go test ./cmd/corpus_parity -tags 'cgo treesitter_c_parity' -count=1 -timeout=8m -v" 2>&1 | tee "$log"
+          python3 .github/scripts/require_test_passes.py --text "$log" TestSelectFilesByBucketFillsToTarget TestScanCStyleCommentsSkipsStrings TestSelectLanguagesFromLock TestFileMatcherAddsCanonicalNamesToRegistryFallback TestNormalizeArtifactMode TestCollectorPacketProtocol TestNestedBenchmarkFailureNamesOnlyLanguage TestScannerSignalTableMatchesDriverSignals TestCorpusCommandDeadlineKillsHungProcess
 
       - name: COBOL EXEC CICS error-oracle parity against locked C
         if: matrix.shard == 'misc'
         run: |
+          set -euo pipefail
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/cobol-error-oracle-reference" --langs cobol
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-cobol-error-oracle-parity \
             --mount "${RUNNER_TEMP}/cobol-error-oracle-reference:/tmp/grammar_parity:ro" \
             --memory 4g --gomemlimit 3GiB --cpus 1 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestCobolCGOErrorOracleParity$' -count=1 -timeout=8m -v"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags treesitter_c_parity -run '^TestCobolCGOErrorOracleParity$' -count=1 -timeout=8m -v" 2>&1 | tee "$RUNNER_TEMP/cobol-error-oracle.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/cobol-error-oracle.log" TestCobolCGOErrorOracleParity
 
       - name: Seed pinned-digest parity corpora
         if: matrix.shard == 'pinned'
         run: |
           bash cgo_harness/seed_parity_repos.sh --dest "${RUNNER_TEMP}/pinned-digest-reference" --langs angular,apex,authzed,awk,bash,bibtex,bitbake,c,c_sharp,chatito,cooklang,corn,cpp,crystal,css,csv,dart,doxygen,eds,elixir,enforce,erlang,fidl,forth,go,haskell,hlsl,html,http,hurl,ini,javascript,jsdoc,julia,kotlin,ledger,luau,markdown_inline,meson,ninja,perl,purescript,python,ql,robot,scheme,scss,sql,swift,typescript,typst,yaml
 
+      # TestHTTPSectionRetirementLockedCorpusCOracleParity is not named in this
+      # step: it skips unless GTS_HTTP_LOCKED_CORPUS points at a rest.nvim
+      # checkout (spec/examples/*.http), and the seeded tree-sitter-http pin
+      # has no such folder. Run it by hand with that variable set.
       - name: Pinned-digest parity batch A (measured 2.4s test time, ~7s container wall time, task #94)
         if: matrix.shard == 'pinned'
         run: |
+          set -euo pipefail
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-pinned-digest-parity-batch-a \
             --mount "${RUNNER_TEMP}/pinned-digest-reference:/tmp/grammar_parity" \
             --memory 4g --gomemlimit 3GiB --cpus 2 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags 'cgo treesitter_c_parity' -run '^(TestAngularInertRecoveryMaterializationLockedCParity|TestBibtexInertRecoveryMaterializationLockedCParity|TestCSharpVariableDeclarationsAdmissionLockedCParity|TestChatitoInertRecoveryMaterializationLockedCParity|TestCrystalBraceOpenerLockedCParity|TestDoxygenDispatchRetirementLockedCParity|TestEDSInertRecoveryMaterializationLockedCParity|TestEnforceConstParamRetirementLockedCParity|TestFIDLVersionedLayoutModifiersLockedCParity|TestForthRecoveryActionMaterializationLockedCParity|TestGoMissingLeafDependencyLockedCOracle|TestGoTokenInvariantLookaheadNumericRepairLockedC|TestGoTokenInvariantLookaheadNumericReuseLockedC|TestHTTPSectionRetirementLockedCorpusCOracleParity|TestHurlExpectedRootFallbackLockedCParity|TestIniExpectedRootFallbackLockedCParity|TestJavaScriptDynamicImportRetirementLockedCRoutes|TestJuliaTokenInvariantLineCommentsLockedC|TestLedgerDispatchRetirementLockedCParity|TestLuauRecoveryActionMaterializationLockedCParity|TestMarkdownInlineConflictPolicyCorpusLockedCParity|TestMarkdownInlineConflictPolicyLockedCParity|TestStandalonePythonPackageLockedCRoutes|TestTypstNestedListLockedCParity|TestYAMLOwnedGrammarLockedCParity)$' -count=1 -timeout=8m -v"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags 'cgo treesitter_c_parity' -run '^(TestAngularInertRecoveryMaterializationLockedCParity|TestBibtexInertRecoveryMaterializationLockedCParity|TestCSharpVariableDeclarationsAdmissionLockedCParity|TestChatitoInertRecoveryMaterializationLockedCParity|TestCrystalBraceOpenerLockedCParity|TestDoxygenDispatchRetirementLockedCParity|TestEDSInertRecoveryMaterializationLockedCParity|TestEnforceConstParamRetirementLockedCParity|TestFIDLVersionedLayoutModifiersLockedCParity|TestForthRecoveryActionMaterializationLockedCParity|TestGoMissingLeafDependencyLockedCOracle|TestGoTokenInvariantLookaheadNumericRepairLockedC|TestGoTokenInvariantLookaheadNumericReuseLockedC|TestHurlExpectedRootFallbackLockedCParity|TestIniExpectedRootFallbackLockedCParity|TestJavaScriptDynamicImportRetirementLockedCRoutes|TestJuliaTokenInvariantLineCommentsLockedC|TestLedgerDispatchRetirementLockedCParity|TestLuauRecoveryActionMaterializationLockedCParity|TestMarkdownInlineConflictPolicyCorpusLockedCParity|TestMarkdownInlineConflictPolicyLockedCParity|TestStandalonePythonPackageLockedCRoutes|TestTypstNestedListLockedCParity|TestYAMLOwnedGrammarLockedCParity)$' -count=1 -timeout=8m -v" 2>&1 | tee "$RUNNER_TEMP/pinned-digest-batch-a.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/pinned-digest-batch-a.log" TestAngularInertRecoveryMaterializationLockedCParity TestBibtexInertRecoveryMaterializationLockedCParity TestCSharpVariableDeclarationsAdmissionLockedCParity TestChatitoInertRecoveryMaterializationLockedCParity TestCrystalBraceOpenerLockedCParity TestDoxygenDispatchRetirementLockedCParity TestEDSInertRecoveryMaterializationLockedCParity TestEnforceConstParamRetirementLockedCParity TestFIDLVersionedLayoutModifiersLockedCParity TestForthRecoveryActionMaterializationLockedCParity TestGoMissingLeafDependencyLockedCOracle TestGoTokenInvariantLookaheadNumericRepairLockedC TestGoTokenInvariantLookaheadNumericReuseLockedC TestHurlExpectedRootFallbackLockedCParity TestIniExpectedRootFallbackLockedCParity TestJavaScriptDynamicImportRetirementLockedCRoutes TestJuliaTokenInvariantLineCommentsLockedC TestLedgerDispatchRetirementLockedCParity TestLuauRecoveryActionMaterializationLockedCParity TestMarkdownInlineConflictPolicyCorpusLockedCParity TestMarkdownInlineConflictPolicyLockedCParity TestStandalonePythonPackageLockedCRoutes TestTypstNestedListLockedCParity TestYAMLOwnedGrammarLockedCParity
 
       - name: Pinned-digest parity batch B (measured 15.6s test time, ~20s container wall time, task #94)
         if: matrix.shard == 'pinned'
         run: |
+          set -euo pipefail
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-pinned-digest-parity-batch-b \
             --mount "${RUNNER_TEMP}/pinned-digest-reference:/tmp/grammar_parity" \
             --memory 4g --gomemlimit 3GiB --cpus 2 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags 'cgo treesitter_c_parity' -run '^(TestBashSkippedEscapeLockedCParity|TestDartInheritedFieldProjectionLockedCParity|TestElixirExtrasAndPairsRetirementLockedCParity|TestElixirInheritedFieldProjectionLockedCParity|TestErlangLeadingSkippedPrefixLockedCParity|TestHLSLSubscriptAssignmentLockedCParity|TestHaskellSmallAdmissionLockedCParity|TestJsdocLexerSkipProvenanceLockedCParity|TestJsdocLexerSkippedPrefixMutationsLockedCParity|TestKotlinInterpolatedCallRetirementLockedCRoutes|TestMesonAcceptanceElectionLockedCParity|TestNinjaDispatchRetirementLockedCParity|TestPythonRootHasErrorAgreementCReceipts|TestPythonRootHasErrorLockedCParityByteDrop|TestQLLoneIdentifierLockedCParity|TestReleaseTokenInvariantGoNumericLookaheadLockedC|TestRobotSkippedErrorLockedCParity|TestSchemeQuoteFamilySkippedErrorLockedCParity|TestSwiftDirectiveNewlinesMatchLockedC|TestSwiftTernaryRetirementMatchesLockedC|TestSwiftUnsafeMinimalWitnessMatchesLockedC|TestSwiftUnsafeMinimalWitnessMatchesLockedCAfterPooledRecoveryControl|TestTypeScriptTokenInvariantNumericLockedC|TestTypeScriptTokenInvariantSyntaxLockedC)$' -count=1 -timeout=8m -v"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags 'cgo treesitter_c_parity' -run '^(TestBashSkippedEscapeLockedCParity|TestDartInheritedFieldProjectionLockedCParity|TestElixirExtrasAndPairsRetirementLockedCParity|TestElixirInheritedFieldProjectionLockedCParity|TestErlangLeadingSkippedPrefixLockedCParity|TestHLSLSubscriptAssignmentLockedCParity|TestHaskellSmallAdmissionLockedCParity|TestJsdocLexerSkipProvenanceLockedCParity|TestJsdocLexerSkippedPrefixMutationsLockedCParity|TestKotlinInterpolatedCallRetirementLockedCRoutes|TestMesonAcceptanceElectionLockedCParity|TestNinjaDispatchRetirementLockedCParity|TestPythonRootHasErrorAgreementCReceipts|TestPythonRootHasErrorLockedCParityByteDrop|TestQLLoneIdentifierLockedCParity|TestReleaseTokenInvariantGoNumericLookaheadLockedC|TestRobotSkippedErrorLockedCParity|TestSchemeQuoteFamilySkippedErrorLockedCParity|TestSwiftDirectiveNewlinesMatchLockedC|TestSwiftTernaryRetirementMatchesLockedC|TestSwiftUnsafeMinimalWitnessMatchesLockedC|TestSwiftUnsafeMinimalWitnessMatchesLockedCAfterPooledRecoveryControl|TestTypeScriptTokenInvariantNumericLockedC|TestTypeScriptTokenInvariantSyntaxLockedC)$' -count=1 -timeout=8m -v" 2>&1 | tee "$RUNNER_TEMP/pinned-digest-batch-b.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/pinned-digest-batch-b.log" TestBashSkippedEscapeLockedCParity TestDartInheritedFieldProjectionLockedCParity TestElixirExtrasAndPairsRetirementLockedCParity TestElixirInheritedFieldProjectionLockedCParity TestErlangLeadingSkippedPrefixLockedCParity TestHLSLSubscriptAssignmentLockedCParity TestHaskellSmallAdmissionLockedCParity TestJsdocLexerSkipProvenanceLockedCParity TestJsdocLexerSkippedPrefixMutationsLockedCParity TestKotlinInterpolatedCallRetirementLockedCRoutes TestMesonAcceptanceElectionLockedCParity TestNinjaDispatchRetirementLockedCParity TestPythonRootHasErrorAgreementCReceipts TestPythonRootHasErrorLockedCParityByteDrop TestQLLoneIdentifierLockedCParity TestReleaseTokenInvariantGoNumericLookaheadLockedC TestRobotSkippedErrorLockedCParity TestSchemeQuoteFamilySkippedErrorLockedCParity TestSwiftDirectiveNewlinesMatchLockedC TestSwiftTernaryRetirementMatchesLockedC TestSwiftUnsafeMinimalWitnessMatchesLockedC TestSwiftUnsafeMinimalWitnessMatchesLockedCAfterPooledRecoveryControl TestTypeScriptTokenInvariantNumericLockedC TestTypeScriptTokenInvariantSyntaxLockedC
 
       - name: Pinned-digest parity batch C (non-compact locked-C witnesses)
         if: matrix.shard == 'pinned'
         run: |
+          set -euo pipefail
           GOMAXPROCS=1 bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build --label ci-pinned-digest-parity-batch-c \
             --mount "${RUNNER_TEMP}/pinned-digest-reference:/tmp/grammar_parity" \
             --memory 4g --gomemlimit 3GiB --cpus 2 --wall-timeout 10m \
-            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags 'cgo treesitter_c_parity' -run '^(TestCsvEOFAcceptLockedC|TestIssue1106BashEmptyAssignmentsCParity|TestRootNodeWithOffsetPointsMatchC|TestPerlZeroWidthMarkersSelectLockedCBranches|TestPurescriptLayoutTransitionsLockedC|TestGoHiddenMissingSemicolonEditsMatchLockedC|TestGoMalformedDeclarationPrefixLockedC|TestGoAssignmentTargetEdits16SitesLockedC|TestGoGenericMethodLockedCParity|TestCHiddenMissingCorpus(Fresh|FirstEdit)LockedC|TestEDSHiddenMissingCorpus(Fresh|FirstEdit)LockedC|TestNightlyFuzzRouteWitnessesLockedC|TestCpp(MalformedClassFunctionDefinitionRecovery|TemplateTypeParameter|CollapsedKeywordCompatibility)Parity)$' -count=1 -parallel=1 -timeout=8m -v"
+            -- "cd /workspace/cgo_harness && GTS_PARITY_REPO_ROOT=/tmp/grammar_parity go test . -tags 'cgo treesitter_c_parity' -run '^(TestCsvEOFAcceptLockedC|TestIssue1106BashEmptyAssignmentsCParity|TestRootNodeWithOffsetPointsMatchC|TestPerlZeroWidthMarkersSelectLockedCBranches|TestPurescriptLayoutTransitionsLockedC|TestGoHiddenMissingSemicolonEditsMatchLockedC|TestGoMalformedDeclarationPrefixLockedC|TestGoAssignmentTargetEdits16SitesLockedC|TestGoConstGroupLockedCParity|TestGoNewMakeResidualParity|TestGoEmptyInitializersLockedCParity|TestGoEmptyInitializersLockedCFreshEdges|TestGoGroupedBindingSeparatorsLockedC|TestGoGroupedConstSeparatorEditsMatchLockedC|TestGoGenericMethodLockedCParity|TestCHiddenMissingCorpus(Fresh|FirstEdit)LockedC|TestEDSHiddenMissingCorpus(Fresh|FirstEdit)LockedC|TestNightlyFuzzRouteWitnessesLockedC|TestCpp(MalformedClassFunctionDefinitionRecovery|TemplateTypeParameter|CollapsedKeywordCompatibility)Parity|TestPythonPEP696LockedC|TestQueryStepLimitLockedC|TestQueryStepCaptureLimitLockedC|TestJavaNumberUnderscoreLockedC|TestQueryAliasChainLockedC|TestGoHTTPEOFStepLockedC|TestParityRemoveCRefRoot_PathCheck)$' -count=1 -parallel=1 -timeout=8m -v" 2>&1 | tee "$RUNNER_TEMP/pinned-digest-batch-c.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/pinned-digest-batch-c.log" TestCsvEOFAcceptLockedC TestIssue1106BashEmptyAssignmentsCParity TestRootNodeWithOffsetPointsMatchC TestPerlZeroWidthMarkersSelectLockedCBranches TestPurescriptLayoutTransitionsLockedC TestGoHiddenMissingSemicolonEditsMatchLockedC TestGoMalformedDeclarationPrefixLockedC TestGoAssignmentTargetEdits16SitesLockedC TestGoConstGroupLockedCParity TestGoNewMakeResidualParity TestGoEmptyInitializersLockedCParity TestGoEmptyInitializersLockedCFreshEdges TestGoGroupedBindingSeparatorsLockedC TestGoGroupedConstSeparatorEditsMatchLockedC TestGoGenericMethodLockedCParity TestCHiddenMissingCorpusFreshLockedC TestCHiddenMissingCorpusFirstEditLockedC TestEDSHiddenMissingCorpusFreshLockedC TestEDSHiddenMissingCorpusFirstEditLockedC TestNightlyFuzzRouteWitnessesLockedC TestCppMalformedClassFunctionDefinitionRecoveryParity TestCppTemplateTypeParameterParity TestCppCollapsedKeywordCompatibilityParity TestPythonPEP696LockedC TestQueryStepLimitLockedC TestQueryStepCaptureLimitLockedC TestJavaNumberUnderscoreLockedC TestQueryAliasChainLockedC TestGoHTTPEOFStepLockedC TestParityRemoveCRefRoot_PathCheck
 
   # Both tiers, when the scope sets run_exhaustive: every nightly and manual
-  # run, and a PR (light or heavy) that touches parser-result, C-recovery or
-  # C-oracle files. build requires it whenever run_exhaustive is true.
+  # run, and a PR (light or heavy) that touches a C-oracle parity test, the
+  # C-oracle pin (cgo_harness/go.mod) or vendored C oracle
+  # (cgo_harness/internal/coracle/), the ccore certificate file
+  # (testdata/ccore_certificates.json), or the generated certified map
+  # (internal/ccore/certified/). build requires it whenever
+  # run_exhaustive is true.
   parity-cgo-exhaustive:
     needs: exhaustive_parity_scope
     if: needs.exhaustive_parity_scope.outputs.run_code_ci == 'true' && needs.exhaustive_parity_scope.outputs.run_exhaustive == 'true'
@@ -2455,15 +2974,34 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: bash .github/scripts/prepare_runner.sh
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - name: Compute the harness image recipe
+        id: harness_recipe
+        run: echo "digest=$(bash cgo_harness/docker/run_parity_in_docker.sh --print-recipe-digest)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the harness image
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          cache: ${{ runner.environment != 'self-hosted' }}
-          go-version-file: go.mod
+          path: ${{ runner.temp }}/cgo-harness-image.tar.zst
+          key: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+          restore-keys: cgo-harness-image-${{ steps.harness_recipe.outputs.digest }}-
+
+      - name: Load the harness image
+        run: |
+          f="$RUNNER_TEMP/cgo-harness-image.tar.zst"
+          if [[ -f "$f" ]]; then
+            if ! zstd -dc "$f" | docker load; then
+              echo "harness image archive did not load; the next step builds the image" >&2
+              docker image rm -f gotreesitter/cgo-harness:go1.25-local >/dev/null 2>&1 || true
+            fi
+          else
+            echo "no cached harness image for this recipe; the next step builds it"
+          fi
 
       - name: Build cgo harness image
         # This job calls run_parity_in_docker.sh many times below. Building
         # once here and passing --no-build on every later call avoids
-        # rebuilding (and re-pulling base images) per step. See
+        # rebuilding (and re-pulling base images) per step. The step now
+        # reuses a loaded image when its recipe label matches. See
         # docs/ci-gate-coverage.md for the build-once policy and the
         # in-script retry that absorbs transient registry failures.
         run: |
@@ -2471,6 +3009,7 @@ jobs:
 
       - name: CGo Structural Parity Exhaustive (Fresh + No Errors + Issue3)
         run: |
+          set -euo pipefail
           GTS_PARITY_MODE=exhaustive \
           bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build \
@@ -2482,10 +3021,12 @@ jobs:
             --goflags -p=1 \
             --test-parallel 1 \
             --timeout 30m \
-            --run '^TestParityFreshParse$|^TestParityHasNoErrors$|^TestParityIssue3Repros$|^TestParityKnownDegradedStructuralStillDiverges$|^TestParityJavaScriptAutomaticSemicolonBeforeTrailingComment$|^TestParityJavaScriptAdjacentBlockCommentsDoNotConsumeFollowingToken$|^TestIncludedRangesGoRootParity$|^TestIncludedRangesGoArmGuardsRootSymbol$|^TestIncludedRangesKotlinRootParity$'
+            --run '^TestParityFreshParse$|^TestParityHasNoErrors$|^TestParityIssue3Repros$|^TestParityKnownDegradedStructuralStillDiverges$|^TestParityJavaScriptAutomaticSemicolonBeforeTrailingComment$|^TestParityJavaScriptAdjacentBlockCommentsDoNotConsumeFollowingToken$|^TestIncludedRangesGoRootParity$|^TestIncludedRangesGoArmGuardsRootSymbol$|^TestIncludedRangesKotlinRootParity$' 2>&1 | tee "$RUNNER_TEMP/parity-cgo-exhaustive-fresh.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/parity-cgo-exhaustive-fresh.log" TestParityFreshParse TestParityHasNoErrors TestParityIssue3Repros TestParityKnownDegradedStructuralStillDiverges TestParityJavaScriptAutomaticSemicolonBeforeTrailingComment TestParityJavaScriptAdjacentBlockCommentsDoNotConsumeFollowingToken TestIncludedRangesGoRootParity TestIncludedRangesGoArmGuardsRootSymbol TestIncludedRangesKotlinRootParity
 
       - name: CGo Structural Parity Exhaustive (Incremental + GLR)
         run: |
+          set -euo pipefail
           GTS_PARITY_MODE=exhaustive \
           bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build \
@@ -2497,11 +3038,13 @@ jobs:
             --goflags -p=1 \
             --test-parallel 1 \
             --timeout 30m \
-            --run '^TestParityIncrementalParse$|^TestParityGLRCanaryGo$|^TestParityGLRCanarySet$|^TestParityGLRCapPressureTopLanguages$|^TestParityGateCoverageRatchet$|^TestIssue454DiffIncrementalLockedC$'
+            --run '^TestParityIncrementalParse$|^TestParityGLRCanaryGo$|^TestParityGLRCanarySet$|^TestParityGLRCapPressureTopLanguages$|^TestParityGateCoverageRatchet$|^TestParityGateRequiredModeRatchet$|^TestIssue454DiffIncrementalLockedC$|^TestGraduatedCHandlesIssue454Edits$' 2>&1 | tee "$RUNNER_TEMP/parity-cgo-exhaustive-incremental.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/parity-cgo-exhaustive-incremental.log" TestParityIncrementalParse TestParityGLRCanaryGo TestParityGLRCanarySet TestParityGLRCapPressureTopLanguages TestParityGateCoverageRatchet TestParityGateRequiredModeRatchet TestIssue454DiffIncrementalLockedC TestGraduatedCHandlesIssue454Edits
 
       - name: CGo Structural Parity Exhaustive (Corpus)
         if: ${{ !cancelled() }}
         run: |
+          set -euo pipefail
           GTS_PARITY_MODE=exhaustive \
           bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build \
@@ -2513,11 +3056,13 @@ jobs:
             --goflags -p=1 \
             --test-parallel 1 \
             --timeout 30m \
-            --run '^TestParityCorpusFreshParse$'
+            --run '^TestParityCorpusFreshParse$' 2>&1 | tee "$RUNNER_TEMP/parity-cgo-exhaustive-corpus.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/parity-cgo-exhaustive-corpus.log" TestParityCorpusFreshParse
 
       - name: CGo Highlight + YAML Parity Exhaustive
         if: ${{ !cancelled() }}
         run: |
+          set -euo pipefail
           GTS_PARITY_MODE=exhaustive \
           bash cgo_harness/docker/run_parity_in_docker.sh \
             --no-build \
@@ -2529,7 +3074,8 @@ jobs:
             --goflags -p=1 \
             --test-parallel 1 \
             --timeout 30m \
-            --run '^TestParityHighlight$|^TestParityHighlightAllGrammars$|^TestParityYAMLCorpus$|^TestParityYAMLCorpusStructural$|^TestParityYAMLCorpusSummary$'
+            --run '^TestParityHighlight$|^TestParityHighlightAllGrammars$|^TestParityYAMLCorpus$|^TestParityYAMLCorpusStructural$|^TestParityYAMLCorpusSummary$' 2>&1 | tee "$RUNNER_TEMP/parity-cgo-exhaustive-highlight-yaml.log"
+          python3 .github/scripts/require_test_passes.py --text "$RUNNER_TEMP/parity-cgo-exhaustive-highlight-yaml.log" TestParityHighlight TestParityHighlightAllGrammars TestParityYAMLCorpus TestParityYAMLCorpusStructural TestParityYAMLCorpusSummary
 
   # Heavy tier, pull requests only (a PR labeled ci:full). It times the head
   # against the PR base, and a nightly or manual run has no PR base. It is

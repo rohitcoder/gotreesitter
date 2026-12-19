@@ -77,6 +77,41 @@ overlay, and the C oracle regenerates `src/parser.c` with `tree-sitter 0.27.1`
 so both sides match `TableBuilderTreeSitter`. Keep the C oracle patch until the
 pinned upstream Go commit includes `type_parameters` on `method_declaration`.
 
+`tree-sitter-go-syntax.patch` applies after the Go method patch. Its first hunk
+allows the last `const_spec` to end directly before `)` while still requiring
+a separator between specs, as in `tree-sitter/tree-sitter-go#206`. The Go DSL
+uses `applyGoConstGroupTerminators` for the same rule. Remove this hunk when
+the pinned Go grammar accepts `const ( F = 1 )` and `const ( G = 1; H = 2 )`
+without accepting `const ( G = 1 H = 2 )`.
+
+The next three hunks mirror `tree-sitter/tree-sitter-go#205` and
+`applyGoEmptyInitializers`. The `if`, expression switch and type switch
+headers accept a semicolon without a preceding simple statement. Remove
+these hunks when the Go pin accepts empty initializers in all three headers
+and still requires an `if` condition.
+
+The last hunk mirrors `tree-sitter/tree-sitter-go#202` and
+`applyGoNewExpressionArguments`. It accepts Go 1.26 expressions such as
+`new(42)` while preferring a type when both readings are possible. That
+upstream pull request was still open when checked on 14 December 2026, so
+this hunk carries a grammar change ahead of upstream. Remove that hunk when
+the pinned grammar handles these expressions itself.
+
+The upstream pull requests `tree-sitter/tree-sitter-go#205` and
+`tree-sitter/tree-sitter-go#206` were also open and not merged on
+14 December 2026. Every hunk of this patch therefore carries a grammar change
+ahead of upstream (#206, #205 and #202), and the patched `grammar.js` differs
+from the pinned file only by the method patch and these three changes.
+
+`tree-sitter-python-pep696-type-parameters.patch` adds PEP 696 type parameter
+defaults (`[T = int]`, `[T: Bound = int]`, `[*Ts = *tuple[...]]`, `[**P = [...]]`)
+to generic `function_definition`, `class_definition`, and `type_alias_statement`
+declarations, matching `tree-sitter/tree-sitter-python#366` and the owned
+Python DSL (`grammargen/python_tablebuild.go`, `applyPythonPEP696TypeParameterDefaults`).
+The C oracle regenerates `src/parser.c` with `tree-sitter 0.27.1` so both sides
+match `TableBuilderTreeSitter`. Remove this patch when the pinned upstream Python
+grammar includes PEP 696 type parameter defaults.
+
 `tree-sitter-make-function-variables.patch` accepts bare variable references
 whose names also name builtin functions, such as `$(file)`, `${dir}` and
 `$(foreach file,files,$(file))`. It aliases the existing function-name tokens
@@ -85,14 +120,17 @@ and their argument boundaries intact. It also accepts `export` as a literal
 target when a rule separator touches it, so `export:` has a `targets (word)`
 node. GNU Make reads a whitespace-delimited `export` as a directive, so
 `export : dep` and `export NAME := value` remain export directives.
-The pinned C grammar has the same gaps;
-this is a grammar overlay, not a Go runtime recovery exception.
+A final comma in a function call can stand for an empty argument, as in
+`$(if $(OPT),--opt $(OPT),)`. In recipes and `!=` shell assignments, `$$`
+takes precedence as an escape. This leaves `$$(cmd 2>&1 | head -1)` to the
+shell while keeping single-dollar Make references visible inside it.
+Both the Go parser and the C oracle use this overlay.
 
 The Make repository has no npm lockfile. Regeneration requires
 `tree-sitter 0.24.7`, the version pinned by `cgo_harness/docker/Dockerfile`,
 and rejects a different version. Both blob extraction and C-oracle loading apply the same
 patch and generator. Remove the overlay after the pinned Make grammar includes
-both corrections, then refresh the blob and run the Make
+these corrections, then refresh the blob and run the Make
 regression, corpus and Go/C parity tests.
 
 `tree-sitter-fish-no-word-token.patch` drops `word: ($) => $.word` from the
@@ -157,6 +195,10 @@ patch to the pinned commit, run `tree-sitter generate`, then write the record:
 go run ./cmd/ts2go -lexexact-only -input <grammar>/src/parser.c \
   -output grammars/grammar_blobs/cairo.bin -outdir grammars
 ```
+
+`cmd/ts2go` writes the older gob format; `cmd/repack_blobs` converts a blob to
+GTSV3 after checking that every table is equal. That changes the blob's hash, so
+repack first and write the record last.
 
 It refuses to write a record when the blob and `parser.c` disagree. Run it for
 every change to either blob: a record is found by the blob's SHA-256, so a new

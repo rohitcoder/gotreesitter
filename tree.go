@@ -610,6 +610,10 @@ func (t *Tree) UTF16RangeForRange(r Range) (UTF16Range, bool) {
 }
 
 // UTF16SourceForNode returns the original UTF-16 code units covered by n.
+// It slices only a flat source stored on the current-document map: a
+// layered map published by EditUTF16 retains no flat source (only its
+// base and inserted segment), so it fails closed instead of slicing
+// the pre-edit source with post-edit coordinates.
 func (t *Tree) UTF16SourceForNode(n *Node) ([]uint16, bool) {
 	r0, r1 := (*engine.Tree)(unsafe.Pointer(t)).UTF16SourceForNode((*engine.Node)(unsafe.Pointer(n)))
 	return r0, r1
@@ -886,7 +890,16 @@ func DecodeUTF16Bytes(source []byte, order UTF16ByteOrder) ([]uint16, error) {
 }
 
 // DiffChangedRanges compares two syntax trees and returns the minimal
-// ranges where syntactic structure differs.
+// ranges where syntactic structure differs. When the old tree carries
+// recorded edits, the core route is used: it ports
+// ts_tree_get_changed_ranges (C/tree.c:114), whose iterator_compare
+// (C/get_changed_ranges.c:348) may skip equal-size, unmarked subtrees.
+// That skip is only sound under the C contract for that function --
+// the old tree was edited with every edit the new source contains and
+// the new tree parsed from it (or from that source). Two independently
+// parsed trees share no such edit history: with no edits recorded on
+// the old tree, clear HasChanges flags prove nothing about the new
+// tree's descendants, so the structural comparison below walks them.
 func DiffChangedRanges(oldTree *Tree, newTree *Tree) []Range {
 	r0 := engine.DiffChangedRanges((*engine.Tree)(unsafe.Pointer(oldTree)), (*engine.Tree)(unsafe.Pointer(newTree)))
 	return sliceCast[engine.Range, Range](r0)

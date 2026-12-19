@@ -21,7 +21,14 @@ import (
 	"strings"
 )
 
-const rootBudget = 16
+const rootBudget = 12
+
+// retiredRootTests lists root-level test functions that were intentionally
+// retired because the subsystem they tested was removed or moved out of this
+// repository. Keys are "<file>:<TestFunc>" and values record the reason / PR.
+var retiredRootTests = map[string]string{
+	"parser_test.go:TestFactWalkLinearArenaPeakCap": "syntax-fact extraction moved to m31labs.dev/canopy/pkg/facts (#2109)",
+}
 
 // adapterFiles is the named exception to "root files may only shrink" (owner
 // decision 6 of the ccore route design). Exactly these root file names may be
@@ -187,12 +194,26 @@ func checkTagAtoms(root string, files []string) error {
 }
 
 func checkRootAllowlistGrowth(root, base string, files []string) error {
+	if base == "" {
+		return fmt.Errorf("invalid base %q: empty base", base)
+	}
+	verify := exec.Command("git", "rev-parse", "--verify", base+"^{commit}")
+	verify.Dir = root
+	if out, err := verify.CombinedOutput(); err != nil {
+		return fmt.Errorf("invalid base %q: %w: %s", base, err, strings.TrimSpace(string(out)))
+	}
+	existsCmd := exec.Command("git", "cat-file", "-e", base+":cmd/v1layout/root_files.txt")
+	existsCmd.Dir = root
+	if err := existsCmd.Run(); err != nil {
+		// L0 introduces the first baseline: a valid commit that predates
+		// root_files.txt has no allowlist yet, so growth is not checked.
+		return nil
+	}
 	cmd := exec.Command("git", "show", base+":cmd/v1layout/root_files.txt")
 	cmd.Dir = root
 	output, err := cmd.Output()
 	if err != nil {
-		// L0 introduces the first baseline.
-		return nil
+		return fmt.Errorf("git show %s:cmd/v1layout/root_files.txt: %w", base, err)
 	}
 	allowed := map[string]bool{}
 	for _, name := range strings.Fields(string(output)) {
@@ -258,12 +279,12 @@ func first(items []string, n int) []string {
 	return items
 }
 
-func printNode(fset *token.FileSet, node any) string {
+func printNode(fset *token.FileSet, node any) (string, error) {
 	var out bytes.Buffer
 	if err := format.Node(&out, fset, node); err != nil {
-		panic(err)
+		return "", err
 	}
-	return strings.Join(strings.Fields(out.String()), " ")
+	return strings.Join(strings.Fields(out.String()), " "), nil
 }
 
 func apiSurface(root, tag string) ([]string, error) {
@@ -298,9 +319,17 @@ func apiSurface(root, tag string) ([]string, error) {
 				}
 				receiver := ""
 				if d.Recv != nil && len(d.Recv.List) > 0 {
-					receiver = printNode(fset, d.Recv.List[0].Type) + "."
+					recv, err := printNode(fset, d.Recv.List[0].Type)
+					if err != nil {
+						return nil, err
+					}
+					receiver = recv + "."
 				}
-				surface = append(surface, "func "+receiver+d.Name.Name+strings.TrimPrefix(printNode(fset, d.Type), "func"))
+				funcType, err := printNode(fset, d.Type)
+				if err != nil {
+					return nil, err
+				}
+				surface = append(surface, "func "+receiver+d.Name.Name+strings.TrimPrefix(funcType, "func"))
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					switch s := spec.(type) {
@@ -310,7 +339,11 @@ func apiSurface(root, tag string) ([]string, error) {
 							if s.Assign.IsValid() {
 								assignment = " = "
 							}
-							surface = append(surface, "type "+s.Name.Name+assignment+printNode(fset, s.Type))
+							typeStr, err := printNode(fset, s.Type)
+							if err != nil {
+								return nil, err
+							}
+							surface = append(surface, "type "+s.Name.Name+assignment+typeStr)
 						}
 					case *ast.ValueSpec:
 						for i, name := range s.Names {
@@ -319,10 +352,18 @@ func apiSurface(root, tag string) ([]string, error) {
 							}
 							line := d.Tok.String() + " " + name.Name
 							if s.Type != nil {
-								line += " " + printNode(fset, s.Type)
+								typeStr, err := printNode(fset, s.Type)
+								if err != nil {
+									return nil, err
+								}
+								line += " " + typeStr
 							}
 							if i < len(s.Values) {
-								line += " = " + printNode(fset, s.Values[i])
+								valueStr, err := printNode(fset, s.Values[i])
+								if err != nil {
+									return nil, err
+								}
+								line += " = " + valueStr
 							}
 							surface = append(surface, line)
 						}
@@ -443,6 +484,9 @@ func checkMoveInventory(root, base string) (int, error) {
 		}
 		var missing []string
 		for _, name := range dropped {
+			if _, retired := retiredRootTests[srcPath+":"+name]; retired {
+				continue
+			}
 			remaining := addedDests[name]
 			var eligible []int
 			for idx, d := range remaining {

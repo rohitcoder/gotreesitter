@@ -11,7 +11,7 @@ import (
 )
 
 // BlobSHA256 identifies the packaged grammar artifact.
-const BlobSHA256 = "1a15d320b03dd5743bbe2c51e67c1253ccd3209d99bc9f2ad3f650e0beab757a"
+const BlobSHA256 = "d56615f812adba61bdb4b06ea34a5490d070d052be77724e74813f9af22c0606"
 
 func init() {
 	grammarruntime.RegisterCairoSupport()

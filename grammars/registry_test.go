@@ -287,19 +287,26 @@ func TestAuditParseSupportIncludesRustDFA(t *testing.T) {
 }
 
 func TestBuiltinLanguagesAdvertiseTS2GoBlobSource(t *testing.T) {
-	entry := DetectLanguage("main.py")
-	if entry == nil {
+	rs := DetectLanguage("main.rs")
+	if rs == nil {
+		t.Fatal("expected Rust language for main.rs")
+	}
+	if rs.GrammarSource != GrammarSourceTS2GoBlob {
+		t.Fatalf("Rust GrammarSource = %q, want %q", rs.GrammarSource, GrammarSourceTS2GoBlob)
+	}
+	py := DetectLanguage("main.py")
+	if py == nil {
 		t.Fatal("expected Python language for main.py")
 	}
-	if entry.GrammarSource != GrammarSourceTS2GoBlob {
-		t.Fatalf("Python GrammarSource = %q, want %q", entry.GrammarSource, GrammarSourceTS2GoBlob)
+	if py.GrammarSource != GrammarSourceGrammargenBlob {
+		t.Fatalf("Python GrammarSource = %q, want %q", py.GrammarSource, GrammarSourceGrammargenBlob)
 	}
 }
 
 func TestRegisterExtensionMarksGrammargenSource(t *testing.T) {
 	_ = AllLanguages()
 
-	oldRegistry := append([]LangEntry(nil), registry...)
+	oldRegistry := append([]*LangEntry(nil), registry...)
 	oldResolved := highlightInheritanceResolved
 	oldAliases := make(map[string]string, len(extensionAliases))
 	for k, v := range extensionAliases {
@@ -660,6 +667,103 @@ func TestDetectLanguageByShebangComprehensive(t *testing.T) {
 	}
 }
 
+func TestDetectLanguageMultiDotLinguistExtensions(t *testing.T) {
+	tests := []struct {
+		filename string
+		wantName string
+	}{
+		// Multi-dot linguist extensions not shadowed by a registry
+		// extension: neither ".app.src" nor ".src" is registered, and
+		// neither ".erb.deface" nor ".deface" is registered, so these
+		// only resolve via the longest-first linguist suffix check.
+		{"myapp.app.src", "erlang"},
+		{"view.erb.deface", "embedded_template"},
+		// Case-insensitive via strings.ToLower on the suffix.
+		{"MyApp.APP.SRC", "erlang"},
+		// ".blade.php" is also a registry extension for blade and the
+		// longest linguist entry; either path must resolve to blade,
+		// not php.
+		{"view.blade.php", "blade"},
+	}
+	for _, tt := range tests {
+		if !isRegisteredLanguage(tt.wantName) {
+			continue
+		}
+		got := DetectLanguage(tt.filename)
+		if got == nil {
+			t.Errorf("DetectLanguage(%q) = nil, want %q", tt.filename, tt.wantName)
+		} else if got.Name != tt.wantName {
+			t.Errorf("DetectLanguage(%q) = %q, want %q", tt.filename, got.Name, tt.wantName)
+		}
+	}
+}
+
+func TestShebangPrefixMatchesBoundary(t *testing.T) {
+	tests := []struct {
+		firstLine string
+		shebang   string
+		want      bool
+	}{
+		{"#!/usr/bin/env python", "#!/usr/bin/env python", true},
+		{"#!/usr/bin/env python3", "#!/usr/bin/env python3", true},
+		// The shorter entry must not prefix-match the longer interpreter.
+		{"#!/usr/bin/env python3", "#!/usr/bin/env python", false},
+		{"#!/usr/bin/python3", "#!/usr/bin/python", false},
+		// Whitespace after the shebang is a boundary.
+		{"#!/usr/bin/env python -u", "#!/usr/bin/env python", true},
+		{"#!/usr/bin/env python\t-u", "#!/usr/bin/env python", true},
+		{"#!/usr/bin/env python\r", "#!/usr/bin/env python", true},
+		{"#!/usr/bin/env python\n", "#!/usr/bin/env python", true},
+		// A shebang ending in space, tab or slash is its own boundary.
+		{"#!/usr/bin/env python -u", "#!/usr/bin/env python ", true},
+		{"#!/usr/bin/env python\t-u", "#!/usr/bin/env python\t", true},
+		{"#!/usr/bin/python3", "#!/usr/bin/", true},
+		// No prefix, no match at all.
+		{"#!/usr/bin/env py", "#!/usr/bin/env python", false},
+		{"not a shebang", "#!/usr/bin/env python", false},
+		{"#!/usr/bin/env python", "", false},
+	}
+	for _, tt := range tests {
+		if got := shebangPrefixMatches(tt.firstLine, tt.shebang); got != tt.want {
+			t.Errorf("shebangPrefixMatches(%q, %q) = %t, want %t", tt.firstLine, tt.shebang, got, tt.want)
+		}
+	}
+}
+
+func TestDetectLanguageByShebangBoundary(t *testing.T) {
+	preserveRegistryState(t)
+
+	// Register the shorter "#!/usr/bin/env python" shebang first: a
+	// python3 line must skip it (boundary check) and reach the more
+	// specific python3 entry instead of being captured by prefix.
+	Register(LangEntry{
+		Name:     "zz_shebang_python",
+		Shebangs: []string{"#!/usr/bin/env python"},
+	})
+	Register(LangEntry{
+		Name:     "zz_shebang_python3",
+		Shebangs: []string{"#!/usr/bin/env python3"},
+	})
+
+	tests := []struct {
+		line     string
+		wantName string
+	}{
+		{"#!/usr/bin/env python", "zz_shebang_python"},
+		{"#!/usr/bin/env python3", "zz_shebang_python3"},
+		{"#!/usr/bin/env python -u", "zz_shebang_python"},
+		{"#!/usr/bin/env python3 -u", "zz_shebang_python3"},
+	}
+	for _, tt := range tests {
+		got := DetectLanguageByShebang(tt.line)
+		if got == nil {
+			t.Errorf("DetectLanguageByShebang(%q) = nil, want %q", tt.line, tt.wantName)
+		} else if got.Name != tt.wantName {
+			t.Errorf("DetectLanguageByShebang(%q) = %q, want %q", tt.line, got.Name, tt.wantName)
+		}
+	}
+}
+
 func TestDisplayNamePopulated(t *testing.T) {
 	tests := []struct {
 		grammar string
@@ -736,7 +840,7 @@ func TestHighlightInheritanceComposesDefaultChains(t *testing.T) {
 func TestHighlightInheritanceIdempotentAcrossReregistration(t *testing.T) {
 	before := DetectLanguageByName("typescript").HighlightQuery
 
-	oldRegistry := append([]LangEntry(nil), registry...)
+	oldRegistry := append([]*LangEntry(nil), registry...)
 	oldResolved := highlightInheritanceResolved
 	t.Cleanup(func() {
 		registry = oldRegistry
@@ -755,7 +859,7 @@ func TestHighlightInheritanceIdempotentAcrossReregistration(t *testing.T) {
 }
 
 func TestHighlightInheritanceSameNameReplacementRecapturesRawQuery(t *testing.T) {
-	oldRegistry := append([]LangEntry(nil), registry...)
+	oldRegistry := append([]*LangEntry(nil), registry...)
 	oldResolved := highlightInheritanceResolved
 	t.Cleanup(func() {
 		registry = oldRegistry
@@ -784,12 +888,14 @@ func TestHighlightInheritanceSameNameReplacementRecapturesRawQuery(t *testing.T)
 		t.Fatalf("replacement query count = %d, want 1", strings.Count(got.HighlightQuery, replacementQuery))
 	}
 
-	// DetectLanguageByName historically returns the registry entry itself, so
-	// recapture an in-place public query update too rather than mistaking it for
-	// an unchanged composed query.
+	// DetectLanguageByName returns the shared stored entry, so the
+	// update is made on a value copy of it. Register recaptures a
+	// public query update made on the copy rather than mistaking it
+	// for an unchanged composed query.
 	inPlaceQuery := "(predefined_type) @type.builtin"
-	got.HighlightQuery = inPlaceQuery
-	Register(*got)
+	updated := *got
+	updated.HighlightQuery = inPlaceQuery
+	Register(updated)
 	got = DetectLanguageByName("typescript")
 	if strings.Count(got.HighlightQuery, inPlaceQuery) != 1 {
 		t.Fatalf("in-place replacement query count = %d, want 1", strings.Count(got.HighlightQuery, inPlaceQuery))
@@ -797,7 +903,7 @@ func TestHighlightInheritanceSameNameReplacementRecapturesRawQuery(t *testing.T)
 }
 
 func TestHighlightInheritanceCycleTerminates(t *testing.T) {
-	oldRegistry := append([]LangEntry(nil), registry...)
+	oldRegistry := append([]*LangEntry(nil), registry...)
 	oldResolved := highlightInheritanceResolved
 	t.Cleanup(func() {
 		registry = oldRegistry

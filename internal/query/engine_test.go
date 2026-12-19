@@ -323,8 +323,8 @@ func TestCursorClearTreeDropsOversizedScratchAndRetainsNormal(t *testing.T) {
 	wantCap := NodeCapture{Node: ccore.Node{H: 42, Ordinal: 7}, Index: 1}
 	cur.pool.lists[0][0] = wantCap
 	savedCap := cur.pool.lists[0][:1]
-	cur.pool.active = make([]bool, 4, 8)
-	cur.pool.active[0] = true
+	cur.pool.slots = make([]captureListSlot, 4, 8)
+	cur.pool.slots[0].active = true
 	cur.pool.freeIDStack = make([]uint32, 0, 8)
 
 	cur.ClearTree()
@@ -354,8 +354,8 @@ func TestCursorClearTreeDropsOversizedScratchAndRetainsNormal(t *testing.T) {
 	if len(cur.pool.lists) != 4 || cap(cur.pool.lists[0]) != 16 || len(cur.pool.lists[0]) != 0 {
 		t.Fatalf("normal pool = lists %d list0 len/cap %d/%d, want 4 and 0/16", len(cur.pool.lists), len(cur.pool.lists[0]), cap(cur.pool.lists[0]))
 	}
-	if cur.pool.active[0] || len(cur.pool.freeIDStack) != 4 {
-		t.Fatalf("normal pool active/free = (%v, %d), want (false, 4)", cur.pool.active[0], len(cur.pool.freeIDStack))
+	if cur.pool.slots[0].active || len(cur.pool.freeIDStack) != 4 {
+		t.Fatalf("normal pool active/free = (%v, %d), want (false, 4)", cur.pool.slots[0].active, len(cur.pool.freeIDStack))
 	}
 
 	// Single oversized inner capture list must be dropped while keeping a normal-sized outer pool.
@@ -373,7 +373,7 @@ func TestCursorClearTreeDropsOversizedScratchAndRetainsNormal(t *testing.T) {
 	cur.patternAttemptWork = make([]uint64, 1, cursorMaxRetainedPatterns+1)
 	cur.patternLiveStates = make([]uint32, 1, cursorMaxRetainedPatterns+1)
 	cur.pool.lists = make([][]NodeCapture, cursorMaxRetainedCaptureLists+1)
-	cur.pool.active = make([]bool, cursorMaxRetainedCaptureLists+1)
+	cur.pool.slots = make([]captureListSlot, cursorMaxRetainedCaptureLists+1)
 	cur.pool.freeIDStack = make([]uint32, cursorMaxRetainedCaptureLists+1)
 
 	cur.ClearTree()
@@ -390,8 +390,8 @@ func TestCursorClearTreeDropsOversizedScratchAndRetainsNormal(t *testing.T) {
 	if cap(cur.patternAttemptWork) != 0 || cap(cur.patternLiveStates) != 0 {
 		t.Fatalf("oversized pattern work buffers retained caps=%d/%d", cap(cur.patternAttemptWork), cap(cur.patternLiveStates))
 	}
-	if cap(cur.pool.lists) != 0 || cap(cur.pool.active) != 0 || cap(cur.pool.freeIDStack) != 0 {
-		t.Fatalf("oversized pool retained caps=%d/%d/%d", cap(cur.pool.lists), cap(cur.pool.active), cap(cur.pool.freeIDStack))
+	if cap(cur.pool.lists) != 0 || cap(cur.pool.slots) != 0 || cap(cur.pool.freeIDStack) != 0 {
+		t.Fatalf("oversized pool retained caps=%d/%d/%d", cap(cur.pool.lists), cap(cur.pool.slots), cap(cur.pool.freeIDStack))
 	}
 
 	// Cursor remains usable after dropping oversized buffers.
@@ -485,5 +485,63 @@ func TestCursorClearTreePreservesReturnedMatchCaptures(t *testing.T) {
 	}
 	if m.Captures[0].Node.Null() || rd.Symbol(m.Captures[0].Node) != 1 {
 		t.Fatalf("capture node corrupted after ClearTree: %+v (sym=%d)", m.Captures[0], rd.Symbol(m.Captures[0].Node))
+	}
+}
+
+func TestSymbolForNameParityAndFirstMatch(t *testing.T) {
+	lang := &Language{
+		ABIVersion: 15,
+		SymbolNames: []string{
+			"end",    // 0 hidden, anon
+			"dup",    // 1 visible, named (first duplicate)
+			"dup",    // 2 visible, named (duplicate)
+			"thing",  // 3 hidden, named, supertype
+			"secret", // 4 hidden, named
+			"vis",    // 5 visible, named
+			",",      // 6 visible, anon
+			"ERROR",  // 7 visible, anon
+		},
+		SymbolMetadata: []SymbolMetadata{
+			{Visible: false, Named: false},
+			{Visible: true, Named: true},
+			{Visible: true, Named: true},
+			{Visible: false, Named: true, Supertype: true},
+			{Visible: false, Named: true},
+			{Visible: true, Named: true},
+			{Visible: true, Named: false},
+			{Visible: true, Named: false},
+		},
+	}
+	cases := []struct {
+		name  string
+		named bool
+		want  uint16
+	}{
+		{"vis", true, 5},
+		{"thing", true, 3},
+		{"secret", true, 0},
+		{"end", false, 0},
+		{"ERROR", true, symError},
+		{"ERROR", false, 7},
+		{"dup", true, 1},
+		{"dup", false, 0},
+		{",", false, 6},
+		{",", true, 0},
+		{"missing", true, 0},
+	}
+	for _, tc := range cases {
+		if got := lang.symbolForName(tc.name, tc.named); got != tc.want {
+			t.Errorf("symbolForName(%q, %v) = %d, want %d", tc.name, tc.named, got, tc.want)
+		}
+	}
+	if got := lang.symbolForName("dup", true); got != lang.publicSymbol(2) {
+		t.Errorf("duplicate lookup = %d, want public symbol of second dup %d", got, lang.publicSymbol(2))
+	}
+	lang.ensureInit()
+	if got := lang.symbolByName[publicSymKey{name: "dup", named: true}]; got != 1 {
+		t.Errorf("symbolByName[dup] = %d, want lowest 1", got)
+	}
+	if _, ok := lang.symbolByName[publicSymKey{name: "secret", named: true}]; ok {
+		t.Error("hidden symbol should not be in symbolByName")
 	}
 }

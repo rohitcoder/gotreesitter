@@ -23,27 +23,18 @@ the A0 census manifest (`testdata/dispatcher_census_a0_manifest_v1.json`). Pass
 `--tracked` to also verify the tracked census manifest exists. Pass `--check`
 to report drift without an edit; CI runs that mode.
 
-`run_randomized_benchmarks.sh` runs the production, incremental, recovery,
-replay, compact-core, and corridor benchmarks once per explicit shuffle seed.
-Pass each output file to `benchstat` for a before-and-after comparison.
+`issue454_scan_comparable.sh` builds `cmd/issue454bench` and times full
+parses at 32 and 64 KiB for the 48 languages compared in issue 454.
+
+`run_randomized_benchmarks.sh` runs the full-parse, incremental and tagging
+benchmarks of `./roottest/bench` once per explicit shuffle
+seed. Pass each output file to `benchstat` for a before-and-after comparison.
 
 The default set includes:
 
 - the primary full-parse and incremental benchmarks;
-- the random-edit and parser-core controls;
-- the recovery and synthetic-root replay targets;
-- the warm and corridor scheduler lanes;
-- the fresh full and selected-store canonical fixtures;
-- the tags, legacy fact, and compiled `FactProgram` extraction lanes.
-
-Set `GTS_RECOVERY_CORPUS_FILE` and `GTS_RECOVERY_CORPUS_LANG` to add one exact
-corpus file. The script skips `BenchmarkRecoveryCorpusFile` when either value
-is absent. Use the same file and language for both comparison runs.
-
-```sh
-export GTS_RECOVERY_CORPUS_FILE=/absolute/path/to/corpus-file
-export GTS_RECOVERY_CORPUS_LANG=elixir
-```
+- the random single-byte edit control;
+- the tagger benchmarks.
 
 Run a paired comparison from the candidate checkout. Supply the baseline
 checkout and a separate output path.
@@ -80,6 +71,8 @@ Set the same build tags and fixture controls for both checkouts. Use
 separate from timing evidence. Paired order reduces drift bias but does not
 establish a quiet host or certify grammar parity.
 
-Continuous integration uses paired runs for its advisory Go benchmark trio.
-It retains the separate memory probe and reports interrupted campaigns as
-inconclusive. Use certified corpus and fleet runs for language-wide claims.
+Continuous integration uses paired runs for its advisory Go benchmark trio in
+the `perf-regression` job, which runs only for a pull request labeled
+`ci:full` and does not gate `build`. It retains the separate memory probe and
+reports interrupted campaigns as inconclusive. Use certified corpus and fleet
+runs for language-wide claims.

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -94,6 +95,7 @@ const (
 	overlayEditShiftAndMark
 	overlayEditRecurse
 	overlayEditOffset
+	overlayEditNoopMark
 )
 
 type overlayOp struct {
@@ -111,14 +113,87 @@ type overlayNodeState struct {
 	startPoint   Point
 	endPoint     Point
 	dirty        bool
-	dependsOnCol bool
-	hasError     bool
-	isMissing    bool
-	kidsBuilt    bool
-	syncedEdits  int
-	actions      []overlayEditKind
-	postStartRow []uint32
-	kids         []*overlayNodeState
+	// visibleFirstChild records whether this node is its visible
+	// parent's first child (the root counts as reached); it is only
+	// used by the fallback in editHitsPadding when no first-edit
+	// value is available for this edit step.
+	visibleFirstChild bool
+	dependsOnCol      bool
+	hasError          bool
+	isMissing         bool
+	kidsBuilt         bool
+	// kidsFirstEditAssigned records that the first-edit values of this
+	// node's kids have been decided (assigned, or conclusively not
+	// assignable) in overlayChildrenAtLocked.
+	kidsFirstEditAssigned bool
+	syncedEdits           int
+	actions               []overlayEditKind
+	postStartRow          []uint32
+	kids                  []*overlayNodeState
+	// handle and store identify the pinned core record this state was
+	// built from, for deriving its lookahead bytes (see lookaheadBytes).
+	handle ccore.Handle
+	store  *ccore.Store
+	// firstEdit is the first edit (op 0, when it can touch padding) as
+	// C hands it to this node, in this node's raw coordinates; it is
+	// valid only when hasFirstEdit is set. firstReached reports whether
+	// C's descent reaches and marks this node for that edit. See
+	// editHitsPadding and treeOwner.overlayAssignFirstEditKids.
+	firstEdit    overlayRawEdit
+	hasFirstEdit bool
+	firstReached bool
+	isRoot       bool
+}
+
+// overlayRawLen is a C Length (bytes plus row/column extent) kept as plain
+// numbers so the overlay can replay C's length_add/length_sub/
+// length_saturating_sub (C/length.h) on raw child offsets.
+type overlayRawLen struct {
+	bytes uint32
+	row   uint32
+	col   uint32
+}
+
+func overlayRawLenAdd(a, b overlayRawLen) overlayRawLen {
+	r := overlayRawLen{bytes: a.bytes + b.bytes}
+	if b.row > 0 {
+		r.row, r.col = a.row+b.row, b.col
+	} else {
+		r.row, r.col = a.row, a.col+b.col
+	}
+	return r
+}
+
+func overlayRawLenSub(a, b overlayRawLen) overlayRawLen {
+	var r overlayRawLen
+	if a.bytes >= b.bytes {
+		r.bytes = a.bytes - b.bytes
+	}
+	if a.row > b.row {
+		r.row, r.col = a.row-b.row, a.col
+	} else if a.col >= b.col {
+		r.col = a.col - b.col
+	}
+	return r
+}
+
+func overlayRawLenSatSub(a, b overlayRawLen) overlayRawLen {
+	if a.bytes > b.bytes {
+		return overlayRawLenSub(a, b)
+	}
+	return overlayRawLen{}
+}
+
+func overlayRawLenOf(l ccore.Length) overlayRawLen {
+	return overlayRawLen{bytes: l.Bytes(), row: l.Row(), col: l.Col()}
+}
+
+// overlayRawEdit is an edit in one raw node's padded-start coordinates:
+// C's Edit struct (C/subtree.c:16-20).
+type overlayRawEdit struct {
+	start  overlayRawLen
+	oldEnd overlayRawLen
+	newEnd overlayRawLen
 }
 
 func (s *overlayNodeState) recordStep(kind overlayEditKind) {
@@ -127,8 +202,350 @@ func (s *overlayNodeState) recordStep(kind overlayEditKind) {
 	s.syncedEdits++
 }
 
+// noopEditMarks reports whether C would mark s changed for a no-op edit
+// at edit.StartByte: C/subtree.c:788 visits a child whose
+// childRight+lookahead_bytes reaches the edit start, gives it a no-op
+// edit (C/subtree.c:826-827), and drops that edit only when the start is
+// exactly the node's end plus its lookahead (C/subtree.c:716). The
+// caller handles insertions that resize the touching child separately.
+func (s *overlayNodeState) noopEditMarks(edit InputEdit) bool {
+	cur := overlayRawEditOf(edit)
+	cur.oldEnd = cur.start
+	cur.newEnd = cur.start
+	return overlayRawEditReachesNode(s.endByte, s.lookaheadBytes(), cur)
+}
+
+// rootEditMarks reports whether C would mark the root changed for edit:
+// C/subtree.c:706,715-716 drops the edit only when the start is past
+// end+lookahead, or when the edit is a no-op (old_end == new_end ==
+// start) and the start is exactly end+lookahead; every node C does not
+// drop is marked at C/subtree.c:777. Unlike a child before the edit,
+// which C hands a no-op child edit (C/subtree.c:826-827) and which
+// therefore keeps the strict < in noopEditMarks, the root receives the
+// edit itself, so a real edit starting exactly at end+lookahead still
+// marks it.
+func (s *overlayNodeState) rootEditMarks(edit InputEdit) bool {
+	return overlayRawEditReachesNode(s.endByte, s.lookaheadBytes(), overlayRawEditOf(edit))
+}
+
+// lookaheadBytes reads the pinned subtree's lookahead (C/subtree.h:246).
+func (s *overlayNodeState) lookaheadBytes() uint32 {
+	if s.store == nil || s.handle == 0 {
+		return 0
+	}
+	return s.store.LookaheadBytes(s.handle)
+}
+
+// editHitsPadding reports whether C's ts_subtree_edit descent reaches s
+// for an edit with OldEndByte <= s.startByte (the call sites keep kid
+// states synced to the previous step, so edit is in that step's
+// coordinates). The visible index of s must not decide this: the raw
+// descent to s may pass through hidden nodes and past invisible
+// siblings, and C applies its conditions at every raw level
+// (C/subtree.c:703-830: the no-op early skip at C/subtree.c:716, the
+// padding rewrite at C/subtree.c:720-729, has_changes being set on
+// every visited node at C/subtree.c:777, the ends-before-the-edit skip
+// at C/subtree.c:788, the break at C/subtree.c:793-805 including its
+// two column clauses, the child-coordinate transform at
+// C/subtree.c:807-812, the new_end rewrite after the first child that
+// touches the edit at C/subtree.c:820-821, and the no-op child edit
+// for a child before the edit at C/subtree.c:824-827). The
+// C/subtree.c:716 check on a kid and the C/subtree.c:824-827 no-op
+// child edit cannot be observed through any current call site; both
+// are kept to mirror C.
+//
+// That descent is not replayed per node. treeOwner.overlayAssignFirstEditKids
+// runs C's loop once per reached parent for the first edit and stores
+// only the resulting O(1) value on each kid: the edit as C hands it to
+// the kid (s.firstEdit) and whether the descent reaches the kid at all
+// (s.firstReached, which includes the C/subtree.c:716 check on the kid
+// itself). The replay is in the pinned tree's original coordinates, so
+// it is used only while s is synced to step 0, only for owners rooted
+// at the tree root with no offset, and only when op 0 can touch padding
+// (includePadding). In every other case -- later steps (whose edits
+// have already resized raw siblings the overlay does not track),
+// subtree-rooted or offset owners, and a non-root state with no
+// first-edit value -- the visible fallback on padStartByte,
+// visibleFirstChild and zero total size decides. The root has no
+// incoming child edit; C always queues it, so it is reached exactly
+// when the edit ends at or after its padded start (its own early skip
+// is handled by the root call sites), which is what the fallback gives
+// for the root because visibleFirstChild is set on it.
 func (s *overlayNodeState) editHitsPadding(edit InputEdit) bool {
-	return s.padStartByte < s.startByte && edit.StartByte >= s.padStartByte && edit.OldEndByte <= s.startByte
+	if edit.OldEndByte > s.startByte {
+		return false
+	}
+	// hasFirstEdit is set only on kid states (overlayAssignFirstEditKids),
+	// never on the root state, so this branch needs no root check.
+	// Behaviour is the same as with the former !s.isRoot condition,
+	// which could never be false here.
+	if s.hasFirstEdit && s.syncedEdits == 0 {
+		return s.firstReached
+	}
+	if s.padStartByte < edit.OldEndByte {
+		return true
+	}
+	return s.padStartByte == edit.OldEndByte &&
+		(s.visibleFirstChild || s.endByte == s.padStartByte)
+}
+
+// overlayRawEditOf converts an InputEdit to the overlayRawEdit C hands the
+// root: C's Edit struct (C/subtree.c:16-20) in the root's coordinates.
+func overlayRawEditOf(edit InputEdit) overlayRawEdit {
+	return overlayRawEdit{
+		start:  overlayRawLen{bytes: edit.StartByte, row: edit.StartPoint.Row, col: edit.StartPoint.Column},
+		oldEnd: overlayRawLen{bytes: edit.OldEndByte, row: edit.OldEndPoint.Row, col: edit.OldEndPoint.Column},
+		newEnd: overlayRawLen{bytes: edit.NewEndByte, row: edit.NewEndPoint.Row, col: edit.NewEndPoint.Column},
+	}
+}
+
+// overlayRawEditReachesNode applies the early skip at C/subtree.c:716 to a
+// raw node with the given total size (padding plus size) and lookahead:
+// drop a no-op edit at exactly the node's end, or any edit starting past
+// it. Passing it means C/subtree.c:777 marks the node.
+func overlayRawEditReachesNode(totalBytes, lookahead uint32, cur overlayRawEdit) bool {
+	endByte := totalBytes + lookahead
+	if cur.start.bytes > endByte {
+		return false
+	}
+	if cur.oldEnd.bytes == cur.start.bytes && cur.newEnd.bytes == cur.start.bytes && cur.start.bytes == endByte {
+		return false
+	}
+	return true
+}
+
+// overlayRawChildInfo describes one raw child of a raw parent in the
+// parent's padded-start coordinates, the space C's loop at
+// C/subtree.c:781-830 works in. relevant matches the visible-children
+// flattening (visible, or aliased); descend marks a hidden child whose
+// visible descendants are visible kids of this parent.
+type overlayRawChildInfo struct {
+	handle    ccore.Handle
+	left      overlayRawLen
+	total     overlayRawLen
+	lookahead uint32
+	depends   bool
+	relevant  bool
+	descend   bool
+}
+
+func (o *treeOwner) overlayRawChildren(parent ccore.Handle) []overlayRawChildInfo {
+	s := o.rd.S
+	if s == nil || parent == 0 {
+		return nil
+	}
+	list, count := s.ChildSlots(parent)
+	if count == 0 {
+		return nil
+	}
+	var seq []ccore.Symbol
+	if o.rd.T != nil && o.rd.T.Base != nil {
+		if prod := s.ProductionID(parent); prod != 0 && int(prod) < len(o.rd.T.Base.Alias) {
+			seq = o.rd.T.Base.Alias[prod]
+		}
+	}
+	infos := make([]overlayRawChildInfo, 0, count)
+	left := overlayRawLen{}
+	structural := uint32(0)
+	for i := uint32(0); i < count; i++ {
+		child := s.ChildHandle(list, count, i)
+		var alias ccore.Symbol
+		if !s.Extra(child) {
+			if int(structural) < len(seq) {
+				alias = seq[structural]
+			}
+			structural++
+		}
+		total := overlayRawLenAdd(overlayRawLenOf(s.Padding(child)), overlayRawLenOf(s.Size(child)))
+		relevant := s.Visible(child) || alias != 0
+		infos = append(infos, overlayRawChildInfo{
+			handle:    child,
+			left:      left,
+			total:     total,
+			lookahead: s.LookaheadBytes(child),
+			depends:   s.DependsOnColumn(child),
+			relevant:  relevant,
+			descend:   !relevant && s.VisibleChildCount(child) > 0,
+		})
+		left = overlayRawLenAdd(left, total)
+	}
+	return infos
+}
+
+// overlayRawFrame is one raw level of C's ts_subtree_edit loop for a node
+// whose kids are being assigned their first-edit values. In mark mode the
+// level only enumerates visible targets to record them as not reached.
+type overlayRawFrame struct {
+	infos         []overlayRawChildInfo
+	idx           int
+	cur           overlayRawEdit
+	padding       overlayRawLen
+	depends       bool
+	pureInsertion bool
+	columnShifted bool
+	mark          bool
+}
+
+// overlayRawEditFrame prepares the frame for the raw node handle receiving
+// cur, applying the early skip at C/subtree.c:706-716 and the padding
+// rewrite at C/subtree.c:720-729. It reports false when C drops the node,
+// in which case its visible descendants are not reached.
+func (o *treeOwner) overlayRawEditFrame(handle ccore.Handle, cur overlayRawEdit) (overlayRawFrame, bool) {
+	s := o.rd.S
+	if s == nil || handle == 0 {
+		return overlayRawFrame{}, false
+	}
+	total := overlayRawLenAdd(overlayRawLenOf(s.Padding(handle)), overlayRawLenOf(s.Size(handle)))
+	if !overlayRawEditReachesNode(total.bytes, s.LookaheadBytes(handle), cur) {
+		return overlayRawFrame{}, false
+	}
+	padding := overlayRawLenOf(s.Padding(handle))
+	if cur.oldEnd.bytes <= padding.bytes {
+		padding = overlayRawLenAdd(cur.newEnd, overlayRawLenSub(padding, cur.oldEnd))
+	} else if cur.start.bytes < padding.bytes {
+		padding = cur.newEnd
+	}
+	return overlayRawFrame{
+		infos:         o.overlayRawChildren(handle),
+		cur:           cur,
+		padding:       padding,
+		depends:       s.DependsOnColumn(handle),
+		pureInsertion: cur.oldEnd.bytes == cur.start.bytes,
+		columnShifted: cur.newEnd.col != cur.oldEnd.col,
+	}, true
+}
+
+// overlayAssignFirstEditKids records, for every visible kid of pState, the
+// first edit (op 0) exactly as C's ts_subtree_edit (C/subtree.c:716-830)
+// hands it to that kid, plus whether the descent reaches the kid. It runs
+// C's loop once over pState's raw children (descending hidden children on
+// a small explicit stack, in the same flattening order the visible kids
+// are built in), so the cost is O(raw children) once per parent and
+// nothing proportional to depth. It reports whether the decision is
+// conclusive: false only while op 0 does not exist yet, or while a
+// non-root parent has no first-edit value yet (first-edit data is never
+// attached under a parent that has none, except the root, which gets
+// op 0 as given). Owners that are subtree-rooted or carry an offset use
+// no raw replay at all: their kids keep no first-edit value and
+// editHitsPadding falls back to the visible rule. Kids of a parent C
+// never reaches are recorded as not reached without running C's loop.
+func (o *treeOwner) overlayAssignFirstEditKids(ov *treeEditOverlay, pVal ccore.Node, pState *overlayNodeState, kids []*overlayNodeState) bool {
+	if ov == nil || len(ov.ops) == 0 {
+		return false
+	}
+	if o.subtreeRooted || o.offset != nil {
+		return true
+	}
+	op := ov.ops[0]
+	if op.isOffset || !op.includePadding {
+		return true
+	}
+	markAllNotReached := func() {
+		for _, k := range kids {
+			k.hasFirstEdit = true
+			k.firstEdit = overlayRawEdit{}
+			k.firstReached = false
+		}
+	}
+	var cur overlayRawEdit
+	if pState.isRoot {
+		cur = overlayRawEditOf(op.edit)
+	} else {
+		if !pState.hasFirstEdit {
+			return false
+		}
+		if !pState.firstReached {
+			markAllNotReached()
+			return true
+		}
+		cur = pState.firstEdit
+	}
+	frame, ok := o.overlayRawEditFrame(pVal.H, cur)
+	if !ok {
+		markAllNotReached()
+		return true
+	}
+	nextKid := 0
+	assign := func(info overlayRawChildInfo, ce overlayRawEdit, reached bool) {
+		if nextKid >= len(kids) {
+			return
+		}
+		if kids[nextKid].handle == info.handle {
+			kids[nextKid].hasFirstEdit = true
+			kids[nextKid].firstEdit = ce
+			kids[nextKid].firstReached = reached
+		}
+		nextKid++
+	}
+	markFrame := func(handle ccore.Handle) overlayRawFrame {
+		return overlayRawFrame{infos: o.overlayRawChildren(handle), mark: true}
+	}
+	stack := []overlayRawFrame{frame}
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		if top.idx >= len(top.infos) {
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		info := top.infos[top.idx]
+		if top.mark {
+			top.idx++
+			if info.relevant {
+				assign(info, overlayRawEdit{}, false)
+			} else if info.descend {
+				stack = append(stack, markFrame(info.handle))
+			}
+			continue
+		}
+		rightBytes := info.left.bytes + info.total.bytes
+		if rightBytes+info.lookahead < top.cur.start.bytes {
+			// C/subtree.c:788: this child ends before the edit.
+			top.idx++
+			if info.relevant {
+				assign(info, overlayRawEdit{}, false)
+			} else if info.descend {
+				stack = append(stack, markFrame(info.handle))
+			}
+			continue
+		}
+		if (info.left.bytes > top.cur.oldEnd.bytes || (info.left.bytes == top.cur.oldEnd.bytes && info.total.bytes > 0 && top.idx > 0)) &&
+			(!top.depends || info.left.row > top.padding.row) &&
+			(!info.depends || !top.columnShifted || info.left.row > top.cur.oldEnd.row) {
+			// C/subtree.c:793-805: break out of this level's loop; this
+			// and later raw siblings are not queued from this level.
+			top.mark = true
+			continue
+		}
+		top.idx++
+		// C/subtree.c:807-812: transform into the child's space.
+		ce := overlayRawEdit{
+			start:  overlayRawLenSatSub(top.cur.start, info.left),
+			oldEnd: overlayRawLenSatSub(top.cur.oldEnd, info.left),
+			newEnd: overlayRawLenSatSub(top.cur.newEnd, info.left),
+		}
+		if rightBytes > top.cur.start.bytes || (rightBytes == top.cur.start.bytes && top.pureInsertion) {
+			// C/subtree.c:820-821: later siblings get no inserted text.
+			top.cur.newEnd = top.cur.start
+		} else {
+			// C/subtree.c:824-827: a child before the edit gets a no-op edit.
+			ce.oldEnd = ce.start
+			ce.newEnd = ce.start
+		}
+		if info.relevant {
+			assign(info, ce, overlayRawEditReachesNode(info.total.bytes, info.lookahead, ce))
+			continue
+		}
+		if info.descend {
+			if hidden, reached := o.overlayRawEditFrame(info.handle, ce); reached {
+				stack = append(stack, hidden)
+			} else {
+				stack = append(stack, markFrame(info.handle))
+			}
+			continue
+		}
+		// An invisible leaf queued by C has no visible target to record.
+	}
+	return true
 }
 
 func (s *overlayNodeState) shift(edit InputEdit, byteDelta, rowDelta int64) {
@@ -410,15 +827,19 @@ func (o *treeOwner) baseOverlayNodeState(c ccore.Node, isRoot bool) *overlayNode
 		padStart = rng.StartByte - padBytes
 	}
 	return &overlayNodeState{
-		padStartByte: padStart,
-		startByte:    rng.StartByte,
-		endByte:      rng.EndByte,
-		startPoint:   rng.StartPoint,
-		endPoint:     rng.EndPoint,
-		dirty:        o.rd.HasChanges(c),
-		dependsOnCol: o.rd.S.DependsOnColumn(c.H),
-		hasError:     hasErr,
-		isMissing:    o.rd.Missing(c),
+		padStartByte:      padStart,
+		startByte:         rng.StartByte,
+		endByte:           rng.EndByte,
+		startPoint:        rng.StartPoint,
+		endPoint:          rng.EndPoint,
+		dirty:             o.rd.HasChanges(c),
+		visibleFirstChild: isRoot,
+		dependsOnCol:      o.rd.S.DependsOnColumn(c.H),
+		hasError:          hasErr,
+		isMissing:         o.rd.Missing(c),
+		handle:            c.H,
+		store:             o.rd.S,
+		isRoot:            isRoot,
 	}
 }
 
@@ -467,7 +888,18 @@ func applyOverlayOpToRoot(st *overlayNodeState, op overlayOp, extendAtEndBoundar
 	}
 	edit := op.edit
 	if inputEditIsSingleByteReplacement(edit) {
-		if st.endByte <= edit.StartByte || (st.startByte >= edit.OldEndByte && !(op.includePadding && st.editHitsPadding(edit))) {
+		if st.endByte <= edit.StartByte {
+			// C/subtree.c:716: at the root a real edit starting
+			// exactly at end+lookahead still marks (see rootEditMarks).
+			if st.rootEditMarks(edit) {
+				st.dirty = true
+				st.recordStep(overlayEditNoopMark)
+				return
+			}
+			st.recordStep(overlayEditNone)
+			return
+		}
+		if st.startByte >= edit.OldEndByte && !(op.includePadding && st.editHitsPadding(edit)) {
 			st.recordStep(overlayEditNone)
 			return
 		}
@@ -482,11 +914,24 @@ func applyOverlayOpToRoot(st *overlayNodeState, op overlayOp, extendAtEndBoundar
 }
 
 func applyOverlayEditOverlap(st *overlayNodeState, edit InputEdit, byteDelta, rowDelta int64, hasTailShift, extendAtEndBoundary, includePadding bool) {
-	if st.endByte < edit.StartByte && !st.hasError && !st.isMissing {
+	// C/subtree.c:707,732-735,817-828: only a pure insertion may resize
+	// a node ending exactly at the edit start.
+	isPureInsertion := edit.OldEndByte == edit.StartByte
+	if st.isRoot && !st.rootEditMarks(edit) {
 		st.recordStep(overlayEditNone)
 		return
 	}
-	if st.endByte <= edit.StartByte && !(hasTailShift && st.endByte == edit.StartByte && extendAtEndBoundary) {
+	if st.endByte <= edit.StartByte && !(hasTailShift && extendAtEndBoundary && isPureInsertion && st.endByte == edit.StartByte) {
+		// C/subtree.c:716,788,826-827: a node before the edit can
+		// still be marked through lookahead without changing its span.
+		// The root reaches here only when rootEditMarks passed above,
+		// so it is always marked.
+		marks := st.isRoot || st.noopEditMarks(edit)
+		if marks {
+			st.dirty = true
+			st.recordStep(overlayEditNoopMark)
+			return
+		}
 		st.recordStep(overlayEditNone)
 		return
 	}
@@ -582,6 +1027,15 @@ func applyOverlayOpToChildren(pState *overlayNodeState, kids []*overlayNodeState
 			c.recordStep(overlayEditShiftAndMark)
 			prevEndRow = endRow
 		}
+	case overlayEditNoopMark:
+		for _, c := range kids {
+			if c.noopEditMarks(op.edit) {
+				c.dirty = true
+				c.recordStep(overlayEditNoopMark)
+			} else {
+				c.recordStep(overlayEditNone)
+			}
+		}
 	case overlayEditRecurse:
 		edit := op.edit
 		if inputEditIsSingleByteReplacement(edit) {
@@ -601,6 +1055,11 @@ func applyOverlayOpToChildren(pState *overlayNodeState, kids []*overlayNodeState
 				childLeftRow := prevEndRow
 				prevEndRow = c.endPoint.Row
 				if c.endByte <= edit.StartByte {
+					if c.noopEditMarks(edit) {
+						c.dirty = true
+						c.recordStep(overlayEditNoopMark)
+						continue
+					}
 					c.recordStep(overlayEditNone)
 					continue
 				}
@@ -608,6 +1067,18 @@ func applyOverlayOpToChildren(pState *overlayNodeState, kids []*overlayNodeState
 					if op.includePadding && c.editHitsPadding(edit) {
 						c.dirty = true
 						c.recordStep(overlayEditRecurse)
+						continue
+					}
+					if op.includePadding && c.hasFirstEdit && c.syncedEdits == 0 {
+						// The memoized first-edit value (including the column
+						// clauses at C/subtree.c:793-805) says C breaks or
+						// skips before this kid at some raw level, so the
+						// visible column rule must not mark it through a
+						// hidden sibling. The break is inside that raw
+						// level's own loop (C/subtree.c:781), so later
+						// visible siblings are judged on their own raw
+						// paths, not stopped here.
+						c.recordStep(overlayEditNone)
 						continue
 					}
 					if !rule.active() || rule.breaksAt(c.dependsOnCol, childLeftRow) {
@@ -627,6 +1098,9 @@ func applyOverlayOpToChildren(pState *overlayNodeState, kids []*overlayNodeState
 		byteDelta := int64(edit.NewEndByte) - int64(edit.OldEndByte)
 		rowDelta := int64(edit.NewEndPoint.Row) - int64(edit.OldEndPoint.Row)
 		hasTailShift := byteDelta != 0 || edit.NewEndPoint != edit.OldEndPoint
+		// C/subtree.c:707,732-735,817-828: only a pure insertion may
+		// resize a child ending exactly at the edit start.
+		isPureInsertion := edit.OldEndByte == edit.StartByte
 		rule := editColumnRule{
 			parentDependsOnColumn: pState.dependsOnCol,
 			columnShifted:         hasTailShift,
@@ -642,7 +1116,12 @@ func applyOverlayOpToChildren(pState *overlayNodeState, kids []*overlayNodeState
 			}
 			childLeftRow := prevEndRow
 			prevEndRow = c.endPoint.Row
-			if c.endByte <= edit.StartByte && !(hasTailShift && c.endByte == edit.StartByte && extendAtEndBoundary) {
+			if c.endByte <= edit.StartByte && !(hasTailShift && extendAtEndBoundary && isPureInsertion && c.endByte == edit.StartByte) {
+				if c.noopEditMarks(edit) {
+					c.dirty = true
+					c.recordStep(overlayEditNoopMark)
+					continue
+				}
 				c.recordStep(overlayEditNone)
 				continue
 			}
@@ -653,6 +1132,19 @@ func applyOverlayOpToChildren(pState *overlayNodeState, kids []*overlayNodeState
 					}
 					c.dirty = true
 					c.recordStep(overlayEditRecurse)
+					continue
+				}
+				if op.includePadding && c.hasFirstEdit && c.syncedEdits == 0 {
+					// The memoized first-edit value says C does not reach
+					// this kid (see the single-byte branch above); shift
+					// its range without marking it, and judge later
+					// siblings on their own raw paths.
+					if hasTailShift {
+						c.shift(edit, byteDelta, rowDelta)
+						c.recordStep(overlayEditShift)
+					} else {
+						c.recordStep(overlayEditNone)
+					}
 					continue
 				}
 				invalidate := rule.active() && !rule.breaksAt(c.dependsOnCol, childLeftRow)
@@ -772,6 +1264,7 @@ func (o *treeOwner) overlayChildrenAtLocked(ov *treeEditOverlay, pVal ccore.Node
 		kids := make([]*overlayNodeState, len(rawKids))
 		for i := range rawKids {
 			kids[i] = o.baseOverlayNodeState(rawKids[i], false)
+			kids[i].visibleFirstChild = i == 0
 		}
 		pState.kids = kids
 		pState.kidsBuilt = true
@@ -779,6 +1272,14 @@ func (o *treeOwner) overlayChildrenAtLocked(ov *treeEditOverlay, pVal ccore.Node
 	kids := pState.kids
 	if len(kids) == 0 {
 		return kids
+	}
+	// Record each kid's first-edit value before step 0 is applied to
+	// them, so editHitsPadding can consult it during that sync. This is
+	// also where kids built before op 0 existed get their values.
+	if !pState.kidsFirstEditAssigned && kids[0].syncedEdits == 0 && totalOps > 0 {
+		if o.overlayAssignFirstEditKids(ov, pVal, pState, kids) {
+			pState.kidsFirstEditAssigned = true
+		}
 	}
 	synced := kids[0].syncedEdits
 	for step := synced; step < totalOps; step++ {
@@ -908,7 +1409,6 @@ func (n *Node) setSyntheticFlag(flag nodeFlags, enabled bool) {
 	}
 }
 
-func (n *Node) setNamed(v bool)   { n.setSyntheticFlag(nodeFlagNamed, v) }
 func (n *Node) setExtra(v bool)   { n.setSyntheticFlag(nodeFlagExtra, v) }
 func (n *Node) setMissing(v bool) { n.setSyntheticFlag(nodeFlagMissing, v) }
 func (n *Node) setHasError(v bool) {
@@ -921,16 +1421,6 @@ func (n *Node) setHasError(v bool) {
 	n.setSyntheticFlag(nodeFlagHasError, v)
 }
 func (n *Node) setDirty(v bool) { n.setSyntheticFlag(nodeFlagDirty, v) }
-
-func nodeHasCoreFields(n *Node) bool {
-	if n == nil || n.owner == nil {
-		return false
-	}
-	if s := n.owner.synthetic; s != nil {
-		return len(s.cursorFields) > 0 || len(s.queryStops) > 0
-	}
-	return n.owner.isLiveCore()
-}
 
 func nodeParentLink(n *Node) (*Node, int, bool) {
 	if n == nil || n.parent == nil {
@@ -972,26 +1462,12 @@ type stackEntry struct {
 	node *Node
 }
 
-func stackEntryHasNode(entry stackEntry) bool         { return entry.node != nil }
-func stackEntryNode(entry stackEntry) *Node           { return entry.node }
-func stackEntryNodeSymbol(entry stackEntry) Symbol    { return entry.node.Symbol() }
-func stackEntryNodeIsNamed(entry stackEntry) bool     { return entry.node.IsNamed() }
-func stackEntryNodeIsMissing(entry stackEntry) bool   { return entry.node.IsMissing() }
-func stackEntryNodeStartByte(entry stackEntry) uint32 { return entry.node.StartByte() }
-func stackEntryNodeEndByte(entry stackEntry) uint32   { return entry.node.EndByte() }
-func stackEntryNodeStartPoint(entry stackEntry) Point { return entry.node.StartPoint() }
-func stackEntryNodeEndPoint(entry stackEntry) Point   { return entry.node.EndPoint() }
-func stackEntryNodeChildCount(entry stackEntry) int   { return entry.node.ChildCount() }
-
-func nodeChildCount(n *Node) int            { return n.ChildCount() }
-func nodeChildCountNoMaterialize(n *Node) int { return n.ChildCount() }
+func stackEntryNode(entry stackEntry) *Node       { return entry.node }
+func stackEntryNodeIsNamed(entry stackEntry) bool { return entry.node.IsNamed() }
+func nodeChildCountNoMaterialize(n *Node) int     { return n.ChildCount() }
 
 func nodeChildAtForReason(n *Node, i int, _ materializeReason) *Node {
 	return n.Child(i)
-}
-
-func nodeChildrenForReason(n *Node, _ materializeReason) []*Node {
-	return n.Children()
 }
 
 func nodeChildEntryAtNoMaterialize(n *Node, i int) (stackEntry, bool) {
@@ -1816,12 +2292,11 @@ func (n *Node) Text(source []byte) string {
 	if n == nil {
 		return ""
 	}
-	start := int(n.StartByte())
-	end := int(n.EndByte())
-	if end < start || start > len(source) || end > len(source) {
+	startByte, endByte := n.StartByte(), n.EndByte()
+	if endByte < startByte || uint64(endByte) > uint64(len(source)) {
 		return ""
 	}
-	return string(source[start:end])
+	return string(source[int(startByte):int(endByte)])
 }
 
 // Type returns the node's type name from the language.
@@ -2278,13 +2753,16 @@ type Tree struct {
 	source         []byte
 	edits          []InputEdit
 	includedRanges []Range
-	extraHandles   uint16
+	// extraHandles counts logical handles from unchanged incremental
+	// results sharing this tree; accessed atomically (see
+	// retainUnchangedIncrementalResult). Saturation is 65535.
+	extraHandles   uint32
 	sourceEncoding InputEncoding
 	released       bool
 }
 
 const maxRetainedTreeEditCap = 8
-const maxTreeExtraHandles = ^uint16(0)
+const maxTreeExtraHandles = 65535
 
 func markPublishedRootError(root *Node) {
 	if root == nil || !root.IsError() {
@@ -2328,11 +2806,19 @@ func (t *Tree) Release() {
 	if t == nil || t.released {
 		return
 	}
-	if t.extraHandles != 0 {
-		if t.extraHandles != maxTreeExtraHandles {
-			t.extraHandles--
+	// Drop one logical handle at a time without racing concurrent
+	// retains; a saturated count is never decremented.
+	for {
+		handles := atomic.LoadUint32(&t.extraHandles)
+		if handles == 0 {
+			break
 		}
-		return
+		if handles >= maxTreeExtraHandles {
+			return
+		}
+		if atomic.CompareAndSwapUint32(&t.extraHandles, handles, handles-1) {
+			return
+		}
 	}
 	t.released = true
 	edits := reusableTreeEditScratch(t.edits)
@@ -2343,6 +2829,8 @@ func (t *Tree) Release() {
 	t.root = nil
 	t.source = nil
 	t.sourceEncoding = InputEncodingUTF8
+	// Drop only this tree's pointer: the map's current-document state
+	// belongs to other trees sharing the map and must not be cleared.
 	t.utf16Map = nil
 	t.language = nil
 	t.edits = edits
@@ -2354,8 +2842,20 @@ func (t *Tree) Release() {
 }
 
 func (t *Tree) retainUnchangedIncrementalResult() *Tree {
-	if t != nil && !t.released && t.extraHandles != maxTreeExtraHandles {
-		t.extraHandles++
+	if t == nil {
+		return t
+	}
+	// Concurrent unchanged results retain the same tree; CAS so no
+	// increment is lost, stopping at saturation. Release is not called
+	// concurrently with retain (see the Tree contract).
+	for !t.released {
+		handles := atomic.LoadUint32(&t.extraHandles)
+		if handles >= maxTreeExtraHandles {
+			break
+		}
+		if atomic.CompareAndSwapUint32(&t.extraHandles, handles, handles+1) {
+			break
+		}
 	}
 	return t
 }
@@ -2599,42 +3099,47 @@ func (t *Tree) SourceUTF16() []uint16 {
 
 // UTF16OffsetForByte converts a parser UTF-8 byte offset to a UTF-16 code-unit offset.
 func (t *Tree) UTF16OffsetForByte(offset uint32) (uint32, bool) {
-	if t == nil || t.utf16Map == nil {
+	sourceMap := t.utf16CurrentMap()
+	if sourceMap == nil {
 		return 0, false
 	}
-	return t.utf16Map.byteToUTF16Unit(offset)
+	return sourceMap.byteToUTF16Unit(offset)
 }
 
 // UTF8ByteForUTF16Offset converts a UTF-16 code-unit offset to a UTF-8 byte offset.
 func (t *Tree) UTF8ByteForUTF16Offset(offset uint32) (uint32, bool) {
-	if t == nil || t.utf16Map == nil {
+	sourceMap := t.utf16CurrentMap()
+	if sourceMap == nil {
 		return 0, false
 	}
-	return t.utf16Map.utf16UnitToByte(offset)
+	return sourceMap.utf16UnitToByte(offset)
 }
 
 // UTF16PointForByte converts a parser UTF-8 byte offset to a UTF-16 point.
 func (t *Tree) UTF16PointForByte(offset uint32) (Point, bool) {
-	if t == nil || t.utf16Map == nil {
+	sourceMap := t.utf16CurrentMap()
+	if sourceMap == nil {
 		return Point{}, false
 	}
-	return t.utf16Map.pointForByte(offset)
+	return sourceMap.pointForByte(offset)
 }
 
 // UTF16RangeForNode returns a node range in UTF-16 code-unit coordinates.
 func (t *Tree) UTF16RangeForNode(n *Node) (UTF16Range, bool) {
-	if t == nil || t.utf16Map == nil {
+	sourceMap := t.utf16CurrentMap()
+	if sourceMap == nil {
 		return UTF16Range{}, false
 	}
-	return t.utf16Map.rangeForNode(n)
+	return sourceMap.rangeForNode(n)
 }
 
 // UTF16RangeForByteRange converts a canonical UTF-8 byte range into UTF-16 code-unit coordinates.
 func (t *Tree) UTF16RangeForByteRange(startByte, endByte uint32) (UTF16Range, bool) {
-	if t == nil || t.utf16Map == nil {
+	sourceMap := t.utf16CurrentMap()
+	if sourceMap == nil {
 		return UTF16Range{}, false
 	}
-	return t.utf16Map.rangeForByteRange(startByte, endByte)
+	return sourceMap.rangeForByteRange(startByte, endByte)
 }
 
 // UTF16RangeForRange converts a canonical UTF-8 Range into UTF-16 code-unit coordinates.
@@ -2643,14 +3148,18 @@ func (t *Tree) UTF16RangeForRange(r Range) (UTF16Range, bool) {
 }
 
 func (t *Tree) descendantForUTF16Range(startCodeUnit, endCodeUnit uint32, namedOnly bool) *Node {
-	if t == nil || t.utf16Map == nil || t.root == nil || endCodeUnit < startCodeUnit {
+	if t == nil || t.root == nil || endCodeUnit < startCodeUnit {
 		return nil
 	}
-	startByte, ok := t.utf16Map.utf16UnitToByte(startCodeUnit)
+	sourceMap := t.utf16CurrentMap()
+	if sourceMap == nil {
+		return nil
+	}
+	startByte, ok := sourceMap.utf16UnitToByte(startCodeUnit)
 	if !ok {
 		return nil
 	}
-	endByte, ok := t.utf16Map.utf16UnitToByte(endCodeUnit)
+	endByte, ok := sourceMap.utf16UnitToByte(endCodeUnit)
 	if !ok {
 		return nil
 	}
@@ -2668,18 +3177,24 @@ func (t *Tree) NamedDescendantForUTF16Range(startCodeUnit, endCodeUnit uint32) *
 }
 
 // UTF16SourceForNode returns the original UTF-16 code units covered by n.
+// It slices only a flat source stored on the current-document map: a
+// layered map published by EditUTF16 retains no flat source (only its
+// base and inserted segment), so it fails closed instead of slicing
+// the pre-edit source with post-edit coordinates.
 func (t *Tree) UTF16SourceForNode(n *Node) ([]uint16, bool) {
-	rng, ok := t.UTF16RangeForNode(n)
+	sourceMap := t.utf16CurrentMap()
+	if sourceMap == nil || t.sourceEncoding != InputEncodingUTF16 || sourceMap.isLayered() {
+		return nil, false
+	}
+	rng, ok := sourceMap.rangeForNode(n)
 	if !ok || rng.EndCodeUnit < rng.StartCodeUnit {
 		return nil, false
 	}
-	source := t.SourceUTF16()
-	start := int(rng.StartCodeUnit)
-	end := int(rng.EndCodeUnit)
-	if start > len(source) || end > len(source) {
+	source := sourceMap.source
+	if uint64(rng.EndCodeUnit) > uint64(len(source)) {
 		return nil, false
 	}
-	return source[start:end], true
+	return source[int(rng.StartCodeUnit):int(rng.EndCodeUnit)], true
 }
 
 // Language returns the language used to parse this tree.
@@ -2756,32 +3271,40 @@ func (t *Tree) Copy() *Tree {
 	if t == nil {
 		return nil
 	}
+	var out *Tree
 	if t.owner != nil && t.owner.synthetic == nil {
-		return t.owner.copyForTree(t)
-	}
-	if t.root != nil && t.root.owner != nil && t.root.owner.synthetic == nil {
+		out = t.owner.copyForTree(t)
+	} else if t.root != nil && t.root.owner != nil && t.root.owner.synthetic == nil {
 		// Borrowed wrapper created via NewTree(parsedNode, source, lang).
 		// Copy from the root's core owner so the copy is independent and owns its cell.
-		return t.root.owner.copyForBorrowedTree(t)
+		out = t.root.owner.copyForBorrowedTree(t)
+	} else {
+		out = &Tree{
+			source:         t.source,
+			sourceEncoding: t.sourceEncoding,
+			utf16Map:       t.utf16Map,
+			language:       t.language,
+			parseRuntime:   acquireParseRuntime(),
+		}
+		*out.parseRuntime = *t.rawParseRuntime()
+		out.setIncludedRanges(t.includedRanges)
+		if len(t.edits) > 0 {
+			out.edits = make([]InputEdit, len(t.edits))
+			copy(out.edits, t.edits)
+		}
+		if t.root != nil {
+			out.root = cloneSyntheticSubtree(t.root, nil)
+		}
 	}
-
-	out := &Tree{
-		source:         t.source,
-		sourceEncoding: t.sourceEncoding,
-		utf16Map:       t.utf16Map,
-		language:       t.language,
-		parseRuntime:   acquireParseRuntime(),
+	if out != nil && t.utf16Map != nil {
+		// Give the copy its own UTF-16 holder through every copy route
+		// (core, borrowed and synthetic) at this common exit: the shallow
+		// clone snapshots current/currentStale while sharing the read-only
+		// coordinate slices, so later edits on either tree stay independent.
+		holder := *t.utf16Map
+		holder.currentPrivate = true
+		out.utf16Map = &holder
 	}
-	*out.parseRuntime = *t.rawParseRuntime()
-	out.setIncludedRanges(t.includedRanges)
-	if len(t.edits) > 0 {
-		out.edits = make([]InputEdit, len(t.edits))
-		copy(out.edits, t.edits)
-	}
-	if t.root == nil {
-		return out
-	}
-	out.root = cloneSyntheticSubtree(t.root, nil)
 	return out
 }
 
@@ -2916,10 +3439,43 @@ type InputEdit struct {
 	NewEndPoint Point
 }
 
+// utf16CurrentMap returns the map for the current document, or nil when the tree has none or it is stale.
+func (t *Tree) utf16CurrentMap() *utf16SourceMap {
+	if t == nil || t.utf16Map == nil || t.utf16Map.currentStale {
+		return nil
+	}
+	return t.utf16EditSourceMap()
+}
+
+// utf16EditSourceMap returns the map for the current (post-edit)
+// document: the map published by the latest EditUTF16, or the
+// original-source map before any such edit.
+func (t *Tree) utf16EditSourceMap() *utf16SourceMap {
+	if t == nil || t.utf16Map == nil {
+		return nil
+	}
+	if t.utf16Map.current != nil {
+		return t.utf16Map.current
+	}
+	return t.utf16Map
+}
+
+// privatizeUTF16Map clones the holder before a mutation when other
+// trees may share this tree's map, so updating current/currentStale
+// affects only this tree.
+func (t *Tree) privatizeUTF16Map() {
+	if t == nil || t.utf16Map == nil || t.utf16Map.currentPrivate {
+		return
+	}
+	holder := *t.utf16Map
+	holder.currentPrivate = true
+	t.utf16Map = &holder
+}
+
 // InputEditForUTF16 converts a UTF-16 code-unit edit into the parser's internal
 // UTF-8 byte-coordinate edit.
 func (t *Tree) InputEditForUTF16(edit UTF16Edit, newSource []uint16) (InputEdit, bool) {
-	if t == nil || t.utf16Map == nil {
+	if t == nil || t.utf16Map == nil || t.utf16Map.currentStale {
 		return InputEdit{}, false
 	}
 	if edit.OldEndCodeUnit < edit.StartCodeUnit || edit.NewEndCodeUnit < edit.StartCodeUnit {
@@ -2928,28 +3484,35 @@ func (t *Tree) InputEditForUTF16(edit UTF16Edit, newSource []uint16) (InputEdit,
 	if !utf16Boundary(newSource, edit.StartCodeUnit) || !utf16Boundary(newSource, edit.NewEndCodeUnit) {
 		return InputEdit{}, false
 	}
-	startByte, ok := t.utf16Map.utf16UnitToByte(edit.StartCodeUnit)
+	sourceMap := t.utf16EditSourceMap()
+	startByte, ok := sourceMap.utf16UnitToByte(edit.StartCodeUnit)
 	if !ok {
 		return InputEdit{}, false
 	}
-	oldEndByte, ok := t.utf16Map.utf16UnitToByte(edit.OldEndCodeUnit)
+	oldEndByte, ok := sourceMap.utf16UnitToByte(edit.OldEndCodeUnit)
 	if !ok {
 		return InputEdit{}, false
 	}
-	replacementByteLen, replacementPoint := measureUTF16AsUTF8(newSource[edit.StartCodeUnit:edit.NewEndCodeUnit])
-	if replacementByteLen > ^uint32(0)-startByte {
+	replacementByteLen, replacementPoint, ok := measureUTF16AsUTF8(newSource[edit.StartCodeUnit:edit.NewEndCodeUnit])
+	if !ok {
+		return InputEdit{}, false
+	}
+	if uint64(startByte)+uint64(replacementByteLen) > math.MaxUint32 {
 		return InputEdit{}, false
 	}
 	newEndByte := startByte + replacementByteLen
-	startPoint, ok := t.utf16Map.pointForUTF8Byte(startByte)
+	startPoint, ok := sourceMap.pointForUTF8Byte(startByte)
 	if !ok {
 		return InputEdit{}, false
 	}
-	oldEndPoint, ok := t.utf16Map.pointForUTF8Byte(oldEndByte)
+	oldEndPoint, ok := sourceMap.pointForUTF8Byte(oldEndByte)
 	if !ok {
 		return InputEdit{}, false
 	}
-	newEndPoint := addPointDelta(startPoint, replacementPoint)
+	newEndPoint, ok := addPointDeltaChecked(startPoint, replacementPoint)
+	if !ok {
+		return InputEdit{}, false
+	}
 	return InputEdit{
 		StartByte:   startByte,
 		OldEndByte:  oldEndByte,
@@ -2966,7 +3529,25 @@ func (t *Tree) EditUTF16(edit UTF16Edit, newSource []uint16) bool {
 	if !ok {
 		return false
 	}
+	// Bound recursion through earlier edits. A flat map retains its
+	// source, so give it an owned snapshot of the caller's buffer.
+	base := t.utf16EditSourceMap()
+	var nextMap *utf16SourceMap
+	var err error
+	if base.depth >= maxUTF16MapDepth {
+		_, nextMap, err = encodeUTF16ToUTF8WithMapChecked(append([]uint16(nil), newSource...))
+	} else {
+		nextMap, err = layeredUTF16SourceMap(base, edit, inputEdit, newSource[edit.StartCodeUnit:edit.NewEndCodeUnit])
+	}
+	if err != nil {
+		return false
+	}
 	t.Edit(inputEdit)
+	// Edit marks the UTF-16 map stale; publish the map for newSource
+	// only after the edit is recorded, so a failed conversion above
+	// leaves every tree field and edit record unchanged.
+	t.utf16Map.current = nextMap
+	t.utf16Map.currentStale = false
 	return true
 }
 
@@ -3062,6 +3643,15 @@ func inputEditIsSingleByteReplacement(edit InputEdit) bool {
 func (t *Tree) Edit(edit InputEdit) {
 	if t == nil {
 		return
+	}
+	if t.utf16Map != nil {
+		// A raw byte edit is not reflected in the UTF-16 coordinate
+		// map; reject later UTF-16 conversions until EditUTF16 (which
+		// publishes a fresh map after calling Edit) or a new parse
+		// supplies current coordinates.
+		t.privatizeUTF16Map()
+		t.utf16Map.currentStale = true
+		t.utf16Map.current = nil
 	}
 	if o := t.owner; o != nil && o.synthetic == nil {
 		if o.isLiveCore() {
@@ -3430,13 +4020,292 @@ func shiftPointAfterEdit(p Point, edit InputEdit, rowDelta int64) Point {
 	return p
 }
 
+// coreDiffNode identifies one core record in one tree for the
+// header-free structural diff below: owner supplies the reader, val is
+// the core node value. No public Node is interned for these.
+type coreDiffNode struct {
+	owner *treeOwner
+	val   ccore.Node
+}
+
+func coreDiffRoot(t *Tree) (coreDiffNode, bool) {
+	if t == nil || t.owner == nil {
+		return coreDiffNode{}, false
+	}
+	o := t.owner
+	if !o.canUseDirectCore() || o.broken {
+		return coreDiffNode{}, false
+	}
+	root := o.root
+	if root == nil {
+		root = t.root
+	}
+	if root == nil || root.owner != o || root.value.H == 0 {
+		return coreDiffNode{}, false
+	}
+	return coreDiffNode{owner: o, val: root.value}, true
+}
+
+func (n coreDiffNode) range_() Range { return n.owner.valueRange(n.val) }
+
+// coreDiffVisitHook, when non-nil, is called by (*coreDiffChildren).read
+// with the number of visible children read. It is nil in production (one
+// predictable branch) and installed only by tests in this package that
+// measure core-diff sibling visits; such tests must not run in parallel
+// with other tests that diff.
+var coreDiffVisitHook func(n int)
+
+// coreDiffChildren reuses the two visible child lists across parent pairs.
+// Stack entries copy node values, so later reads can overwrite the buffers.
+type coreDiffChildren struct {
+	left, right []ccore.Node
+}
+
+func (c *coreDiffChildren) read(a, b coreDiffNode) bool {
+	c.left = a.owner.rd.Children(a.val, c.left[:0])
+	c.right = b.owner.rd.Children(b.val, c.right[:0])
+	if coreDiffVisitHook != nil {
+		coreDiffVisitHook(len(c.left) + len(c.right))
+	}
+	return uint32(len(c.left)) == a.childCount() && uint32(len(c.right)) == b.childCount()
+}
+
+// coreDiffNodePair is one old/new node pair on a structurally-equal work stack.
+type coreDiffNodePair struct{ a, b coreDiffNode }
+
+// coreDiffLevel holds the reusable buffers for one call depth: the child
+// lists being scanned and the work stack consuming them.
+type coreDiffLevel struct {
+	children coreDiffChildren
+	stack    []coreDiffNodePair
+}
+
+// coreDiffScratch carries reusable buffers down one coreDiffChangedRanges
+// call, indexed by call depth, so a nested comparison never overwrites the
+// child lists its caller is still scanning and compared siblings allocate
+// no fresh buffers.
+type coreDiffScratch struct {
+	levels []coreDiffLevel
+}
+
+func (s *coreDiffScratch) levelAt(depth int) *coreDiffLevel {
+	for len(s.levels) <= depth {
+		s.levels = append(s.levels, coreDiffLevel{})
+	}
+	return &s.levels[depth]
+}
+
+func (n coreDiffNode) childCount() uint32 { return n.owner.rd.ChildCount(n.val) }
+
+// coreDiffChangedRanges runs the structural pair rules of diffNodes,
+// diffChildLists and nodesStructurallyEqual directly on core records,
+// so comparing two unedited core trees interns no public Node. It
+// declines (ok=false) for synthetic, overlay, offset or otherwise
+// non-direct trees, whose public spans the core values do not describe.
+func coreDiffChangedRanges(oldTree, newTree *Tree) ([]Range, bool) {
+	if oldTree == newTree {
+		return nil, true
+	}
+	oldRoot, ok := coreDiffRoot(oldTree)
+	if !ok {
+		return nil, false
+	}
+	newRoot, ok := coreDiffRoot(newTree)
+	if !ok {
+		return nil, false
+	}
+	var ranges []Range
+	var scratch coreDiffScratch
+	diffCoreNodes(oldRoot, newRoot, &ranges, &scratch, 0)
+	return coalesceRanges(ranges), true
+}
+
+func addChangedRangeCore(oldNode, newNode coreDiffNode, ranges *[]Range) {
+	oldRange := oldNode.range_()
+	newRange := newNode.range_()
+	startByte := min(oldRange.StartByte, newRange.StartByte)
+	endByte := max(oldRange.EndByte, newRange.EndByte)
+	startPoint := oldRange.StartPoint
+	endPoint := newRange.EndPoint
+	if newRange.StartByte < oldRange.StartByte {
+		startPoint = newRange.StartPoint
+	}
+	if oldRange.EndByte > newRange.EndByte {
+		endPoint = oldRange.EndPoint
+	}
+	*ranges = append(*ranges, Range{
+		StartByte:  startByte,
+		EndByte:    endByte,
+		StartPoint: startPoint,
+		EndPoint:   endPoint,
+	})
+}
+
+func diffCoreNodes(oldNode, newNode coreDiffNode, ranges *[]Range, scratch *coreDiffScratch, depth int) {
+	type nodePair struct{ oldNode, newNode coreDiffNode }
+	stack := []nodePair{{oldNode, newNode}}
+	for len(stack) > 0 {
+		pair := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		oldNode, newNode := pair.oldNode, pair.newNode
+		if oldNode.owner == newNode.owner && oldNode.val == newNode.val {
+			continue
+		}
+		if oldNode.owner.rd.Symbol(oldNode.val) != newNode.owner.rd.Symbol(newNode.val) {
+			addChangedRangeCore(oldNode, newNode, ranges)
+			continue
+		}
+		oldCount := oldNode.childCount()
+		if oldCount != newNode.childCount() {
+			diffCoreChildLists(oldNode, newNode, ranges, scratch, depth+1)
+			continue
+		}
+		if oldCount == 0 {
+			oldRange := oldNode.range_()
+			newRange := newNode.range_()
+			if oldRange.StartByte != newRange.StartByte || oldRange.EndByte != newRange.EndByte ||
+				oldNode.owner.rd.HasChanges(oldNode.val) || newNode.owner.rd.HasChanges(newNode.val) {
+				addChangedRangeCore(oldNode, newNode, ranges)
+			}
+			continue
+		}
+		children := &scratch.levelAt(depth).children
+		if !children.read(oldNode, newNode) {
+			addChangedRangeCore(oldNode, newNode, ranges)
+			continue
+		}
+		for i := len(children.left) - 1; i >= 0; i-- {
+			stack = append(stack, nodePair{
+				coreDiffNode{oldNode.owner, children.left[i]},
+				coreDiffNode{newNode.owner, children.right[i]},
+			})
+		}
+	}
+}
+
+func diffCoreChildLists(oldNode, newNode coreDiffNode, ranges *[]Range, scratch *coreDiffScratch, depth int) {
+	children := &scratch.levelAt(depth).children
+	if !children.read(oldNode, newNode) {
+		addChangedRangeCore(oldNode, newNode, ranges)
+		return
+	}
+	// The child lists are copied into locals: the nested equalities may
+	// grow the scratch levels, and they must not disturb this scan.
+	left, right := children.left, children.right
+	oldCount, newCount := len(left), len(right)
+	limit := min(oldCount, newCount)
+	structurallyEqualAt := func(oldIdx, newIdx int) bool {
+		return nodesCoreStructurallyEqual(
+			coreDiffNode{oldNode.owner, left[oldIdx]},
+			coreDiffNode{newNode.owner, right[newIdx]},
+			scratch, depth+1,
+		)
+	}
+	prefix := 0
+	for prefix < limit && structurallyEqualAt(prefix, prefix) {
+		prefix++
+	}
+	suffix := 0
+	for suffix < limit-prefix && structurallyEqualAt(oldCount-1-suffix, newCount-1-suffix) {
+		suffix++
+	}
+	if prefix == 0 && suffix == 0 {
+		addChangedRangeCore(oldNode, newNode, ranges)
+		return
+	}
+	var span *Range
+	widen := func(n coreDiffNode) {
+		r := n.range_()
+		if span == nil {
+			span = &r
+			return
+		}
+		if r.StartByte < span.StartByte {
+			span.StartByte, span.StartPoint = r.StartByte, r.StartPoint
+		}
+		if r.EndByte > span.EndByte {
+			span.EndByte, span.EndPoint = r.EndByte, r.EndPoint
+		}
+	}
+	for _, child := range left[prefix : oldCount-suffix] {
+		widen(coreDiffNode{oldNode.owner, child})
+	}
+	for _, child := range right[prefix : newCount-suffix] {
+		widen(coreDiffNode{newNode.owner, child})
+	}
+	if span != nil {
+		*ranges = append(*ranges, *span)
+	}
+}
+
+func nodesCoreShallowlyEqual(a, b coreDiffNode) bool {
+	if a.owner.rd.Symbol(a.val) != b.owner.rd.Symbol(b.val) {
+		return false
+	}
+	ar := a.range_()
+	br := b.range_()
+	return ar.StartByte == br.StartByte && ar.EndByte == br.EndByte &&
+		a.childCount() == b.childCount()
+}
+
+func nodesCoreStructurallyEqual(a, b coreDiffNode, scratch *coreDiffScratch, depth int) bool {
+	level := scratch.levelAt(depth)
+	children := &level.children
+	stack := append(level.stack[:0], coreDiffNodePair{a, b})
+	for len(stack) > 0 {
+		pair := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if pair.a.owner == pair.b.owner && pair.a.val == pair.b.val {
+			continue
+		}
+		if !nodesCoreShallowlyEqual(pair.a, pair.b) {
+			level.stack = stack[:0]
+			return false
+		}
+		count := pair.a.childCount()
+		if count == 0 {
+			if pair.a.owner.rd.HasChanges(pair.a.val) || pair.b.owner.rd.HasChanges(pair.b.val) {
+				level.stack = stack[:0]
+				return false
+			}
+			continue
+		}
+		if !children.read(pair.a, pair.b) {
+			level.stack = stack[:0]
+			return false
+		}
+		for i := len(children.left) - 1; i >= 0; i-- {
+			stack = append(stack, coreDiffNodePair{
+				coreDiffNode{pair.a.owner, children.left[i]},
+				coreDiffNode{pair.b.owner, children.right[i]},
+			})
+		}
+	}
+	level.stack = stack[:0]
+	return true
+}
+
 // DiffChangedRanges compares two syntax trees and returns the minimal
-// ranges where syntactic structure differs.
+// ranges where syntactic structure differs. When the old tree carries
+// recorded edits, the core route is used: it ports
+// ts_tree_get_changed_ranges (C/tree.c:114), whose iterator_compare
+// (C/get_changed_ranges.c:348) may skip equal-size, unmarked subtrees.
+// That skip is only sound under the C contract for that function --
+// the old tree was edited with every edit the new source contains and
+// the new tree parsed from it (or from that source). Two independently
+// parsed trees share no such edit history: with no edits recorded on
+// the old tree, clear HasChanges flags prove nothing about the new
+// tree's descendants, so the structural comparison below walks them.
 func DiffChangedRanges(oldTree, newTree *Tree) []Range {
 	if oldTree == nil || newTree == nil {
 		return nil
 	}
-	if ranges, ok := ccoreDiffChangedRanges(oldTree, newTree); ok {
+	if len(oldTree.edits) != 0 {
+		if ranges, ok := ccoreDiffChangedRanges(oldTree, newTree); ok {
+			return ranges
+		}
+	}
+	if ranges, ok := coreDiffChangedRanges(oldTree, newTree); ok {
 		return ranges
 	}
 	oldRoot := oldTree.RootNode()
@@ -3450,23 +4319,42 @@ func DiffChangedRanges(oldTree, newTree *Tree) []Range {
 }
 
 func diffNodes(oldNode, newNode *Node, ranges *[]Range) {
-	if nodesStructurallyEqual(oldNode, newNode) {
-		return
-	}
-	if oldNode.Symbol() != newNode.Symbol() {
-		addChangedRange(oldNode, newNode, ranges)
-		return
-	}
-	if oldNode.ChildCount() != newNode.ChildCount() {
-		diffChildLists(oldNode, newNode, ranges)
-		return
-	}
-	if oldNode.ChildCount() == 0 {
-		addChangedRange(oldNode, newNode, ranges)
-		return
-	}
-	for i := 0; i < oldNode.ChildCount(); i++ {
-		diffNodes(oldNode.Child(i), newNode.Child(i), ranges)
+	// Walk pairs iteratively in a single pass. Independent clean trees
+	// share no history, so a shallow match (or two clear HasChanges
+	// flags) never proves a subtree unchanged: nonleaves always descend
+	// to their children, and only identical pointers short-circuit.
+	// Cf. C/get_changed_ranges.c:471-484, which descends by history.
+	type nodePair struct{ oldNode, newNode *Node }
+	stack := []nodePair{{oldNode, newNode}}
+	for len(stack) > 0 {
+		pair := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		oldNode, newNode := pair.oldNode, pair.newNode
+		if oldNode == newNode {
+			continue
+		}
+		if oldNode == nil || newNode == nil {
+			addChangedRange(oldNode, newNode, ranges)
+			continue
+		}
+		if oldNode.Symbol() != newNode.Symbol() {
+			addChangedRange(oldNode, newNode, ranges)
+			continue
+		}
+		if oldNode.ChildCount() != newNode.ChildCount() {
+			diffChildLists(oldNode, newNode, ranges)
+			continue
+		}
+		if oldNode.ChildCount() == 0 {
+			if oldNode.StartByte() != newNode.StartByte() || oldNode.EndByte() != newNode.EndByte() ||
+				oldNode.HasChanges() || newNode.HasChanges() {
+				addChangedRange(oldNode, newNode, ranges)
+			}
+			continue
+		}
+		for i := oldNode.ChildCount() - 1; i >= 0; i-- {
+			stack = append(stack, nodePair{oldNode.Child(i), newNode.Child(i)})
+		}
 	}
 }
 
@@ -3510,17 +4398,43 @@ func diffChildLists(oldNode, newNode *Node, ranges *[]Range) {
 	}
 }
 
+func nodesShallowlyEqual(a, b *Node) bool {
+	return a.Symbol() == b.Symbol() &&
+		a.StartByte() == b.StartByte() && a.EndByte() == b.EndByte() &&
+		a.ChildCount() == b.ChildCount()
+}
+
+// nodesStructurallyEqual reports genuine subtree equality for use in
+// diffChildLists trimming: identical pointers match immediately,
+// matching leaves must also be clean on both sides, and matching
+// nonleaves must have structurally equal children. Two clear
+// HasChanges flags on nonleaves alone never prove equality.
 func nodesStructurallyEqual(a, b *Node) bool {
-	if a.Symbol() != b.Symbol() {
-		return false
+	type nodePair struct{ a, b *Node }
+	stack := []nodePair{{a, b}}
+	for len(stack) > 0 {
+		pair := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if pair.a == pair.b {
+			continue
+		}
+		if pair.a == nil || pair.b == nil {
+			return false
+		}
+		if !nodesShallowlyEqual(pair.a, pair.b) {
+			return false
+		}
+		if pair.a.ChildCount() == 0 {
+			if pair.a.HasChanges() || pair.b.HasChanges() {
+				return false
+			}
+			continue
+		}
+		for i := pair.a.ChildCount() - 1; i >= 0; i-- {
+			stack = append(stack, nodePair{pair.a.Child(i), pair.b.Child(i)})
+		}
 	}
-	if a.StartByte() != b.StartByte() || a.EndByte() != b.EndByte() {
-		return false
-	}
-	if a.ChildCount() != b.ChildCount() {
-		return false
-	}
-	return !a.HasChanges() && !b.HasChanges()
+	return true
 }
 
 func addChangedRange(oldNode, newNode *Node, ranges *[]Range) {
