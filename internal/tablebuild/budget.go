@@ -1,6 +1,7 @@
 package tablebuild
 
 import (
+	"math"
 	"sync/atomic"
 
 	"github.com/odvcencio/gotreesitter/internal/lexbuild"
@@ -17,23 +18,29 @@ type budget struct {
 }
 
 var (
-	bInlineSteps   = &budget{what: "production steps built by inlining", limit: 1 << 20}
-	bInlineScratch = &budget{what: "production steps held while inlining one step of one production", limit: 1 << 20}
-	bInlineWork    = &budget{what: "steps of the inline work list", limit: 1 << 26}
-	bAliasWork     = &budget{what: "steps compared while removing redundant default aliases", limit: 1 << 30}
+	bInlineSteps     = &budget{what: "production steps built by inlining", limit: 1 << 20}
+	bInlineScratch   = &budget{what: "production steps held while inlining one step of one production", limit: 1 << 20}
+	bProductionWidth = &budget{what: "steps in one production built by inlining", limit: math.MaxUint16}
+	bInlineWork      = &budget{what: "steps of the inline work list", limit: 1 << 26}
+	bAliasWork       = &budget{what: "steps compared while removing redundant default aliases", limit: 1 << 30}
+
+	bItemKeys = &budget{what: "(production, dot) item keys", limit: 1 << 23}
+
+	bClosurePrecomputeWork = &budget{what: "steps of the closure precomputation", limit: 1 << 26}
+	bClosureAdditions      = &budget{what: "closure additions retained by the closure precomputation", limit: 1 << 23}
 
 	bParseStates   = &budget{what: "parse states before merging", limit: 1 << 19}
-	bTableEntries  = &budget{what: "entries of the parse table before merging", limit: 1 << 23}
+	bTableEntries  = &budget{what: "entries of the parse table before merging", limit: 1 << 25}
 	bClosureWork   = &budget{what: "item insertions by the closures of the parse states", limit: 1 << 28}
 	bLookaheadSets = &budget{what: "distinct lookahead sets", limit: 1 << 18}
 
-	bMergeWork = &budget{what: "state pairs compared and states visited while merging parse states", limit: 1 << 28}
+	bMergeWork = &budget{what: "state pairs compared and states visited while merging parse states", limit: 1 << 30}
 
 	bFragileWork = &budget{what: "terminal pairs compared while marking fragile tokens", limit: 1 << 30}
 )
 
 // allBudgets lists the budgets in the order of the documentation table.
-var allBudgets = []*budget{bInlineSteps, bInlineScratch, bInlineWork, bAliasWork, bParseStates, bTableEntries, bClosureWork, bLookaheadSets, bMergeWork, bFragileWork}
+var allBudgets = []*budget{bInlineSteps, bInlineScratch, bProductionWidth, bInlineWork, bAliasWork, bItemKeys, bClosurePrecomputeWork, bClosureAdditions, bParseStates, bTableEntries, bClosureWork, bLookaheadSets, bMergeWork, bFragileWork}
 
 type tooLarge struct{ err *lexbuild.SizeError }
 

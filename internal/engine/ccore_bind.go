@@ -138,16 +138,6 @@ func ccoreNodeTablesForBinding(lang *Language, st *ccoreLanguageTables) *ccore.N
 	return ccoreNodeTablesForLocked(lang, st)
 }
 
-func ccoreNodeTablesIfBaseMatches(lang *Language, base *ccore.Tables) *ccore.NodeTables {
-	ccoreTablesMu.Lock()
-	defer ccoreTablesMu.Unlock()
-	lt := ccoreLanguageTablesForLocked(lang)
-	if lt.base != base {
-		return nil
-	}
-	return ccoreNodeTablesForLocked(lang, lt)
-}
-
 // The ASCII table markers of internal/ccore must equal the root's.
 var (
 	_ [lexAsciiNoMatch - ccore.LexAsciiNoMatch]struct{}
@@ -499,11 +489,13 @@ func buildCcoreTables(lang *Language) *ccore.Tables {
 		t.Actions[i] = ccore.ActionEntry{Reusable: e.Reusable, Actions: flat[start:len(flat):len(flat)]}
 	}
 	// The after-whitespace lex states are root-only fields: C's TSLexerMode
-	// (runtime 0.27.1) has none, and the core never reads them. They are copied
-	// so that the tables file the golden test writes (internal/ccore/testdata/
-	// tables) stays the same bytes. They make the core's mode equality
-	// (canReuseFirstLeaf compares whole modes) stricter than C's only for two
-	// modes that differ in these fields alone.
+	// (runtime 0.27.1) has none, but the core does read them when lexing
+	// (internal/ccore/lexer.go picks the lex automaton from
+	// afterWhitespaceIndex()). They are copied so that the tables file the
+	// golden test writes (internal/ccore/testdata/tables) stays the same
+	// bytes, and a language that sets them is certified only when its
+	// certificate lists AfterWhitespaceLexState in Checked as checked
+	// against pinned C.
 	t.LexModes = make([]ccore.LexMode, len(lang.lexModes()))
 	for i, m := range lang.lexModes() {
 		t.LexModes[i] = ccore.LexMode{
@@ -878,12 +870,19 @@ func ccoreBindConfigHash(lang any) ([32]byte, error) {
 	return ccoreConfigHash(l)
 }
 
-// ccoreRootOnlyFields names the Language fields the core does not model and
-// that this language sets. The core ignores them (the root's lexer reads
-// ImmediateTokens, ZeroWidthTokens and the layout fallback state; no engine
-// the core replaces reads the after-whitespace lex states through the core's
-// tables). A language that sets one is certified only when the certification
-// explicitly lists it as checked against pinned C (export_test.go).
+// ccoreRootOnlyFields names the root-only Language fields that this
+// language sets. The core reads two of them when lexing:
+// internal/ccore/lexer.go picks the after-whitespace lex automaton from
+// afterWhitespaceIndex() (LexMode.AfterWhitespaceLexState /
+// AfterWhitespaceLexStateID) and reads Tables.ImmediateTokens. It does
+// not read ZeroWidthTokens or LayoutFallbackLexState: internal/ccore
+// defines no such Tables fields, and those names occur there only in
+// certificate bookkeeping (the Checked field documented in
+// internal/ccore/certgen and the records in internal/ccore/certified),
+// not in any lexing code. A language that sets
+// any of these fields is certified only when its certificate explicitly
+// lists the field in Checked as checked against pinned C (internal/ccore/
+// certgen, export_test.go); a field that is set but not listed is declined.
 func ccoreRootOnlyFields(l *Language) []string {
 	var out []string
 	anyTrue := func(v []bool) bool {
@@ -972,18 +971,6 @@ const (
 	ccoreSourceDFA                         // the built-in DFA
 	ccoreSourceProvider                    // a qualified scan provider
 )
-
-func (p *Parser) ccoreEligible(_ bool) bool {
-	return p.ccoreRouteEnabled()
-}
-
-func (p *Parser) ccoreEligibleFor(_ ccoreSource) bool {
-	return p.ccoreRouteEnabled()
-}
-
-func (p *Parser) ccoreEligibleForReparse(_ ccoreSource, _ *Tree) bool {
-	return p.ccoreRouteEnabled()
-}
 
 // Decline reasons. Each is counted in ccoreDeclines.
 const (
@@ -1105,8 +1092,9 @@ func (a *ccoreAdmission) grants(id string) bool {
 // ccoreScannerIdentity names the scanner a certificate was checked with. The
 // identity is the concrete type name of the scanner value: a certificate holds
 // for that type, and the configuration hash binds the same name. The hash also
-// covers the scanner's receiver configuration (internal/ccore/scannerid: every
-// field of the struct the scanner value points to, by value). It does not cover
+// covers the scanner's receiver configuration (ccore_scanner.go's
+// ccoreScannerSnapshot: the registered snapshot callback's key, encoding the
+// receiver's configuration fields). It does not cover
 // what a closure captured, a channel, or the state of a lock or of a Language the
 // scanner refers to: a scanner that depends on those is outside what a certificate
 // authenticates. The route reaches the scanner only through this function.
@@ -1158,11 +1146,6 @@ func (p *Parser) ccoreLogSink() func(string) {
 // returns the applicable modes or the reason the request cannot use the core.
 func (p *Parser) ccoreAdmitQuiet() (ccoreAdmission, int, bool) {
 	a, reason, ok, _ := p.ccoreAdmitQuietForErr(false)
-	return a, reason, ok
-}
-
-func (p *Parser) ccoreAdmitQuietFor(forStream bool) (ccoreAdmission, int, bool) {
-	a, reason, ok, _ := p.ccoreAdmitQuietForErr(forStream)
 	return a, reason, ok
 }
 
@@ -4557,7 +4540,11 @@ func ccoreNodeSlice(rd ccore.NodeReader, n ccore.Node, source []byte) []byte {
 
 // coreMatchesNonNodePredicatesList evaluates every non-ancestor predicate in
 // preds directly over ccore.Node captures and source bytes with zero *Node or
-// string allocations, matching query_predicates.go exactly.
+// string allocations, matching query_predicates.go exactly. Text-predicate
+// semantics match tree-sitter CLI v0.27.1 (lib/binding_rust/lib.rs,
+// satisfies_text_predicates): every-node predicates pass vacuously on zero
+// bound nodes, and #any-* string predicates fall through to true when no
+// node satisfies them.
 func (q *Query) coreMatchesNonNodePredicatesList(preds []QueryPredicate, ids [][2]uint16, caps []query.NodeCapture, rd ccore.NodeReader, source []byte) bool {
 	for idx := range preds {
 		pred := &preds[idx]
@@ -4576,13 +4563,13 @@ func (q *Query) coreMatchesNonNodePredicatesList(preds []QueryPredicate, ids [][
 				continue
 			}
 			if pred.rightCapture != "" {
-				if !ccorePairEqPredicate(caps, leftID, rightID, positive, matchAll, pred.allowMissing, rd, source) {
+				if !ccorePairEqPredicate(caps, leftID, rightID, positive, matchAll, rd, source) {
 					return false
 				}
 				continue
 			}
 			found := false
-			ok := matchAll
+			ok := true // CLI v0.27.1: #any-* fall through to true; every-node scanned below may clear it
 			for _, c := range caps {
 				if c.Index != leftID || c.Node.Null() {
 					continue
@@ -4595,7 +4582,7 @@ func (q *Query) coreMatchesNonNodePredicatesList(preds []QueryPredicate, ids [][
 				}
 			}
 			if !found {
-				ok = pred.allowMissing
+				ok = true // zero bound nodes satisfy text predicates (CLI v0.27.1)
 			}
 			if !ok {
 				return false
@@ -4610,7 +4597,7 @@ func (q *Query) coreMatchesNonNodePredicatesList(preds []QueryPredicate, ids [][
 				continue
 			}
 			found := false
-			ok := matchAll
+			ok := true // CLI v0.27.1: #any-* fall through to true; every-node scanned below may clear it
 			for _, c := range caps {
 				if c.Index != leftID || c.Node.Null() {
 					continue
@@ -4623,7 +4610,7 @@ func (q *Query) coreMatchesNonNodePredicatesList(preds []QueryPredicate, ids [][
 				}
 			}
 			if !found {
-				ok = pred.allowMissing
+				ok = true // zero bound nodes satisfy text predicates (CLI v0.27.1)
 			}
 			if !ok {
 				return false
@@ -4657,7 +4644,7 @@ func (q *Query) coreMatchesNonNodePredicatesList(preds []QueryPredicate, ids [][
 				}
 			}
 			if !found {
-				ok = pred.allowMissing
+				ok = true // zero bound nodes satisfy text predicates (CLI v0.27.1)
 			}
 			if !ok {
 				return false
@@ -4713,9 +4700,8 @@ func (q *Query) coreMatchesNonNodePredicatesList(preds []QueryPredicate, ids [][
 	return true
 }
 
-func ccorePairEqPredicate(caps []query.NodeCapture, leftID, rightID uint16, positive, matchAll, allowMissing bool, rd ccore.NodeReader, source []byte) bool {
+func ccorePairEqPredicate(caps []query.NodeCapture, leftID, rightID uint16, positive, matchAll bool, rd ccore.NodeReader, source []byte) bool {
 	i, j := 0, 0
-	seenLeft, seenRight := false, false
 	for {
 		for i < len(caps) && (caps[i].Index != leftID || caps[i].Node.Null()) {
 			i++
@@ -4723,18 +4709,8 @@ func ccorePairEqPredicate(caps []query.NodeCapture, leftID, rightID uint16, posi
 		for j < len(caps) && (caps[j].Index != rightID || caps[j].Node.Null()) {
 			j++
 		}
-		if !seenLeft {
-			if i >= len(caps) {
-				return allowMissing
-			}
-			seenLeft = true
-		}
-		if !seenRight {
-			if j >= len(caps) {
-				return false
-			}
-			seenRight = true
-		}
+		// CLI v0.27.1: pairwise scan succeeds when both lists end
+		// together, including both empty ([[],[]]); one-sided empty fails.
 		if i >= len(caps) || j >= len(caps) {
 			return i >= len(caps) && j >= len(caps)
 		}
@@ -5759,6 +5735,226 @@ func (c *QueryCursor) nextMatchCoreNode() (QueryMatch, bool) {
 	}
 }
 
+// nextCaptureCore returns the next capture from the direct core cursor, in
+// C ts_query_cursor_next_capture order (C/query.c:4736-4872), with the id of
+// its match. It is the capture-order counterpart of nextMatchCore: it drops a
+// disabled pattern's match and a match whose predicates fail with
+// RemoveMatch (C/query.c:4696-4734), as the C bindings do
+// (cgo_harness/internal/coracle/query.go:1034-1053), and applies directives.
+// Predicates see the captures the match holds when the capture is returned.
+// The third result reports a capture that a directive dropped after its
+// predicates passed, so the caller can count its match before skipping it.
+func (c *QueryCursor) nextCaptureCore() (QueryCapture, uint32, bool, bool) {
+	if c.coreNodeCursor != nil {
+		return c.nextCaptureCoreNode()
+	}
+	q := c.query
+	o := c.coreOwner
+	cq := c.coreQuery
+	cur := c.coreCursor
+	if o == nil || !o.canUseDirectCore() {
+		c.done = true
+		return QueryCapture{}, 0, false, false
+	}
+	for {
+		nm, idx, ok := cur.NextCapture()
+		if !ok {
+			if cur.DidExceedMatchLimit() {
+				c.didExceedMatchLim = true
+			}
+			c.done = true
+			return QueryCapture{}, 0, false, false
+		}
+		pi := int(nm.PatternIndex)
+		if q.isPatternDisabled(pi) {
+			cur.RemoveMatch(nm.ID)
+			continue
+		}
+		meta := &c.coreMeta[pi]
+		preds := q.patterns[pi].predicates
+		checked := c.predicatesPassedFor(nm.ID, nm.StateSerial, len(nm.Captures))
+		if meta.hasNonNodePredicates && !checked &&
+			!q.coreMatchesNonNodePredicatesList(preds, meta.predCaptureIDs, nm.Captures, o.rd, c.source) {
+			cur.RemoveMatch(nm.ID)
+			continue
+		}
+		if !meta.hasDirectives && (!meta.hasNodePredicates || checked) {
+			if meta.hasNonNodePredicates && !checked {
+				c.notePredicatesPassed(nm.ID, nm.StateSerial, len(nm.Captures))
+			}
+			src := nm.Captures[idx]
+			return QueryCapture{
+				CaptureName: cq.CaptureNameForID(uint32(src.Index)),
+				Node:        o.resolveNode(cur, c.coreStartNode, c.coreStartVal, src.Node, &c.coreCache),
+			}, nm.ID, false, true
+		}
+		if meta.hasDirectives && !directivesNeedWholeList(preds) && (!meta.hasNodePredicates || checked) {
+			if (meta.hasNonNodePredicates || meta.hasNodePredicates) && !checked {
+				c.notePredicatesPassed(nm.ID, nm.StateSerial, len(nm.Captures))
+			}
+			src := nm.Captures[idx]
+			single := QueryCapture{
+				CaptureName: cq.CaptureNameForID(uint32(src.Index)),
+				Node:        o.resolveNode(cur, c.coreStartNode, c.coreStartVal, src.Node, &c.coreCache),
+			}
+			var adjacent func(rightCapture string, left QueryCapture) bool
+			if hasSelectAdjacentFor(preds, single.CaptureName) {
+				adjacent = func(rightCapture string, left QueryCapture) bool {
+					if left.Node == nil {
+						return false
+					}
+					start, end := left.Node.StartByte(), left.Node.EndByte()
+					for _, anchorCap := range nm.Captures {
+						if cq.CaptureNameForID(uint32(anchorCap.Index)) != rightCapture {
+							continue
+						}
+						anchorNode := o.resolveNode(cur, c.coreStartNode, c.coreStartVal, anchorCap.Node, &c.coreCache)
+						if anchorNode == nil {
+							continue
+						}
+						if end == anchorNode.StartByte() || start == anchorNode.EndByte() {
+							return true
+						}
+					}
+					return false
+				}
+			}
+			capture, kept := q.directiveCaptureAtOne(preds, single, c.source, &c.directiveScratch, adjacent)
+			if !kept {
+				return QueryCapture{}, nm.ID, true, true
+			}
+			return capture, nm.ID, false, true
+		}
+		caps := o.materializeCaptures(cur, cq, c.coreStartNode, c.coreStartVal, nm.Captures, &c.coreCache, c.captureScratch[:0])
+		c.captureScratch = caps
+		if meta.hasNodePredicates && !checked && !q.matchesPredicates(preds, caps, c.lang, c.source) {
+			cur.RemoveMatch(nm.ID)
+			continue
+		}
+		if (meta.hasNonNodePredicates || meta.hasNodePredicates) && !checked {
+			c.notePredicatesPassed(nm.ID, nm.StateSerial, len(nm.Captures))
+		}
+		if !meta.hasDirectives {
+			return caps[idx], nm.ID, false, true
+		}
+		if !directivesNeedWholeList(preds) {
+			single := caps[idx]
+			var adjacent func(rightCapture string, left QueryCapture) bool
+			if hasSelectAdjacentFor(preds, single.CaptureName) {
+				adjacent = func(rightCapture string, left QueryCapture) bool {
+					return adjacentToCaptureNamed(left, rightCapture, caps)
+				}
+			}
+			capture, kept := q.directiveCaptureAtOne(preds, single, c.source, &c.directiveScratch, adjacent)
+			if !kept {
+				return QueryCapture{}, nm.ID, true, true
+			}
+			return capture, nm.ID, false, true
+		}
+		capture, kept := q.directiveCaptureAt(preds, caps, int(idx), c.source, &c.directiveScratch)
+		if !kept {
+			return QueryCapture{}, nm.ID, true, true
+		}
+		return capture, nm.ID, false, true
+	}
+}
+
+// nextCaptureCoreNode is nextCaptureCore for the *Node root cursor, the
+// capture-order counterpart of nextMatchCoreNode.
+func (c *QueryCursor) nextCaptureCoreNode() (QueryCapture, uint32, bool, bool) {
+	q := c.query
+	cq := c.coreQuery
+	nc := c.coreNodeCursor
+	for {
+		nm, idx, ok := nc.NextCapture()
+		if !ok {
+			if nc.DidExceedMatchLimit() {
+				c.didExceedMatchLim = true
+			}
+			c.done = true
+			return QueryCapture{}, 0, false, false
+		}
+		pi := int(nm.PatternIndex)
+		if q.isPatternDisabled(pi) {
+			nc.RemoveMatch(nm.ID)
+			continue
+		}
+		meta := &c.coreMeta[pi]
+		preds := q.patterns[pi].predicates
+		checked := c.predicatesPassedFor(nm.ID, nm.StateSerial, len(nm.Captures))
+		hasPredicates := meta.hasNonNodePredicates || meta.hasNodePredicates
+		if !meta.hasNonNodePredicates && !meta.hasNodePredicates && !meta.hasDirectives {
+			src := nm.Captures[idx]
+			return QueryCapture{CaptureName: cq.CaptureNameForID(uint32(src.Index)), Node: src.Node}, nm.ID, false, true
+		}
+		if !meta.hasDirectives && (!hasPredicates || checked) {
+			src := nm.Captures[idx]
+			return QueryCapture{CaptureName: cq.CaptureNameForID(uint32(src.Index)), Node: src.Node}, nm.ID, false, true
+		}
+		if meta.hasDirectives && !directivesNeedWholeList(preds) && (!hasPredicates || checked) {
+			src := nm.Captures[idx]
+			single := QueryCapture{CaptureName: cq.CaptureNameForID(uint32(src.Index)), Node: src.Node}
+			var adjacent func(rightCapture string, left QueryCapture) bool
+			if hasSelectAdjacentFor(preds, single.CaptureName) {
+				adjacent = func(rightCapture string, left QueryCapture) bool {
+					if left.Node == nil {
+						return false
+					}
+					start, end := left.Node.StartByte(), left.Node.EndByte()
+					for _, anchorCap := range nm.Captures {
+						if cq.CaptureNameForID(uint32(anchorCap.Index)) != rightCapture || anchorCap.Node == nil {
+							continue
+						}
+						if end == anchorCap.Node.StartByte() || start == anchorCap.Node.EndByte() {
+							return true
+						}
+					}
+					return false
+				}
+			}
+			capture, kept := q.directiveCaptureAtOne(preds, single, c.source, &c.directiveScratch, adjacent)
+			if !kept {
+				return QueryCapture{}, nm.ID, true, true
+			}
+			return capture, nm.ID, false, true
+		}
+		caps := c.captureScratch[:0]
+		for _, capItem := range nm.Captures {
+			caps = append(caps, QueryCapture{CaptureName: cq.CaptureNameForID(uint32(capItem.Index)), Node: capItem.Node})
+		}
+		c.captureScratch = caps
+		if hasPredicates && !checked {
+			if !q.matchesPredicates(preds, caps, c.lang, c.source) {
+				nc.RemoveMatch(nm.ID)
+				continue
+			}
+			c.notePredicatesPassed(nm.ID, nm.StateSerial, len(nm.Captures))
+		}
+		if !meta.hasDirectives {
+			return caps[idx], nm.ID, false, true
+		}
+		if !directivesNeedWholeList(preds) {
+			single := caps[idx]
+			var adjacent func(rightCapture string, left QueryCapture) bool
+			if hasSelectAdjacentFor(preds, single.CaptureName) {
+				adjacent = func(rightCapture string, left QueryCapture) bool {
+					return adjacentToCaptureNamed(left, rightCapture, caps)
+				}
+			}
+			capture, kept := q.directiveCaptureAtOne(preds, single, c.source, &c.directiveScratch, adjacent)
+			if !kept {
+				return QueryCapture{}, nm.ID, true, true
+			}
+			return capture, nm.ID, false, true
+		}
+		capture, kept := q.directiveCaptureAt(preds, caps, int(idx), c.source, &c.directiveScratch)
+		if !kept {
+			return QueryCapture{}, nm.ID, true, true
+		}
+		return capture, nm.ID, false, true
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Direct ccore.NodeReader consumer helpers (zero public *Node header creation)
 // ---------------------------------------------------------------------------
@@ -5787,12 +5983,13 @@ func coreNodeText(rd ccore.NodeReader, n ccore.Node, source []byte) string {
 	if n.Null() {
 		return ""
 	}
-	start := int(rd.StartByte(n))
-	end := int(rd.EndByte(n))
-	if end < start || start > len(source) || end > len(source) {
+	startByte, endByte := rd.StartByte(n), rd.EndByte(n)
+	// Compare in uint64 before converting to int: on a 32-bit platform
+	// int(x) of a large uint32 is negative and would pass a <= len check.
+	if endByte < startByte || uint64(startByte) > uint64(len(source)) || uint64(endByte) > uint64(len(source)) {
 		return ""
 	}
-	return string(source[start:end])
+	return string(source[int(startByte):int(endByte)])
 }
 
 // coreNodeType mirrors Node.Type(lang) directly over rd.
@@ -6013,9 +6210,9 @@ func (q *Query) coreMatchesNodePredicatesList(
 			if c.Index != leftID || c.Node.Null() {
 				continue
 			}
-			found = true
 			ancs, ok := coreAncestors(cur, rd, startVal, c.Node, ancBuf[:0])
 			if ok {
+				found = true
 				if parentOnly {
 					if len(ancs) > 0 {
 						if coreNodeMatchesAnyType(rd, ancs[len(ancs)-1], pred.values, lang) {

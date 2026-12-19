@@ -2,7 +2,6 @@ package grammargen
 
 import (
 	"os"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -115,14 +114,6 @@ func TestGenerateLanguageExternalLexStatesValid(t *testing.T) {
 			}
 		})
 	}
-}
-
-func parserCRecoveryEnabledForTest(parser *gotreesitter.Parser) bool {
-	if parser == nil {
-		return false
-	}
-	v := reflect.ValueOf(parser).Elem().FieldByName("errorCostCompetition")
-	return v.IsValid() && v.Kind() == reflect.Bool && v.Bool()
 }
 
 func TestJSONParseRoundTrip(t *testing.T) {
@@ -1459,6 +1450,25 @@ func TestGenerateCExt(t *testing.T) {
 	}
 	if !strings.Contains(code, "ts_external_scanner_states") {
 		t.Error("missing external scanner states")
+	}
+	// All five native callbacks declared and bound, flat states ptr.
+	for _, want := range []string{
+		"void *tree_sitter_ext_test_external_scanner_create(void);",
+		"void tree_sitter_ext_test_external_scanner_destroy(void *);",
+		"bool tree_sitter_ext_test_external_scanner_scan(void *, TSLexer *, const bool *);",
+		"unsigned tree_sitter_ext_test_external_scanner_serialize(void *, char *);",
+		"void tree_sitter_ext_test_external_scanner_deserialize(void *, const char *, unsigned);",
+		".states = &ts_external_scanner_states[0][0],",
+		".symbol_map = ts_external_scanner_symbol_map,",
+		".create = tree_sitter_ext_test_external_scanner_create,",
+		".destroy = tree_sitter_ext_test_external_scanner_destroy,",
+		".scan = tree_sitter_ext_test_external_scanner_scan,",
+		".serialize = tree_sitter_ext_test_external_scanner_serialize,",
+		".deserialize = tree_sitter_ext_test_external_scanner_deserialize,",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("missing %q", want)
+		}
 	}
 	t.Logf("generated C code: %d bytes", len(code))
 }

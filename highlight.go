@@ -223,6 +223,16 @@ func (ip *InjectionParser) RegisterInjectionQuery(parentLang string, query strin
 }
 
 // RegisterLanguage adds a language that can be used as parent or child.
+//
+// Replacing the language registered under an existing name with a different
+// *Language deletes the cached Parser for that name and any injection query
+// registered for that name as a parent, because both were built against the
+// old language. The query must be registered again with
+// RegisterInjectionQuery before injections are detected for the replacement
+// language; RegisterLanguage cannot report query compilation errors.
+// Re-registering the identical *Language preserves both caches.
+// Registration never releases result trees from earlier parses, which a
+// caller may still pass as the old result of an incremental parse.
 func (ip *InjectionParser) RegisterLanguage(name string, lang *Language) {
 	(*engine.InjectionParser)(unsafe.Pointer(ip)).RegisterLanguage(name, lang.engine())
 }
@@ -475,6 +485,12 @@ type OutlinerOption func(*Outliner)
 // Tag represents a tagged symbol in source code, extracted by a Tagger.
 // Kind follows tree-sitter convention: "definition.function", "reference.call", etc.
 // Name is the captured symbol text (e.g., the function name).
+//
+// When no @name text could be read and the fallback to the tag's Range
+// also cannot be read because Range lies outside the source being tagged
+// (for example a tree edited past the source it still holds), SymbolName
+// is left empty and NameRange is set to Range, rather than slicing past
+// the source.
 type Tag struct {
 	Kind      string
 	Name      string

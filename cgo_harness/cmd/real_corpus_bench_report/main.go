@@ -18,7 +18,7 @@ import (
 var (
 	benchmarkSuffixRE          = regexp.MustCompile(`-\d+$`)
 	benchmarkRunRE             = regexp.MustCompile(`^BenchmarkParityRealCorpusParse(Full|IncrementalSingleByteEdit|IncrementalNoEdit)/([^/\s]+)(?:/|\s|$)`)
-	benchmarkFailureRE         = regexp.MustCompile(`^--- FAIL: BenchmarkParityRealCorpusParse(?:Full|IncrementalSingleByteEdit|IncrementalNoEdit)/([^\s]+)`)
+	benchmarkFailureRE         = regexp.MustCompile(`^--- FAIL: BenchmarkParityRealCorpusParse(Full|IncrementalSingleByteEdit|IncrementalNoEdit)/([^/\s]+)`)
 	structuralParityMismatchRE = regexp.MustCompile(`structural parity mismatch before benchmark for ([^/\s:]+)/([^:\s]+):\s*(.*)$`)
 	knownMismatchRE            = regexp.MustCompile(`known mismatch:\s*(.*)$`)
 	gotreesitterTruncatedRE    = regexp.MustCompile(`gotreesitter full ([^/\s:]+)/([^:\s]+) truncated:\s*(.*)$`)
@@ -38,6 +38,7 @@ type sample struct {
 	Iterations int64              `json:"iterations"`
 	Metrics    map[string]float64 `json:"metrics"`
 	Source     string             `json:"source,omitempty"`
+	RunDir     string             `json:"-"`
 }
 
 type metricSummary struct {
@@ -108,6 +109,7 @@ type failureSummary struct {
 	File     string `json:"file,omitempty"`
 	Detail   string `json:"detail,omitempty"`
 	Source   string `json:"source,omitempty"`
+	RunDir   string `json:"run_dir,omitempty"`
 }
 
 type attributionBucket struct {
@@ -128,15 +130,19 @@ type report struct {
 }
 
 type runResource struct {
-	SourceDir     string `json:"source_dir"`
-	Language      string `json:"language,omitempty"`
-	MaxRSSKB      int64  `json:"max_rss_kb,omitempty"`
-	OOMKilled     *bool  `json:"oom_killed,omitempty"`
-	ExitCode      *int   `json:"exit_code,omitempty"`
-	Memory        string `json:"memory,omitempty"`
-	GOMEMLimit    string `json:"gomemlimit,omitempty"`
-	AllowMismatch *bool  `json:"allow_mismatch,omitempty"`
-	SkipMismatch  *bool  `json:"skip_mismatch,omitempty"`
+	SourceDir           string `json:"source_dir"`
+	Language            string `json:"language,omitempty"`
+	MaxRSSKB            int64  `json:"max_rss_kb,omitempty"`
+	OOMKilled           *bool  `json:"oom_killed,omitempty"`
+	ExitCode            *int   `json:"exit_code,omitempty"`
+	Memory              string `json:"memory,omitempty"`
+	GOMEMLimit          string `json:"gomemlimit,omitempty"`
+	AllowMismatch       *bool  `json:"allow_mismatch,omitempty"`
+	SkipMismatch        *bool  `json:"skip_mismatch,omitempty"`
+	StateError          string `json:"state_error,omitempty"`
+	WallTimedOut        bool   `json:"wall_timed_out,omitempty"`
+	Command             string `json:"command,omitempty"`
+	ExpectedRepetitions int    `json:"expected_repetitions,omitempty"`
 }
 
 type key struct {
@@ -299,7 +305,7 @@ func parseAttemptedLanguagesFile(path string) ([]string, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	languages := make([]string, 0, len(seen))
 	for language := range seen {
@@ -411,7 +417,7 @@ func parseContainerLogResource(path string, resource *runResource) error {
 		return err
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
+	scanner := newLogScanner(f)
 	const rssPrefix = "Maximum resident set size (kbytes):"
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -427,7 +433,10 @@ func parseContainerLogResource(path string, resource *runResource) error {
 			resource.MaxRSSKB = rssKB
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
 }
 
 func parseMetadataResource(path string, resource *runResource) error {
@@ -436,7 +445,7 @@ func parseMetadataResource(path string, resource *runResource) error {
 		return err
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
+	scanner := newLogScanner(f)
 	for scanner.Scan() {
 		key, value, ok := strings.Cut(strings.TrimSpace(scanner.Text()), "=")
 		if !ok {
@@ -473,7 +482,33 @@ func parseMetadataResource(path string, resource *runResource) error {
 				return fmt.Errorf("%s: parse skip_mismatch %q: %w", path, value, err)
 			}
 			resource.SkipMismatch = &b
+		case "state_error":
+			resource.StateError = value
+		case "wall_timed_out", "timed_out":
+			if value != "" {
+				b, err := strconv.ParseBool(value)
+				if err != nil {
+					return fmt.Errorf("%s: parse %s %q: %w", path, key, value, err)
+				}
+				if b {
+					resource.WallTimedOut = true
+				}
+			}
+		case "count", "expected_repetitions":
+			if value != "" {
+				n, err := strconv.Atoi(value)
+				if err != nil {
+					return fmt.Errorf("%s: parse %s %q: %w", path, key, value, err)
+				}
+				if n > 0 {
+					resource.ExpectedRepetitions = n
+				}
+			}
 		case "command":
+			resource.Command = value
+			if n := parseCommandCount(value); n > 0 {
+				resource.ExpectedRepetitions = n
+			}
 			if b, ok, err := parseCommandEnvBool(value, "GTS_REAL_CORPUS_BENCH_ALLOW_MISMATCH"); err != nil {
 				return fmt.Errorf("%s: parse command allow mismatch: %w", path, err)
 			} else if ok {
@@ -486,7 +521,34 @@ func parseMetadataResource(path string, resource *runResource) error {
 			}
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+func parseCommandCount(command string) int {
+	fields := strings.Fields(command)
+	for i, field := range fields {
+		field = strings.Trim(field, `"'`)
+		for _, prefix := range []string{"-count=", "--count="} {
+			if strings.HasPrefix(field, prefix) {
+				n, err := strconv.Atoi(strings.Trim(strings.TrimPrefix(field, prefix), `"'`))
+				if err != nil {
+					return 0
+				}
+				return n
+			}
+		}
+		if (field == "-count" || field == "--count") && i+1 < len(fields) {
+			n, err := strconv.Atoi(strings.Trim(fields[i+1], `"'`))
+			if err != nil {
+				return 0
+			}
+			return n
+		}
+	}
+	return 0
 }
 
 func parseCommandEnvBool(command, name string) (bool, bool, error) {
@@ -527,10 +589,11 @@ func parseBenchmarkFile(path string) ([]sample, error) {
 			continue
 		}
 		s.Source = path
+		s.RunDir = filepath.Dir(path)
 		samples = append(samples, s)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return samples, nil
 }
@@ -538,13 +601,74 @@ func parseBenchmarkFile(path string) ([]sample, error) {
 func parseFailureFiles(files []string) ([]failureSummary, error) {
 	seen := map[string]bool{}
 	var failures []failureSummary
+	runLanguagesByDir := map[string]map[string]bool{}
+	runSourceByDir := map[string]string{}
 	for _, path := range files {
-		fileFailures, err := parseFailureFile(path)
+		fileFailures, fileLanguages, err := parseFailureFileAndRunLanguages(path)
 		if err != nil {
 			return nil, err
 		}
+		dir := filepath.Dir(path)
+		if runLanguagesByDir[dir] == nil {
+			runLanguagesByDir[dir] = map[string]bool{}
+		}
+		for _, language := range fileLanguages {
+			runLanguagesByDir[dir][language] = true
+		}
+		if _, ok := runSourceByDir[dir]; !ok || filepath.Base(path) == "container.log" {
+			runSourceByDir[dir] = path
+		}
 		for _, failure := range fileFailures {
-			key := strings.Join([]string{failure.Language, failure.Kind, failure.File, failure.Detail}, "\x00")
+			key := strings.Join([]string{failure.RunDir, failure.Language, failure.Kind, failure.File, failure.Detail}, "\x00")
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			failures = append(failures, failure)
+		}
+	}
+	// Exit 1 with no FAIL line naming a language anywhere in a
+	// run (a panic or a test timeout) aborts every language in
+	// the run. Apply this once per run over all of the run's
+	// files, not once per file: a sibling log such as
+	// ownership_fixup.log has no FAIL lines but shares the run's
+	// exit_code=1, and must not abort languages that completed
+	// in container.log. explicitAbortReasonForLanguage applies
+	// the same run-level rule at report time.
+	runDirs := make([]string, 0, len(runLanguagesByDir))
+	for dir := range runLanguagesByDir {
+		runDirs = append(runDirs, dir)
+	}
+	sort.Strings(runDirs)
+	for _, dir := range runDirs {
+		sourcePath := runSourceByDir[dir]
+		if siblingMetadataExitCode(sourcePath) != 1 {
+			continue
+		}
+		hasAnyBenchmarkFailure := false
+		for _, failure := range failures {
+			if failure.Kind == readinessBenchmarkRunAborted && failureRunDir(failure) == dir {
+				hasAnyBenchmarkFailure = true
+				break
+			}
+		}
+		if hasAnyBenchmarkFailure {
+			continue
+		}
+		languages := make([]string, 0, len(runLanguagesByDir[dir]))
+		for language := range runLanguagesByDir[dir] {
+			languages = append(languages, language)
+		}
+		sort.Strings(languages)
+		for _, language := range languages {
+			failure := failureSummary{
+				Language: language,
+				Kind:     readinessBenchmarkRunAborted,
+				Detail:   "exit code 1: no benchmark FAIL line named a language",
+				Source:   sourcePath,
+				RunDir:   dir,
+			}
+			key := strings.Join([]string{failure.RunDir, failure.Language, failure.Kind, failure.File, failure.Detail}, "\x00")
 			if seen[key] {
 				continue
 			}
@@ -564,14 +688,18 @@ func parseFailureFiles(files []string) ([]failureSummary, error) {
 	return failures, nil
 }
 
-func parseFailureFile(path string) ([]failureSummary, error) {
+func parseFailureFileAndRunLanguages(path string) ([]failureSummary, []string, error) {
 	if strings.EqualFold(filepath.Base(path), "metadata.txt") {
-		return parseMetadataFailureFile(path)
+		failures, err := parseMetadataFailureFile(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return failures, siblingMetadataLanguages(path), nil
 	}
 
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 
@@ -580,17 +708,36 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 	lineNo := 0
 	currentSuite := ""
 	currentLanguage := ""
+	reportedAborted := map[string]bool{}
+	siblingExitCode := siblingMetadataExitCode(path)
+	runLanguages := map[string]bool{}
+	for _, language := range siblingMetadataLanguages(path) {
+		runLanguages[language] = true
+	}
 	for scanner.Scan() {
 		lineNo++
 		line := strings.TrimSpace(scanner.Text())
 		if m := benchmarkRunRE.FindStringSubmatch(line); m != nil {
 			currentSuite = m[1]
 			currentLanguage = m[2]
+			runLanguages[m[2]] = true
 			continue
 		}
 		if m := benchmarkFailureRE.FindStringSubmatch(line); m != nil {
 			currentSuite = ""
-			currentLanguage = m[1]
+			currentLanguage = m[2]
+			runLanguages[m[2]] = true
+			abortKey := m[1] + "\x00" + m[2]
+			if siblingExitCode == 1 && !reportedAborted[abortKey] {
+				reportedAborted[abortKey] = true
+				failures = append(failures, failureSummary{
+					Language: m[2],
+					Kind:     readinessBenchmarkRunAborted,
+					Detail:   "exit code 1: " + line,
+					Source:   fmt.Sprintf("%s:%d", path, lineNo),
+					RunDir:   filepath.Dir(path),
+				})
+			}
 			continue
 		}
 		m := structuralParityMismatchRE.FindStringSubmatch(line)
@@ -601,6 +748,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				File:     m[2],
 				Detail:   strings.TrimSpace(m[3]),
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -611,6 +759,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				Kind:     readinessParityBlocked,
 				Detail:   "known mismatch: " + strings.TrimSpace(m[1]),
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -622,6 +771,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				File:     m[2],
 				Detail:   "gotreesitter full parse truncated: " + strings.TrimSpace(m[3]),
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -632,6 +782,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				Kind:     readinessCorpusUnavailable,
 				Detail:   strings.TrimSpace(m[0]),
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -644,6 +795,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				File:     firstNoParityCleanFailureFile(currentLanguage, m[1]),
 				Detail:   detail,
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -656,6 +808,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				File:     firstNoParityCleanFailureFile(currentLanguage, m[1]),
 				Detail:   detail,
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -675,6 +828,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				File:     normalizeRealCorpusFailureFile(currentLanguage, m[1]),
 				Detail:   detail,
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -685,6 +839,7 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				File:     normalizeRealCorpusFailureFile(currentLanguage, m[1]),
 				Detail:   "no single-byte incremental edit site matched benchmark constraints",
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 			continue
 		}
@@ -694,13 +849,59 @@ func parseFailureFile(path string) ([]failureSummary, error) {
 				Kind:     readinessIncompleteMeasurement,
 				Detail:   strings.TrimSpace(noSelectedEditSitesRE.FindString(line)),
 				Source:   fmt.Sprintf("%s:%d", path, lineNo),
+				RunDir:   filepath.Dir(path),
 			})
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return failures, nil
+	languages := make([]string, 0, len(runLanguages))
+	for language := range runLanguages {
+		languages = append(languages, language)
+	}
+	sort.Strings(languages)
+	return failures, languages, nil
+}
+
+// siblingMetadataExitCode returns the exit_code recorded in the
+// metadata.txt next to a log file, or 0 when there is none. It lets
+// parseFailureFileAndRunLanguages attribute a benchmark FAIL line to its run only
+// when the run actually exited 1.
+func siblingMetadataExitCode(path string) int {
+	values, err := parseMetadataFile(filepath.Join(filepath.Dir(path), "metadata.txt"))
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(values["exit_code"]))
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// siblingMetadataLanguages returns the non-aggregate languages the
+// metadata.txt next to a log file selected for its run.
+func siblingMetadataLanguages(path string) []string {
+	values, err := parseMetadataFile(filepath.Join(filepath.Dir(path), "metadata.txt"))
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var languages []string
+	add := func(language string) {
+		language = strings.TrimSpace(language)
+		if language == "" || seen[language] || isAggregateLanguageSelector(language) {
+			return
+		}
+		seen[language] = true
+		languages = append(languages, language)
+	}
+	for _, language := range parseAttemptedLanguagesFromLine(values["command"]) {
+		add(language)
+	}
+	add(metadataLanguage(values))
+	return languages
 }
 
 func firstNoParityCleanFailureFile(language, skipped string) string {
@@ -743,10 +944,28 @@ func parseMetadataFailureFile(path string) ([]failureSummary, error) {
 	}
 	exitCode := strings.TrimSpace(values["exit_code"])
 	stateError := strings.TrimSpace(values["state_error"])
+	wallTimedOut := false
+	for _, key := range []string{"wall_timed_out", "timed_out"} {
+		if b, err := strconv.ParseBool(strings.TrimSpace(values[key])); err == nil && b {
+			wallTimedOut = true
+		}
+	}
+	oomKilledTrue := false
+	if b, err := strconv.ParseBool(strings.TrimSpace(values["oom_killed"])); err == nil && b {
+		oomKilledTrue = true
+	}
 	if exitCode == "" || exitCode == "0" {
-		if stateError == "" {
+		if stateError == "" && !wallTimedOut && !oomKilledTrue {
 			return nil, nil
 		}
+	}
+	if exitCode == "1" && stateError == "" && !wallTimedOut && !oomKilledTrue {
+		// One language's test failure exits the whole container 1
+		// while siblings complete. The per-language FAIL lines in
+		// container.log (recorded by parseFailureFileAndRunLanguages) carry the
+		// abort for the failing language; naming only the first
+		// attempted language here would abort a sibling instead.
+		return nil, nil
 	}
 	language := metadataLanguage(values)
 	if language == "" {
@@ -764,6 +983,9 @@ func parseMetadataFailureFile(path string) ([]failureSummary, error) {
 	if oomKilled := strings.TrimSpace(values["oom_killed"]); oomKilled != "" {
 		detail += fmt.Sprintf(" (oom_killed=%s)", oomKilled)
 	}
+	if wallTimedOut {
+		detail += " (wall_timed_out=true)"
+	}
 	if stateError != "" {
 		detail += fmt.Sprintf(": %s", stateError)
 	}
@@ -772,6 +994,7 @@ func parseMetadataFailureFile(path string) ([]failureSummary, error) {
 		Kind:     readinessBenchmarkRunAborted,
 		Detail:   detail,
 		Source:   path,
+		RunDir:   filepath.Dir(path),
 	}}, nil
 }
 
@@ -793,7 +1016,7 @@ func parseMetadataFile(path string) (map[string]string, error) {
 		values[strings.TrimSpace(key)] = strings.TrimSpace(value)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return values, nil
 }
@@ -892,7 +1115,7 @@ func buildReport(inputs []string, samples []sample, resources []runResource, fai
 		AttemptedLanguages: attemptedLanguages,
 		Failures:           failures,
 		Benchmarks:         summaries,
-		Languages:          buildLanguageReports(summaries, resources, failures, attemptedLanguages),
+		Languages:          buildLanguageReports(summaries, samples, resources, failures, attemptedLanguages),
 	}
 }
 
@@ -1013,7 +1236,441 @@ func suitesWithSamples(byKey map[key]benchmarkSummary, language, backend string)
 	return suites
 }
 
-func buildLanguageReports(summaries []benchmarkSummary, resources []runResource, failures []failureSummary, attemptedLanguages []string) []languageReport {
+func sampleRunDir(s sample) string {
+	if s.RunDir != "" {
+		return s.RunDir
+	}
+	if s.Source != "" {
+		return filepath.Dir(s.Source)
+	}
+	return ""
+}
+
+func failureRunDir(f failureSummary) string {
+	if f.RunDir != "" {
+		return f.RunDir
+	}
+	if f.Source == "" {
+		return ""
+	}
+	src := f.Source
+	if idx := strings.LastIndex(src, ":"); idx > 0 && idx+1 < len(src) {
+		allDigits := true
+		for _, ch := range src[idx+1:] {
+			if ch < '0' || ch > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			src = src[:idx]
+		}
+	}
+	dir := filepath.Dir(src)
+	if dir == "." {
+		return ""
+	}
+	return dir
+}
+
+func (r runResource) timedOut() bool {
+	if r.WallTimedOut {
+		return true
+	}
+	if r.ExitCode != nil && (*r.ExitCode == 124 || *r.ExitCode == 137) && strings.Contains(r.Command, "timeout ") {
+		return true
+	}
+	return false
+}
+
+func runResourceAbortReason(r *runResource) string {
+	if r == nil {
+		return "missing completion evidence: no run metadata found for the sample run directory"
+	}
+	if r.StateError != "" {
+		return fmt.Sprintf("state error: %s", r.StateError)
+	}
+	if r.timedOut() {
+		if r.ExitCode != nil {
+			return fmt.Sprintf("timeout recorded (exit code %d)", *r.ExitCode)
+		}
+		return "timeout recorded"
+	}
+	if r.OOMKilled != nil && *r.OOMKilled {
+		return "OOM-killed"
+	}
+	if r.ExitCode == nil {
+		return "missing completion evidence: no exit_code recorded for the run"
+	}
+	if *r.ExitCode == 1 {
+		// Exit 1 usually means one language's benchmark called
+		// t.Fatalf while sibling languages completed. It is not a
+		// run-wide abort; explicitAbortsForLanguage decides per
+		// language from the run's FAIL lines (or single-language
+		// coverage) instead.
+		return ""
+	}
+	if *r.ExitCode != 0 {
+		return fmt.Sprintf("exit code %d", *r.ExitCode)
+	}
+	return ""
+}
+
+// explicitAbortReasonForLanguage returns the abort reason a run
+// contributes for one language, or "" when the run does not abort that
+// language. State errors, timeouts, OOM kills and exits other than 1
+// abort every language in the run. Exit 1 aborts
+// only a language the run has a benchmark FAIL line for (or a language
+// the run covers alone), unless no FAIL line in the run names any
+// language, in which case it aborts every language in the run.
+func explicitAbortReasonForLanguage(language string, r *runResource, failures []failureSummary) string {
+	if r == nil {
+		return ""
+	}
+	if r.StateError != "" || r.timedOut() || (r.OOMKilled != nil && *r.OOMKilled) {
+		return runResourceAbortReason(r)
+	}
+	if r.ExitCode == nil {
+		// Missing completion evidence cannot qualify a run (see
+		// analyzeBenchRuns), but it is not an explicit abort and
+		// does not block a sibling run that completes.
+		return ""
+	}
+	if *r.ExitCode == 1 {
+		if runHasBenchmarkFailureForLanguage(language, r, failures) || runCoversLanguageAlone(language, r) || !runHasAnyBenchmarkFailure(r, failures) {
+			return "exit code 1"
+		}
+		return ""
+	}
+	if *r.ExitCode != 0 {
+		return runResourceAbortReason(r)
+	}
+	return ""
+}
+
+func runHasBenchmarkFailureForLanguage(language string, r *runResource, failures []failureSummary) bool {
+	for _, failure := range failures {
+		if failure.Language != language || failure.Kind != readinessBenchmarkRunAborted {
+			continue
+		}
+		if failureRunDir(failure) == r.SourceDir {
+			return true
+		}
+	}
+	return false
+}
+
+func runHasAnyBenchmarkFailure(r *runResource, failures []failureSummary) bool {
+	for _, failure := range failures {
+		if failure.Kind != readinessBenchmarkRunAborted {
+			continue
+		}
+		if failureRunDir(failure) == r.SourceDir {
+			return true
+		}
+	}
+	return false
+}
+
+func runCoversLanguageAlone(language string, r *runResource) bool {
+	languages := map[string]bool{}
+	for _, lang := range parseAttemptedLanguagesFromLine(r.Command) {
+		if !isAggregateLanguageSelector(lang) {
+			languages[lang] = true
+		}
+	}
+	if len(languages) > 0 {
+		return len(languages) == 1 && languages[language]
+	}
+	return r.Language == language
+}
+
+func benchRunPairingCounts(samples []sample) map[key]int {
+	counts := make(map[key]int)
+	for _, s := range samples {
+		if _, ok := s.Metrics["ns/op"]; !ok {
+			continue
+		}
+		counts[key{suite: s.Suite, language: s.Language, backend: s.Backend}]++
+	}
+	return counts
+}
+
+func runPairingComplete(language string, samples []sample, expected int) (bool, string) {
+	if expected < 1 {
+		expected = 1
+	}
+	counts := benchRunPairingCounts(samples)
+	for _, suite := range []string{"Full", "IncrementalSingleByteEdit", "IncrementalNoEdit"} {
+		goCount := counts[key{suite: suite, language: language, backend: "gotreesitter"}]
+		cCount := counts[key{suite: suite, language: language, backend: "tree-sitter-c"}]
+		for _, backend := range []string{"gotreesitter", "tree-sitter-c"} {
+			got := counts[key{suite: suite, language: language, backend: backend}]
+			if got < expected {
+				return false, fmt.Sprintf("missing or incomplete %s/%s samples: got %d, want at least %d from a single run", suite, backend, got, expected)
+			}
+		}
+		if goCount != cCount {
+			return false, fmt.Sprintf("unpaired %s samples: got %d gotreesitter and %d tree-sitter-c samples, want equal counts from a single run", suite, goCount, cCount)
+		}
+	}
+	return true, ""
+}
+
+func runPairingMinCount(language string, samples []sample) int {
+	counts := benchRunPairingCounts(samples)
+	minCount := 0
+	first := true
+	for _, suite := range []string{"Full", "IncrementalSingleByteEdit", "IncrementalNoEdit"} {
+		for _, backend := range []string{"gotreesitter", "tree-sitter-c"} {
+			got := counts[key{suite: suite, language: language, backend: backend}]
+			if first || got < minCount {
+				minCount = got
+				first = false
+			}
+		}
+	}
+	return minCount
+}
+
+func summarizeSamplesByKey(samples []sample) map[key]benchmarkSummary {
+	grouped := make(map[key][]sample)
+	for _, s := range samples {
+		k := key{suite: s.Suite, language: s.Language, backend: s.Backend}
+		grouped[k] = append(grouped[k], s)
+	}
+	out := make(map[key]benchmarkSummary, len(grouped))
+	for k, group := range grouped {
+		out[k] = benchmarkSummary{
+			Suite:      k.suite,
+			Language:   k.language,
+			Backend:    k.backend,
+			Iterations: summarizeIterations(group),
+			Metrics:    summarizeMetrics(group),
+		}
+	}
+	return out
+}
+
+type benchRunAnalysis struct {
+	hasIdentifiedRuns        bool
+	hasAnonymousSamples      bool
+	qualifyingRuns           []string
+	abortReasons             []string
+	pairingReasons           []string
+	firstAbortRun            string
+	firstPairingRun          string
+	anonymousExpected        int
+	anonymousMinCount        int
+	explicitAbortReasons     []string
+	firstExplicitAbortSource string
+}
+
+func analyzeBenchRuns(language string, samples []sample, resourcesByDir map[string]runResource, languageResources []runResource) benchRunAnalysis {
+	var analysis benchRunAnalysis
+	if len(samples) == 0 {
+		return analysis
+	}
+	byRun := make(map[string][]sample)
+	seenRun := make(map[string]bool)
+	var runIDs []string
+	for _, s := range samples {
+		runID := sampleRunDir(s)
+		if !seenRun[runID] {
+			seenRun[runID] = true
+			runIDs = append(runIDs, runID)
+		}
+		byRun[runID] = append(byRun[runID], s)
+	}
+	sort.Strings(runIDs)
+	for _, runID := range runIDs {
+		group := byRun[runID]
+		if runID == "" {
+			analysis.hasAnonymousSamples = true
+			expected := 0
+			for i := range languageResources {
+				resource := &languageResources[i]
+				if runResourceAbortReason(resource) == "" && resource.ExpectedRepetitions > expected {
+					expected = resource.ExpectedRepetitions
+				}
+			}
+			analysis.anonymousExpected = expected
+			analysis.anonymousMinCount = runPairingMinCount(language, group)
+			continue
+		}
+		analysis.hasIdentifiedRuns = true
+		var resourcePtr *runResource
+		if resource, ok := resourcesByDir[runID]; ok {
+			resourceCopy := resource
+			resourcePtr = &resourceCopy
+		}
+		if reason := runResourceAbortReason(resourcePtr); reason != "" {
+			analysis.abortReasons = append(analysis.abortReasons, fmt.Sprintf("run %s: %s", runID, reason))
+			if analysis.firstAbortRun == "" {
+				analysis.firstAbortRun = runID
+			}
+			continue
+		}
+		expected := 1
+		if resourcePtr != nil && resourcePtr.ExpectedRepetitions > 0 {
+			expected = resourcePtr.ExpectedRepetitions
+		}
+		if complete, reason := runPairingComplete(language, group, expected); !complete {
+			analysis.pairingReasons = append(analysis.pairingReasons, fmt.Sprintf("run %s: %s", runID, reason))
+			if analysis.firstPairingRun == "" {
+				analysis.firstPairingRun = runID
+			}
+			continue
+		}
+		analysis.qualifyingRuns = append(analysis.qualifyingRuns, runID)
+	}
+	return analysis
+}
+
+// explicitAbortsForLanguage lists the runs of one language that carry an
+// explicit abort signal: a state error, a timeout, an OOM kill, or a non-zero
+// exit. A run belongs to the language when it printed samples for it, when
+// its run folder is filed under it, or when its metadata failure names it.
+// A run that only lacks completion evidence is not listed: it cannot
+// qualify, but it does not block a run that does. Runs are not ordered, so
+// a completed run never supersedes an aborted one.
+func explicitAbortsForLanguage(language string, samples []sample, resourcesByDir map[string]runResource, languageResources []runResource, failures []failureSummary) (reasons []string, firstSource string) {
+	seen := map[string]bool{}
+	add := func(runDir, reason, source string) {
+		if runDir != "" {
+			if seen[runDir] {
+				return
+			}
+			seen[runDir] = true
+			reason = fmt.Sprintf("run %s: %s", runDir, reason)
+		}
+		if len(reasons) == 0 {
+			firstSource = source
+		}
+		reasons = append(reasons, reason)
+	}
+	var sampleRuns []string
+	seenSampleRun := map[string]bool{}
+	for _, s := range samples {
+		if s.Language != language {
+			continue
+		}
+		runDir := sampleRunDir(s)
+		if runDir == "" || seenSampleRun[runDir] {
+			continue
+		}
+		seenSampleRun[runDir] = true
+		sampleRuns = append(sampleRuns, runDir)
+	}
+	sort.Strings(sampleRuns)
+	for _, runDir := range sampleRuns {
+		resource, ok := resourcesByDir[runDir]
+		if !ok {
+			continue
+		}
+		if reason := explicitAbortReasonForLanguage(language, &resource, failures); reason != "" {
+			add(runDir, reason, runDir)
+		}
+	}
+	for i := range languageResources {
+		resource := &languageResources[i]
+		if reason := explicitAbortReasonForLanguage(language, resource, failures); reason != "" {
+			add(resource.SourceDir, reason, resource.SourceDir)
+		}
+	}
+	for _, failure := range failures {
+		if failure.Language != language || failure.Kind != readinessBenchmarkRunAborted {
+			continue
+		}
+		add(failureRunDir(failure), failure.Detail, failure.Source)
+	}
+	return reasons, firstSource
+}
+
+const historicalLogDiagnosticNote = "Reports reconstructed from historical logs lacking completion metadata are diagnostic-only and cannot contribute a passing readiness count."
+
+func applyBenchRunAborted(lr languageReport, detail, source string) languageReport {
+	_, failureExpectation := classifyFailure(failureSummary{Kind: readinessBenchmarkRunAborted})
+	expectation := failureExpectation + " " + historicalLogDiagnosticNote
+	lr.Readiness = readinessBenchmarkRunAborted
+	if lr.Failure == "" {
+		lr.Failure = detail
+		lr.FailureSource = source
+		lr.Expectation = expectation
+		if detail != "" {
+			lr.Expectation += " " + detail
+		}
+	} else {
+		lr.Failure += "; " + detail
+		if !strings.Contains(lr.Expectation, failureExpectation) {
+			lr.Expectation += " " + expectation
+		}
+		if lr.FailureSource == "" {
+			lr.FailureSource = source
+		}
+	}
+	return lr
+}
+
+func applyBenchRunIncompletePairing(lr languageReport, detail, source string) languageReport {
+	expectation := "No single completed run has matching gotreesitter and tree-sitter-c samples for Full, IncrementalSingleByteEdit, and IncrementalNoEdit; do not combine partial runs into apparent completeness. " + historicalLogDiagnosticNote
+	lr.Readiness = readinessIncompleteMeasurement
+	if lr.Failure == "" {
+		lr.Failure = detail
+		lr.FailureSource = source
+		lr.Expectation = expectation
+	} else {
+		lr.Failure += "; " + detail
+		if !strings.Contains(lr.Expectation, expectation) {
+			lr.Expectation += " " + expectation
+		}
+		if lr.FailureSource == "" {
+			lr.FailureSource = source
+		}
+	}
+	return lr
+}
+
+func applyBenchRunReadinessOverrides(lr languageReport, analysis benchRunAnalysis, resources []runResource) languageReport {
+	if lr.Readiness == readinessParityBlocked || lr.Readiness == readinessCorpusUnavailable || lr.Readiness == readinessBenchmarkRunAborted {
+		return lr
+	}
+	// Worst-run rule for aborted runs: an explicitly aborted run blocks the
+	// verdict even when another run of the language completed. The ratios
+	// of the completed run stay in the row as diagnostics.
+	if len(analysis.explicitAbortReasons) > 0 {
+		return applyBenchRunAborted(lr, strings.Join(analysis.explicitAbortReasons, "; "), analysis.firstExplicitAbortSource)
+	}
+	if analysis.hasIdentifiedRuns {
+		if len(analysis.qualifyingRuns) > 0 {
+			return lr
+		}
+		if len(analysis.abortReasons) > 0 {
+			return applyBenchRunAborted(lr, strings.Join(analysis.abortReasons, "; "), analysis.firstAbortRun)
+		}
+		if len(analysis.pairingReasons) > 0 && lr.Readiness != readinessIncompleteMeasurement {
+			return applyBenchRunIncompletePairing(lr, strings.Join(analysis.pairingReasons, "; "), analysis.firstPairingRun)
+		}
+		return lr
+	}
+	if analysis.hasAnonymousSamples {
+		if analysis.anonymousExpected > 1 && analysis.anonymousMinCount >= 1 && analysis.anonymousMinCount < analysis.anonymousExpected && lr.Readiness != readinessIncompleteMeasurement {
+			detail := fmt.Sprintf("incomplete backend repetitions: got %d samples in the smallest suite/backend lane, want at least %d from a single run", analysis.anonymousMinCount, analysis.anonymousExpected)
+			source := ""
+			for i := range resources {
+				resource := &resources[i]
+				if runResourceAbortReason(resource) == "" && resource.ExpectedRepetitions > 0 {
+					source = resource.SourceDir
+					break
+				}
+			}
+			return applyBenchRunIncompletePairing(lr, detail, source)
+		}
+	}
+	return lr
+}
+
+func buildLanguageReports(summaries []benchmarkSummary, allSamples []sample, resources []runResource, failures []failureSummary, attemptedLanguages []string) []languageReport {
 	byKey := make(map[key]benchmarkSummary, len(summaries))
 	languages := map[string]bool{}
 	for _, s := range summaries {
@@ -1027,6 +1684,12 @@ func buildLanguageReports(summaries []benchmarkSummary, resources []runResource,
 		}
 		resourcesByLanguage[resource.Language] = append(resourcesByLanguage[resource.Language], resource)
 		languages[resource.Language] = true
+	}
+	resourcesByDir := make(map[string]runResource, len(resources))
+	for _, resource := range resources {
+		if resource.SourceDir != "" {
+			resourcesByDir[resource.SourceDir] = resource
+		}
 	}
 	attemptedLanguageSet := map[string]bool{}
 	for _, language := range attemptedLanguages {
@@ -1055,17 +1718,86 @@ func buildLanguageReports(summaries []benchmarkSummary, resources []runResource,
 			GoSuiteMetrics: map[string]map[string]float64{},
 			CSuiteMetrics:  map[string]map[string]float64{},
 		}
-		lr.FullGoNanos = medianMetric(byKey, "Full", name, "gotreesitter", "ns/op")
-		lr.FullCNanos = medianMetric(byKey, "Full", name, "tree-sitter-c", "ns/op")
-		lr.EditGoNanos = medianMetric(byKey, "IncrementalSingleByteEdit", name, "gotreesitter", "ns/op")
-		lr.EditCNanos = medianMetric(byKey, "IncrementalSingleByteEdit", name, "tree-sitter-c", "ns/op")
-		lr.NoEditGoNanos = medianMetric(byKey, "IncrementalNoEdit", name, "gotreesitter", "ns/op")
-		lr.NoEditCNanos = medianMetric(byKey, "IncrementalNoEdit", name, "tree-sitter-c", "ns/op")
+		var samplesForLanguage []sample
+		for _, sampleForLanguage := range allSamples {
+			if sampleForLanguage.Language == name {
+				samplesForLanguage = append(samplesForLanguage, sampleForLanguage)
+			}
+		}
+		analysis := analyzeBenchRuns(name, samplesForLanguage, resourcesByDir, resourcesByLanguage[name])
+		analysis.explicitAbortReasons, analysis.firstExplicitAbortSource = explicitAbortsForLanguage(name, samplesForLanguage, resourcesByDir, resourcesByLanguage[name], failures)
+		effectiveByKey := byKey
+		if analysis.hasIdentifiedRuns && len(analysis.qualifyingRuns) > 0 {
+			qualifyingRuns := make(map[string]bool, len(analysis.qualifyingRuns))
+			for _, runDir := range analysis.qualifyingRuns {
+				qualifyingRuns[runDir] = true
+			}
+			var qualifyingSamples []sample
+			for _, sampleForLanguage := range samplesForLanguage {
+				if qualifyingRuns[sampleRunDir(sampleForLanguage)] {
+					qualifyingSamples = append(qualifyingSamples, sampleForLanguage)
+				}
+			}
+			effectiveByKey = summarizeSamplesByKey(qualifyingSamples)
+		}
+		lr.FullGoNanos = medianMetric(effectiveByKey, "Full", name, "gotreesitter", "ns/op")
+		lr.FullCNanos = medianMetric(effectiveByKey, "Full", name, "tree-sitter-c", "ns/op")
+		lr.EditGoNanos = medianMetric(effectiveByKey, "IncrementalSingleByteEdit", name, "gotreesitter", "ns/op")
+		lr.EditCNanos = medianMetric(effectiveByKey, "IncrementalSingleByteEdit", name, "tree-sitter-c", "ns/op")
+		lr.NoEditGoNanos = medianMetric(effectiveByKey, "IncrementalNoEdit", name, "gotreesitter", "ns/op")
+		lr.NoEditCNanos = medianMetric(effectiveByKey, "IncrementalNoEdit", name, "tree-sitter-c", "ns/op")
 		lr.FullRatio = ratio(lr.FullGoNanos, lr.FullCNanos)
 		lr.EditRatio = ratio(lr.EditGoNanos, lr.EditCNanos)
 		lr.NoEditRatio = ratio(lr.NoEditGoNanos, lr.NoEditCNanos)
+		// Readiness must hold in every qualifying run on its own: pooled
+		// medians across runs can mask a failing run (and can even
+		// exceed every run's own ratio). Keep the pooled medians for
+		// diagnostics, but seed each lane from the first qualifying
+		// run and take later lanes only when a later qualifying run
+		// is worse, so each reported ratio still equals its Go/C
+		// ns/op values.
+		// An explicitly aborted run also blocks the verdict; applyBenchRunReadinessOverrides applies that.
+		if analysis.hasIdentifiedRuns && len(analysis.qualifyingRuns) > 0 {
+			fullSeeded, editSeeded, noEditSeeded := false, false, false
+			for _, runDir := range analysis.qualifyingRuns {
+				var runSamples []sample
+				for _, s := range samplesForLanguage {
+					if sampleRunDir(s) == runDir {
+						runSamples = append(runSamples, s)
+					}
+				}
+				runByKey := summarizeSamplesByKey(runSamples)
+				fullGo := medianMetric(runByKey, "Full", name, "gotreesitter", "ns/op")
+				fullC := medianMetric(runByKey, "Full", name, "tree-sitter-c", "ns/op")
+				if r := ratio(fullGo, fullC); !fullSeeded || r > lr.FullRatio {
+					lr.FullRatio = r
+					lr.FullGoNanos = fullGo
+					lr.FullCNanos = fullC
+					fullSeeded = true
+				}
+				editGo := medianMetric(runByKey, "IncrementalSingleByteEdit", name, "gotreesitter", "ns/op")
+				editC := medianMetric(runByKey, "IncrementalSingleByteEdit", name, "tree-sitter-c", "ns/op")
+				if r := ratio(editGo, editC); !editSeeded || r > lr.EditRatio {
+					lr.EditRatio = r
+					lr.EditGoNanos = editGo
+					lr.EditCNanos = editC
+					editSeeded = true
+				}
+				noEditGo := medianMetric(runByKey, "IncrementalNoEdit", name, "gotreesitter", "ns/op")
+				noEditC := medianMetric(runByKey, "IncrementalNoEdit", name, "tree-sitter-c", "ns/op")
+				if r := ratio(noEditGo, noEditC); !noEditSeeded || r > lr.NoEditRatio {
+					lr.NoEditRatio = r
+					lr.NoEditGoNanos = noEditGo
+					lr.NoEditCNanos = noEditC
+					noEditSeeded = true
+				}
+			}
+		}
 		lr.WorstRatio = maxFloat(lr.FullRatio, lr.EditRatio, lr.NoEditRatio)
-		lr.MinNSOpSamples, lr.MaxNSOpRelStdDev, lr.MaxNSOpRelMedianAbsDev, lr.QualityNotes = languageQuality(byKey, name)
+		lr.MinNSOpSamples, lr.MaxNSOpRelStdDev, lr.MaxNSOpRelMedianAbsDev, lr.QualityNotes = languageQuality(effectiveByKey, name)
+		if analysis.hasIdentifiedRuns && len(analysis.qualifyingRuns) > 1 {
+			lr.QualityNotes = appendUnique(lr.QualityNotes, fmt.Sprintf("%d qualifying runs; verdict uses the worst run", len(analysis.qualifyingRuns)))
+		}
 		for _, resource := range resourcesByLanguage[name] {
 			if resource.MaxRSSKB > lr.MaxRSSKB {
 				lr.MaxRSSKB = resource.MaxRSSKB
@@ -1088,7 +1820,7 @@ func buildLanguageReports(summaries []benchmarkSummary, resources []runResource,
 		}
 		lr.Readiness, lr.Expectation = classifyReadiness(lr)
 		if attemptedLanguageSet[name] {
-			goSamples, cSamples := benchmarkSampleCounts(byKey, name)
+			goSamples, cSamples := benchmarkSampleCounts(effectiveByKey, name)
 			switch {
 			case goSamples > 0 && cSamples == 0:
 				lr.Expectation = "Benchmark command selected this language but emitted gotreesitter benchmark samples and no tree-sitter-c benchmark samples (Go samples but no C samples); treat this as a harness coverage gap until benchmark registration or filtering is fixed."
@@ -1097,8 +1829,8 @@ func buildLanguageReports(summaries []benchmarkSummary, resources []runResource,
 				lr.Expectation = "Benchmark command selected this language but emitted tree-sitter-c benchmark samples and no gotreesitter benchmark samples (C samples but no Go samples); treat this as a harness coverage gap until benchmark registration or filtering is fixed."
 				lr.Failure = "benchmark command selected language but emitted tree-sitter-c BenchmarkParityRealCorpusParse samples and no gotreesitter samples (C samples but no Go samples)"
 			case goSamples > 0 && cSamples > 0 && lr.FullRatio == 0 && lr.EditRatio == 0 && lr.NoEditRatio == 0:
-				goSuites := strings.Join(suitesWithSamples(byKey, name, "gotreesitter"), ", ")
-				cSuites := strings.Join(suitesWithSamples(byKey, name, "tree-sitter-c"), ", ")
+				goSuites := strings.Join(suitesWithSamples(effectiveByKey, name, "gotreesitter"), ", ")
+				cSuites := strings.Join(suitesWithSamples(effectiveByKey, name, "tree-sitter-c"), ", ")
 				lr.Expectation = "Benchmark command selected this language and emitted gotreesitter and tree-sitter-c benchmark samples, but no suite has both; treat this as a harness coverage gap until benchmark registration or filtering is fixed."
 				lr.Failure = fmt.Sprintf("no suite has both Go and C samples: Go has %s, C has %s", goSuites, cSuites)
 			case goSamples == 0 && cSamples == 0:
@@ -1131,11 +1863,15 @@ func buildLanguageReports(summaries []benchmarkSummary, resources []runResource,
 			}
 			lr.FailureSource = failure.Source
 		}
+		lr = applyBenchRunReadinessOverrides(lr, analysis, resourcesByLanguage[name])
+		if lr.Readiness == readinessBenchmarkRunAborted && len(analysis.explicitAbortReasons) > 0 && len(analysis.qualifyingRuns) > 0 {
+			lr.QualityNotes = appendUnique(lr.QualityNotes, fmt.Sprintf("%d aborted run(s) block the verdict; ratios come from the completed run(s) and are diagnostic only", len(analysis.explicitAbortReasons)))
+		}
 		for _, suite := range []string{"Full", "IncrementalSingleByteEdit", "IncrementalNoEdit"} {
-			if metrics := medianMetrics(byKey, suite, name, "gotreesitter"); len(metrics) > 0 {
+			if metrics := medianMetrics(effectiveByKey, suite, name, "gotreesitter"); len(metrics) > 0 {
 				lr.GoSuiteMetrics[suite] = metrics
 			}
-			if metrics := medianMetrics(byKey, suite, name, "tree-sitter-c"); len(metrics) > 0 {
+			if metrics := medianMetrics(effectiveByKey, suite, name, "tree-sitter-c"); len(metrics) > 0 {
 				lr.CSuiteMetrics[suite] = metrics
 			}
 		}
@@ -1206,6 +1942,9 @@ func appendUnique(values []string, value string) []string {
 }
 
 func failureShouldOverrideLanguageReport(failure failureSummary, lr languageReport) bool {
+	if failure.Kind == readinessBenchmarkRunAborted {
+		return true
+	}
 	if failure.Kind == readinessParityBlocked {
 		if languageReportHasCompleteMeasurements(lr) &&
 			strings.Contains(failure.Detail, "single-byte edit parity failed: candidate=") {
@@ -1318,16 +2057,16 @@ func classifyReadiness(lr languageReport) (string, string) {
 	switch {
 	case fullOK && incrementalOK:
 		return readinessMeetsTargets,
-			"Full parse is at or faster than C and both incremental lanes are at or faster than C on this real-corpus run."
+			"Full parse is at or faster than C and both incremental lanes are at or faster than C in the real-corpus measurement(s)."
 	case !fullOK && !incrementalOK:
 		return readinessNeedsFullAndIncrWork,
-			"Full parse is slower than C and at least one incremental lane is slower than C on this real-corpus run."
+			"Full parse is slower than C and at least one incremental lane is slower than C in the real-corpus measurement(s)."
 	case !fullOK:
 		return readinessNeedsFullParseWork,
-			"Incremental lanes meet target, but full parse is slower than C on this real-corpus run."
+			"Incremental lanes meet target, but full parse is slower than C in the real-corpus measurement(s)."
 	default:
 		return readinessNeedsIncrementalWork,
-			"Full parse meets target, but at least one incremental lane is slower than C on this real-corpus run."
+			"Full parse meets target, but at least one incremental lane is slower than C in the real-corpus measurement(s)."
 	}
 }
 

@@ -50,10 +50,10 @@ The initial Tier 1 set is:
 | XML | YAML | Zig |
 
 The code manifest is [grammar_ownership.go](../grammars/grammar_ownership.go).
-It records every Tier 1 class and all **27** `GrammarMaintenanceOwn` grammars
-(6 Tier 1: `go`, `javascript`, `swift`, `tsx`, `typescript`, `yaml`; 21 Tier 2:
+It records every Tier 1 class and all **28** `GrammarMaintenanceOwn` grammars
+(7 Tier 1: `go`, `javascript`, `python`, `swift`, `tsx`, `typescript`, `yaml`; 21 Tier 2:
 `regex` plus the 20 Go-DSL-owned grammars added in v0.59.0). See
-[Owned grammars catalog](#owned-grammars-catalog-27-grammars).
+[Owned grammars catalog](#owned-grammars-catalog-28-grammars).
 
 Review Tier 1 at each major release. Replace a current member before adding a
 new member beyond 30. Record an explicit capacity decision for an exception.
@@ -129,11 +129,22 @@ fields, and node names.
 
 Go is Tier 1 and Own. Its canonical grammar source is
 [go_grammar.go](../grammargen/go_grammar.go), `GoCoreGrammar()`: the text of
-tree-sitter-go's `grammar.json`, with no external token, plus the
-`applyGoMethodTypeParameters` overlay (`type_parameters` on
-`method_declaration` from `tree-sitter/tree-sitter-go#198`, mirrored for
-differential C testing by
-[tree-sitter-go-method-type-parameters.patch](../grammars/patches/tree-sitter-go-method-type-parameters.patch)).
+tree-sitter-go's `grammar.json`, with no external token, plus four overlays
+mirrored in the C oracle:
+
+- [Method type parameters](../grammars/patches/tree-sitter-go-method-type-parameters.patch)
+  add `type_parameters` to `method_declaration` (`tree-sitter/tree-sitter-go#198`).
+- [Const groups](../grammars/patches/tree-sitter-go-syntax.patch) allow
+  the last spec to end without a semicolon or newline before `)`
+  (`tree-sitter/tree-sitter-go#206`).
+- [Empty initializers](../grammars/patches/tree-sitter-go-syntax.patch)
+  permit `if ; x {}` and `switch ; v.(type) {}` without creating an
+  `initializer` field (`tree-sitter/tree-sitter-go#205`).
+- [Go 1.26 new arguments](../grammars/patches/tree-sitter-go-syntax.patch)
+  allow an expression in the first position of the argument list shared by
+  `new` and `make`. Ambiguous arguments retain the type interpretation
+  (`tree-sitter/tree-sitter-go#202`).
+
 The shipped blob is built from that text by `internal/tablebuild`, the port of
 the tree-sitter generator's table builder (release v0.27.1), through the recipe
 field `Grammar.TableBuilder`. The tables for the unmodified pinned baseline
@@ -162,8 +173,10 @@ bash cgo_harness/docker/run_single_grammar_parity.sh go_lang --no-build
 `TestGrammargenOwnedBlobsAreReproducible` requires the regenerated blob to
 decode to the same `*gotreesitter.Language` as the shipped blob. The Docker
 suite requires matching tree shape, spans, fields, and node names against pinned
-C. Any blob change must also regenerate `testdata/ccore_certificates.json` and
-`internal/ccore/certified/gen.go` (`go run ./cmd/ccorecert`).
+C. Any blob change must also update that blob's record in
+`testdata/ccore_certificates.json` through the
+[graduation gate](v1-design.md#graduation-gate-one-language), then render
+`internal/ccore/certified/gen.go` with `go run ./cmd/ccorecert`.
 
 ## JavaScript, TypeScript, and TSX ownership
 
@@ -310,11 +323,32 @@ grammar to equal the pinned `grammar.json`. `TestSwiftBlobEqualsPinnedTables`
 `cmd/ts2go` reads from the generator's `parser.c`. The Docker suite compares
 tree shape, spans, fields, and node names against the tree-sitter C parser.
 
-## Owned grammars catalog (27 grammars)
+## Python ownership
 
-All **27** `GrammarMaintenanceOwn` entries in
+Python is Tier 1 and Own. Its canonical grammar source is
+[python_grammar.go](../grammargen/python_grammar.go) (`pythonUpstreamGrammar`, emitted verbatim from pinned `tree-sitter-python` 0.25.0 `src/grammar.json`), wrapped by `PythonGrammar()` in [python_tablebuild.go](../grammargen/python_tablebuild.go) (`TableBuilderTreeSitter`, version `[0,25,0]`, and `applyPythonPEP696TypeParameterDefaults` implementing PEP 696 type parameter defaults ahead of `tree-sitter/tree-sitter-python#366`). Its canonical external scanner is [python_scanner.go](../grammars/runtime/python_scanner.go).
+
+The equivalent pinned C overlay for differential testing lives in [tree-sitter-python-pep696-type-parameters.patch](../grammars/patches/tree-sitter-python-pep696-type-parameters.patch).
+
+Regenerate the blob with:
+
+```sh
+go run ./cmd/grammargen emit python -bin grammars/grammar_blobs/python.bin
+```
+
+Run the focused evidence with:
+
+```sh
+go test ./grammargen -run '^TestGrammargenOwnedBlobsAreReproducible$/^python$' -count=1
+go test ./grammars -run '^TestPythonPEP696' -count=1
+bash cgo_harness/docker/run_single_grammar_parity.sh python
+```
+
+## Owned grammars catalog (28 grammars)
+
+All **28** `GrammarMaintenanceOwn` entries in
 [grammar_ownership.go](../grammars/grammar_ownership.go) are built by
-`cmd/grammargen` (`go`, `javascript`, `regex`, `swift`, `tsx`, `typescript`,
+`cmd/grammargen` (`go`, `javascript`, `python`, `regex`, `swift`, `tsx`,
 `yaml`, plus the 20 grammars moved from upstream-blocked `ts2go` builds in
 [#1911](https://github.com/odvcencio/gotreesitter/pull/1911)–[#1914](https://github.com/odvcencio/gotreesitter/pull/1914)). Every entry is
 verified by `TestGrammargenOwnedBlobsAreReproducible` in
@@ -322,10 +356,12 @@ verified by `TestGrammargenOwnedBlobsAreReproducible` in
 (and [blob_reproducibility_disassembly_test.go](../grammargen/blob_reproducibility_disassembly_test.go)
 when not building with `-tags gotreesitter_no_copyleft`).
 
-Except for `yaml` (`yaml-core` DSL recipe) and `regex` (pinned
-`grammar.json` via `ImportGrammarJSON`), all owned grammars build tables with
-`internal/tablebuild` (`TableBuilderTreeSitter`); `earthfile` additionally sets
-`TableBuilderExactEOF = true`. None of these recipes take `-lr-split`.
+Except for `yaml` (`yaml-core` DSL recipe, legacy table passes), all owned
+grammars build tables with `internal/tablebuild`
+(`TableBuilderTreeSitter`); `regex` reaches it by importing its pinned
+`grammar.json` with `ImportGrammarJSON` and `-table-builder tree-sitter`;
+`earthfile` additionally sets
+`TableBuilderExactEOF` (now a no-op: the table builder always writes C's end-of-input step, including `ADVANCE_MAP(0, ...)` transitions). None of these recipes take `-lr-split`.
 
 | Grammar | Tier | License | Pinned upstream commit | Table builder / recipe | Regenerate command |
 | --- | --- | --- | --- | --- | --- |
@@ -346,6 +382,7 @@ Except for `yaml` (`yaml-core` DSL recipe) and `regex` (pinned
 | `liquid` | 2 | MIT | `fa11c7ba` | `TableBuilderTreeSitter` | `go run ./cmd/grammargen emit liquid -bin grammars/grammar_blobs/liquid.bin` |
 | `nickel` | 2 | MIT | `b5b6cc3b` | `TableBuilderTreeSitter` | `go run ./cmd/grammargen emit nickel -bin grammars/grammar_blobs/nickel.bin` |
 | `properties` | 2 | MIT | `6310671b` | `TableBuilderTreeSitter` | `go run ./cmd/grammargen emit properties -bin grammars/grammar_blobs/properties.bin` |
+| `python` | 1 | MIT | `26855eab` | `TableBuilderTreeSitter` (`PythonGrammar`) | `go run ./cmd/grammargen emit python -bin grammars/grammar_blobs/python.bin` |
 | `regex` | 2 | MIT | `b2ac15e2` | `TableBuilderTreeSitter` (`ImportGrammarJSON`) | `go run ./cmd/grammargen -table-builder tree-sitter -json grammargen/testdata/regex_upstream_grammar.json -bin grammars/grammar_blobs/regex.bin` |
 | `requirements` | 2 | MIT | `caeb2ba8` | `TableBuilderTreeSitter` | `go run ./cmd/grammargen emit requirements -bin grammars/grammar_blobs/requirements.bin` |
 | `robot` | 2 | ISC | `278958ff` | `TableBuilderTreeSitter` | `go run ./cmd/grammargen emit robot -bin grammars/grammar_blobs/robot.bin` |
@@ -363,6 +400,9 @@ Verify reproducibility and provenance for any owned grammar with:
 go test ./grammargen -run '^TestGrammargenOwnedBlobsAreReproducible$/^<lang>$' -count=1
 go test ./grammars -run '^(TestGrammarOwnershipConsistency|TestGrammargenBlobProvenance)$' -count=1
 ```
+
+`TestGrammargenBlobProvenance` covers every owned grammar except `yaml`;
+YAML's evidence is listed under [YAML ownership](#yaml-ownership).
 
 ## Change and release gate
 

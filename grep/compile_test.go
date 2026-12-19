@@ -413,9 +413,11 @@ func TestCompilePattern_GoWildcard(t *testing.T) {
 	}
 	t.Logf("SExpr: %s", cp.SExpr)
 
-	// Wildcard should not generate a capture name.
-	if strings.Contains(cp.SExpr, "@") && !strings.Contains(cp.SExpr, "@_lit") {
-		t.Error("wildcard should not produce a named capture (except literals)")
+	// Wildcard should not generate a user-facing capture name. The only
+	// captures allowed are literals and the private target-boundary
+	// captures recorded on the CompiledPattern (A13-02).
+	if cp.targetRootCapture == "" {
+		t.Error("wildcard pattern should record a private root target capture")
 	}
 
 	source := []byte(`package main
@@ -429,6 +431,14 @@ func another() {}
 	matches := cp.Query.ExecuteNode(bt.RootNode(), lang, source)
 	if len(matches) < 2 {
 		t.Errorf("expected at least 2 matches, got %d", len(matches))
+	}
+	for _, m := range matches {
+		for _, c := range m.Captures {
+			if c.Name != cp.targetRootCapture && c.Name != cp.targetLastCapture &&
+				!strings.HasPrefix(c.Name, "_lit_") {
+				t.Errorf("wildcard produced unexpected user capture %q", c.Name)
+			}
+		}
 	}
 }
 
@@ -755,5 +765,214 @@ func TestCompilePattern_NoSnippetContextIsUnaffected(t *testing.T) {
 	}
 	if !strings.Contains(cp.SExpr, "binary_operator") {
 		t.Fatalf("SExpr: %s", cp.SExpr)
+	}
+}
+
+// --------------------------------------------------------------------------
+// Exact structural target bounds (A13-02, compiler/match portion)
+// --------------------------------------------------------------------------
+
+func TestCompileExactTargetSpan(t *testing.T) {
+	checkTarget := func(t *testing.T, results []Result, source []byte, want string) {
+		t.Helper()
+		if len(results) != 1 {
+			t.Fatalf("expected 1 result, got %d", len(results))
+		}
+		defer ReleaseResults(results)
+		for name := range results[0].Captures {
+			if strings.HasPrefix(name, "__GREP_") || strings.HasPrefix(name, "_lit_") {
+				t.Errorf("internal capture %q leaked into Captures", name)
+			}
+		}
+		start, end, ok := results[0].targetBounds()
+		if !ok {
+			t.Fatalf("result has no validated target bounds")
+		}
+		if results[0].StartByte != start || results[0].EndByte != end {
+			t.Errorf("result span [%d:%d] != target [%d:%d]",
+				results[0].StartByte, results[0].EndByte, start, end)
+		}
+		if int(end) > len(source) || string(source[start:end]) != want {
+			t.Errorf("target text = %q [%d:%d], want %q", source[start:end], start, end, want)
+		}
+	}
+
+	t.Run("javascript unary includes operator", func(t *testing.T) {
+		lang := testLang(t, "javascript")
+		source := []byte("let y = -x;")
+		results, err := Match(lang, "-$X", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		checkTarget(t, results, source, "-x")
+	})
+
+	t.Run("json complete pattern exact target", func(t *testing.T) {
+		lang := testLang(t, "json")
+		source := []byte("[1]")
+		results, err := Match(lang, "[1]", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		checkTarget(t, results, source, "[1]")
+	})
+
+	t.Run("json complete pattern with extra element has no target", func(t *testing.T) {
+		lang := testLang(t, "json")
+		source := []byte("[1,true]")
+		results, err := Match(lang, "[1]", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		defer ReleaseResults(results)
+		for _, r := range results {
+			if _, _, ok := r.targetBounds(); ok {
+				t.Errorf("complete pattern against %q unexpectedly has target bounds", source)
+			}
+		}
+	})
+
+	goEntry := grammars.DetectLanguageByName("go")
+	if goEntry == nil {
+		t.Skip("go grammar not available")
+	}
+	goLang := goEntry.Language()
+
+	t.Run("go signature prefix preserves body", func(t *testing.T) {
+		source := []byte("package p\n\nfunc TestAdd() { verifyAddition() }\n")
+		results, err := Match(goLang, "func $NAME()", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		checkTarget(t, results, source, "func TestAdd()")
+	})
+
+	t.Run("go signature prefix includes return type", func(t *testing.T) {
+		source := []byte("package p\n\nfunc Fetch() error { return nil }\n")
+		results, err := Match(goLang, "func $NAME() error", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		checkTarget(t, results, source, "func Fetch() error")
+	})
+
+	t.Run("go complete declaration includes body", func(t *testing.T) {
+		source := []byte("package p\n\nfunc TestAdd() { verifyAddition() }\n")
+		results, err := Match(goLang, "func $NAME() { verifyAddition() }", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		checkTarget(t, results, source, "func TestAdd() { verifyAddition() }")
+	})
+
+	t.Run("go wildcard name has target and no captures", func(t *testing.T) {
+		source := []byte("package p\n\nfunc TestAdd() { verifyAddition() }\n")
+		results, err := Match(goLang, "func $_()", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		checkTarget(t, results, source, "func TestAdd()")
+		if len(results[0].Captures) != 0 {
+			t.Errorf("expected no user captures, got %v", results[0].Captures)
+		}
+	})
+
+	t.Run("lone wildcard has private boundary", func(t *testing.T) {
+		lang := testLang(t, "javascript")
+		source := []byte("let y = -x;")
+		results, err := Match(lang, "$_", source)
+		if err != nil {
+			t.Fatalf("Match error: %v", err)
+		}
+		defer ReleaseResults(results)
+		found := false
+		for _, r := range results {
+			start, end, ok := r.targetBounds()
+			if !ok {
+				t.Errorf("wildcard result [%d:%d] has no target bounds", r.StartByte, r.EndByte)
+				continue
+			}
+			if string(source[start:end]) == "x" {
+				found = true
+			}
+		}
+		if !found {
+			t.Error("no wildcard target bound for identifier x")
+		}
+	})
+
+	t.Run("raw sexp capture names are preserved", func(t *testing.T) {
+		lang := testLang(t, "json")
+		results, err := MatchSexp(lang, "(document) @__GREP_MATCH_ROOT__", []byte("[1]"))
+		if err != nil {
+			t.Fatalf("MatchSexp error: %v", err)
+		}
+		if len(results) != 1 {
+			t.Fatalf("expected 1 result, got %d", len(results))
+		}
+		defer ReleaseResults(results)
+		if _, ok := results[0].Captures["__GREP_MATCH_ROOT__"]; !ok {
+			t.Errorf("raw sexp capture not preserved: %v", results[0].Captures)
+		}
+		if _, _, ok := results[0].targetBounds(); ok {
+			t.Error("raw sexp result unexpectedly has compiler target bounds")
+		}
+	})
+}
+
+// FU-001: a single metavariable under a wrapper root must still get a
+// validated target so Replace can rewrite each command.
+func TestReplaceBashSingleMetavarWrapperRoot(t *testing.T) {
+	lang := testLang(t, "bash")
+	cp, err := CompilePattern(lang, "$C:command")
+	if err != nil {
+		t.Fatalf("CompilePattern error: %v", err)
+	}
+	if cp.targetLastCapture != "" {
+		t.Fatalf("targetLastCapture = %q, want \"\" for $C:command placeholder root (SExpr %q)", cp.targetLastCapture, cp.SExpr)
+	}
+	if strings.Contains(cp.SExpr, "@__GREP_MATCH_LAST__") {
+		t.Fatalf("SExpr %q emits @__GREP_MATCH_LAST__, want none for $C:command placeholder root", cp.SExpr)
+	}
+	source := []byte("ls\npwd\n")
+	res, err := Replace(lang, "$C:command", "time $C", source)
+	if err != nil {
+		t.Fatalf("Replace error: %v", err)
+	}
+	if len(res.Edits) != 2 {
+		t.Fatalf("Replace edits = %d, want 2 (edits=%+v diagnostics=%+v)", len(res.Edits), res.Edits, res.Diagnostics)
+	}
+	if got := string(ApplyEdits(source, res.Edits)); got != "time ls\ntime pwd\n" {
+		t.Fatalf("Replace output = %q, want %q", got, "time ls\ntime pwd\n")
+	}
+}
+
+// FU-003: equivalent results differing only in a hidden capture must not
+// both be returned.
+func TestMatchNoDuplicateEquivalentResults(t *testing.T) {
+	lang := testLang(t, "javascript")
+	results, err := Match(lang, "[$X, $_]", []byte("[a, b, c]"))
+	if err != nil {
+		t.Fatalf("Match error: %v", err)
+	}
+	defer ReleaseResults(results)
+	if len(results) == 0 {
+		t.Fatal("Match returned no results")
+	}
+	for i := range results {
+		for j := i + 1; j < len(results); j++ {
+			a, b := results[i], results[j]
+			if a.StartByte != b.StartByte || a.EndByte != b.EndByte {
+				continue
+			}
+			ac, aok := a.Captures["X"]
+			bc, bok := b.Captures["X"]
+			if aok && bok && ac.StartByte == bc.StartByte && ac.EndByte == bc.EndByte {
+				t.Fatalf("duplicate results %d and %d: span [%d,%d] X=[%d,%d]", i, j, a.StartByte, a.EndByte, ac.StartByte, ac.EndByte)
+			}
+			if !aok && !bok {
+				t.Fatalf("duplicate results %d and %d with no X capture: span [%d,%d]", i, j, a.StartByte, a.EndByte)
+			}
+		}
 	}
 }

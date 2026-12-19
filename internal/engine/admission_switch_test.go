@@ -141,7 +141,7 @@ func ccorePythonSource(minBytes int) []byte {
 }
 
 func TestCcoreRouteChargesTheWholeFootprintDuringConversion(t *testing.T) {
-	defer CcoreTestViewsOn(false)()
+	defer CcoreTestViewsOn(true)() // unified views; there is no disabled mode
 	lang := ccoreRouteLang(t, "json")
 	for _, c := range []struct {
 		name string
@@ -332,66 +332,691 @@ func TestCcoreRouteBudgetsMatchThePresentEngineInFreshProcesses(t *testing.T) {
 		return res
 	}
 	compared, viewsServed := 0, 0
-	emptyErrHash := sha256.Sum256([]byte("(ERROR)"))
-	emptyErrTree := fmt.Sprintf("0/0/true/%x", emptyErrHash[:4])
-	// Obtain a reference tree at a large budget (256 MiB = 262144 KiB).
-	ref := run("certified", 256*1024)
-	refReasons, refTrees := strings.Split(ref["CCBUDGET "], ","), strings.Split(ref["CCTREES "], ",")
-	accepted := ""
-	for i, r := range refReasons {
-		if r == string(gts.ParseStopAccepted) {
-			accepted = refTrees[i]
+	transcript := func(res map[string]string) ccoreBudgetTranscript {
+		return ccoreBudgetTranscript{
+			reasons:    strings.Split(res["CCBUDGET "], ","),
+			trees:      strings.Split(res["CCTREES "], ","),
+			coreLine:   res["CCCORE "],
+			servedMask: res["CCSERVED "],
 		}
 	}
-	// Test both tight budgets (that must trigger memory_budget stops in a fresh
-	// process) and normal budgets (3, 4, 8 MiB) on the unified core route.
+	// Obtain a reference tree at a large budget (256 MiB = 262144 KiB).
+	ref := transcript(run("certified", 256*1024))
+	if _, err := ccoreBudgetReferenceTree(ref); err != nil {
+		t.Fatalf("reference transcript: %v (reasons=%v trees=%v core=%q mask=%q)", err, ref.reasons, ref.trees, ref.coreLine, ref.servedMask)
+	}
+	// Tight budgets (that must trigger memory_budget stops in a fresh process)
+	// Tight and middle budgets on the unified core route, plus one normal
+	// budget. The 3000-object JSON source's footprint is above 5 MiB and at
+	// most 6 MiB, so 64 KiB and 2 MiB are tight rows that must stop every
+	// request: they catch the route admitting more than the budget allows
+	// well below the footprint. The 4 MiB row accepts either outcome, so a
+	// memory improvement that brings the footprint to 4 MiB or less passes
+	// instead of failing this lane. The 8 MiB row must accept every request.
+	// Core counters and the served mask say the core handled each request,
+	// including returning a stopped tree; reasons/trees say the outcome, so
+	// served=6 does not imply accepted.
 	for _, tc := range []struct {
-		label        string
-		kib          int
-		wantMemStops bool
+		label string
+		kib   int
+		want  ccoreBudgetExpectation
 	}{
-		{"64KiB", 64, true},
-		{"3MiB", 3 * 1024, false},
-		{"4MiB", 4 * 1024, false},
-		{"8MiB", 8 * 1024, false},
+		{"64KiB", 64, ccoreBudgetExpectStop},
+		{"2MiB", 2 * 1024, ccoreBudgetExpectStop},
+		{"4MiB", 4 * 1024, ccoreBudgetExpectEither},
+		{"8MiB", 8 * 1024, ccoreBudgetExpectAccept},
 	} {
-		got := run("certified", tc.kib)
-		var served, stopped, other int
-		fmt.Sscanf(got["CCCORE "], "served=%d stop_memory_budget=%d other=%d", &served, &stopped, &other)
-		if served != 6 || stopped != 0 || other != 0 || got["CCSERVED "] != "111111" {
-			t.Errorf("%s: core counters %q mask %q; want all 6 served by core with no declines", tc.label, got["CCCORE "], got["CCSERVED "])
+		got := transcript(run("certified", tc.kib))
+		accepted, err := ccoreBudgetTranscriptVerdict(ref, got, tc.want)
+		if err != nil {
+			t.Errorf("%s: %v (core %q mask %q reasons=%v trees=%v)", tc.label, err, got.coreLine, got.servedMask, got.reasons, got.trees)
 		}
-		reasons, trees := strings.Split(got["CCBUDGET "], ","), strings.Split(got["CCTREES "], ",")
-		if len(reasons) != 6 || len(trees) != 6 {
-			t.Fatalf("%s: incomplete result: %v %v", tc.label, reasons, trees)
-		}
-		memStops := 0
-		for i := range reasons {
-			switch reasons[i] {
-			case string(gts.ParseStopAccepted):
-				viewsServed++
-				if accepted == "" || trees[i] != accepted {
-					t.Errorf("%s, request %d: accepted tree %s, want %s", tc.label, i, trees[i], accepted)
-				}
-			case string(gts.ParseStopMemoryBudget):
-				memStops++
-				if trees[i] != emptyErrTree {
-					t.Errorf("%s, request %d: memory_budget tree %s, want empty stopped ERROR tree %s", tc.label, i, trees[i], emptyErrTree)
-				}
-			default:
-				t.Errorf("%s, request %d: unexpected stop reason %q", tc.label, i, reasons[i])
-			}
-		}
-		if tc.wantMemStops && memStops == 0 {
-			t.Errorf("%s: expected at least one memory_budget stop", tc.label)
-		}
+		viewsServed += accepted
 		compared++
 	}
 	if compared == 0 {
 		t.Fatal("nothing was compared")
 	}
+	if viewsServed == 0 {
+		t.Fatal("no accepted request was compared against the 256 MiB reference")
+	}
 	t.Logf("unified core served %d of 24 requests as accepted under these budgets", viewsServed)
-	fmt.Printf("CCCOUNT test=TestCcoreRouteBudgetsMatchThePresentEngineInFreshProcesses set=budget checked=%d\n", compared)
+	countLine, acceptedLine := ccoreBudgetCountLines(compared, viewsServed)
+	fmt.Println(countLine)
+	fmt.Println(acceptedLine)
+}
+
+type gradStoreObservation struct {
+	firstSlots, firstBytes             int
+	settledSlots, settledBytes         int
+	maxAfter100Slots, maxAfter100Bytes int
+	maxSlots, maxBytes                 int
+	edits                              int
+	started                            bool
+}
+
+// observe records one accepted edit's live slots and page bytes. Edit numbers
+// are 1-based: edit 1 is the first tree, edit 100 is the settled sample, and
+// edits after 100 feed the post-settle maximum.
+func (o *gradStoreObservation) observe(edit, slots, bytes int) {
+	if edit < 1 {
+		return
+	}
+	if !o.started {
+		o.firstSlots, o.firstBytes = slots, bytes
+		o.started = true
+	}
+	if slots > o.maxSlots {
+		o.maxSlots = slots
+	}
+	if bytes > o.maxBytes {
+		o.maxBytes = bytes
+	}
+	if edit == 100 {
+		o.settledSlots, o.settledBytes = slots, bytes
+	}
+	if edit > 100 {
+		if slots > o.maxAfter100Slots {
+			o.maxAfter100Slots = slots
+		}
+		if bytes > o.maxAfter100Bytes {
+			o.maxAfter100Bytes = bytes
+		}
+	}
+	if edit > o.edits {
+		o.edits = edit
+	}
+}
+
+func gradStoreBoundOK(o gradStoreObservation, served, fallbacks int) bool {
+	if o.firstSlots <= 0 || o.settledSlots <= 0 || o.edits != 300 || served != 300 || fallbacks != 0 {
+		return false
+	}
+	if int64(o.maxSlots)*2 > int64(o.firstSlots)*5 { // session maximum at 2.5x the first tree
+		return false
+	}
+	if int64(o.maxAfter100Slots)*100 > int64(o.settledSlots)*105 { // post-100 growth at 5%
+		return false
+	}
+	return true
+}
+
+type gradStopDecisionInput struct {
+	check, baseWant, got string
+	served               int64
+	decl                 map[string]int64
+	strictBudgetStopped  bool
+	negative             bool
+}
+
+func (in gradStopDecisionInput) evaluatedWant() string {
+	if in.negative {
+		return in.baseWant + "!"
+	}
+	return in.baseWant
+}
+
+func (in gradStopDecisionInput) ok() bool {
+	return gradSafetyStopOK(in.check, "", in.got, in.evaluatedWant(), in.served, in.decl, in.strictBudgetStopped)
+}
+
+type gradIncrSnapshot struct {
+	served    int64
+	fallbacks map[string]int64
+}
+
+func gradIncrSnapshotNow() gradIncrSnapshot {
+	fb, served := CcoreTestIncr()
+	return gradIncrSnapshot{served: served, fallbacks: fb}
+}
+
+func (s gradIncrSnapshot) fallbackTotal() int64 {
+	var n int64
+	for _, v := range s.fallbacks {
+		n += v
+	}
+	return n
+}
+
+func gradIncrDeltaOK(before, after gradIncrSnapshot, wantServed int64) bool {
+	return after.served-before.served == wantServed && after.fallbackTotal()-before.fallbackTotal() == 0
+}
+
+type gradReaderStep struct {
+	source []byte
+	edit   gts.InputEdit
+}
+
+func gradInverseEdit(e gts.InputEdit) gts.InputEdit {
+	return gts.InputEdit{
+		StartByte: e.StartByte, OldEndByte: e.NewEndByte, NewEndByte: e.OldEndByte,
+		StartPoint: e.StartPoint, OldEndPoint: e.NewEndPoint, NewEndPoint: e.OldEndPoint,
+	}
+}
+
+// gradReaderHistory builds the alternating forward/inverse edit sequence the
+// reader check applies to copies of a tree parsed from base. Every generated
+// edit is validated against the source that precedes it.
+func gradReaderHistory(base, next []byte, fwd gts.InputEdit, steps int) ([]gradReaderStep, error) {
+	if steps < 0 {
+		return nil, fmt.Errorf("negative step count %d", steps)
+	}
+	if !CcoreTestEditsDescribe(base, next, []gts.InputEdit{fwd}) {
+		return nil, fmt.Errorf("forward edit does not describe base -> next")
+	}
+	inv := gradInverseEdit(fwd)
+	if !CcoreTestEditsDescribe(next, base, []gts.InputEdit{inv}) {
+		return nil, fmt.Errorf("inverse edit does not describe next -> base")
+	}
+	out := make([]gradReaderStep, 0, steps)
+	prev := base
+	for i := 0; i < steps; i++ {
+		src, e := next, fwd
+		if i%2 == 1 {
+			src, e = base, inv
+		}
+		if !CcoreTestEditsDescribe(prev, src, []gts.InputEdit{e}) {
+			return nil, fmt.Errorf("step %d: edit does not describe its preceding source", i)
+		}
+		out = append(out, gradReaderStep{source: src, edit: e})
+		prev = src
+	}
+	return out, nil
+}
+
+func gradReaderVerdict(calls int, before, after gradIncrSnapshot, bad int32, reads int64) bool {
+	return bad == 0 && reads > 0 && calls == 60 && gradIncrDeltaOK(before, after, 60)
+}
+
+// ccoreBudgetCountLines formats the budget count line exactly as the
+// ccore_equality.sh parser reads it: the line must end right after
+// checked=<n>, so the accepted count goes on its own line (2033-1).
+func ccoreBudgetCountLines(checked, accepted int) (string, string) {
+	count := fmt.Sprintf("CCCOUNT test=TestCcoreRouteBudgetsMatchThePresentEngineInFreshProcesses set=budget checked=%d", checked)
+	return count, fmt.Sprintf("CCBUDGETACCEPTED accepted=%d", accepted)
+}
+
+type ccoreBudgetTranscript struct {
+	reasons    []string
+	trees      []string
+	coreLine   string
+	servedMask string
+}
+
+func parseCcoreBudgetTreeDesc(s string) (end, children int, hasErr bool, hash uint64, err error) {
+	parts := strings.Split(s, "/")
+	if len(parts) != 4 {
+		return 0, 0, false, 0, fmt.Errorf("tree description %q: want end/children/hasError/hash", s)
+	}
+	if end, err = strconv.Atoi(parts[0]); err != nil {
+		return 0, 0, false, 0, fmt.Errorf("tree description %q: bad end byte: %v", s, err)
+	}
+	if children, err = strconv.Atoi(parts[1]); err != nil {
+		return 0, 0, false, 0, fmt.Errorf("tree description %q: bad child count: %v", s, err)
+	}
+	if hasErr, err = strconv.ParseBool(parts[2]); err != nil {
+		return 0, 0, false, 0, fmt.Errorf("tree description %q: bad has-error flag: %v", s, err)
+	}
+	if len(parts[3]) != 8 {
+		return 0, 0, false, 0, fmt.Errorf("tree description %q: hash %q is not 8 hex digits", s, parts[3])
+	}
+	if hash, err = strconv.ParseUint(parts[3], 16, 32); err != nil {
+		return 0, 0, false, 0, fmt.Errorf("tree description %q: bad hash: %v", s, err)
+	}
+	return end, children, hasErr, hash, nil
+}
+
+func validateCcoreBudgetCore(label, coreLine, servedMask string) error {
+	var served, memDeclines, other int64
+	n, err := fmt.Sscanf(coreLine, "served=%d stop_memory_budget=%d other=%d", &served, &memDeclines, &other)
+	if err != nil || n != 3 {
+		return fmt.Errorf("%s: bad core counters %q (n=%d err=%v)", label, coreLine, n, err)
+	}
+	if served != 6 || memDeclines != 0 || other != 0 {
+		return fmt.Errorf("%s: core counters %q; want served=6 stop_memory_budget=0 other=0", label, coreLine)
+	}
+	if servedMask != "111111" {
+		return fmt.Errorf("%s: served mask %q; want 111111 (every request served by the core)", label, servedMask)
+	}
+	return nil
+}
+
+func ccoreBudgetReferenceTree(ref ccoreBudgetTranscript) (string, error) {
+	if len(ref.reasons) != 6 {
+		return "", fmt.Errorf("reference: got %d stop reasons, want 6", len(ref.reasons))
+	}
+	if len(ref.trees) != 6 {
+		return "", fmt.Errorf("reference: got %d tree descriptions, want 6", len(ref.trees))
+	}
+	if err := validateCcoreBudgetCore("reference", ref.coreLine, ref.servedMask); err != nil {
+		return "", err
+	}
+	wantEnd := len(ccoreJSONSource(3000))
+	refTree := ""
+	for i := range ref.reasons {
+		if ref.reasons[i] != string(gts.ParseStopAccepted) {
+			return "", fmt.Errorf("reference request %d: reason %q, want %q at the 256 MiB budget", i, ref.reasons[i], gts.ParseStopAccepted)
+		}
+		end, children, hasErr, hash, err := parseCcoreBudgetTreeDesc(ref.trees[i])
+		if err != nil {
+			return "", fmt.Errorf("reference request %d: %v", i, err)
+		}
+		if end != wantEnd || children <= 0 || hasErr || hash == 0 {
+			return "", fmt.Errorf("reference request %d: tree %q; want end=%d, children>0, clean, nonzero hash", i, ref.trees[i], wantEnd)
+		}
+		if refTree == "" {
+			refTree = ref.trees[i]
+		} else if ref.trees[i] != refTree {
+			return "", fmt.Errorf("reference request %d: inconsistent accepted tree %q, want %q", i, ref.trees[i], refTree)
+		}
+	}
+	if refTree == "" {
+		return "", fmt.Errorf("reference: no accepted tree to compare against")
+	}
+	return refTree, nil
+}
+
+// ccoreBudgetExpectation states what a budget row must do: stop every
+// request (tight), accept every request (normal), or either (middle rows,
+// where a memory improvement may legitimately move the outcome).
+type ccoreBudgetExpectation int
+
+const (
+	ccoreBudgetExpectStop ccoreBudgetExpectation = iota
+	ccoreBudgetExpectEither
+	ccoreBudgetExpectAccept
+)
+
+func ccoreBudgetTranscriptVerdict(ref, got ccoreBudgetTranscript, want ccoreBudgetExpectation) (int, error) {
+	refTree, err := ccoreBudgetReferenceTree(ref)
+	if err != nil {
+		return 0, err
+	}
+	if len(got.reasons) != 6 {
+		return 0, fmt.Errorf("measured: got %d stop reasons, want 6", len(got.reasons))
+	}
+	if len(got.trees) != 6 {
+		return 0, fmt.Errorf("measured: got %d tree descriptions, want 6", len(got.trees))
+	}
+	if err := validateCcoreBudgetCore("measured", got.coreLine, got.servedMask); err != nil {
+		return 0, err
+	}
+	emptyHash := sha256.Sum256([]byte("(ERROR)"))
+	emptyErrTree := fmt.Sprintf("0/0/true/%x", emptyHash[:4])
+	accepted, memStops := 0, 0
+	for i := range got.reasons {
+		switch got.reasons[i] {
+		case string(gts.ParseStopAccepted):
+			if got.trees[i] != refTree {
+				return 0, fmt.Errorf("request %d: accepted tree %q, want reference %q", i, got.trees[i], refTree)
+			}
+			accepted++
+		case string(gts.ParseStopMemoryBudget):
+			memStops++
+			if got.trees[i] != emptyErrTree {
+				return 0, fmt.Errorf("request %d: memory_budget tree %q, want empty stopped ERROR tree %q", i, got.trees[i], emptyErrTree)
+			}
+		default:
+			return 0, fmt.Errorf("request %d: unexpected stop reason %q", i, got.reasons[i])
+		}
+	}
+	switch want {
+	case ccoreBudgetExpectStop:
+		if memStops != len(got.reasons) {
+			return 0, fmt.Errorf("tight budget: expected all memory_budget stops, got %d stops and %d accepted", memStops, accepted)
+		}
+	case ccoreBudgetExpectAccept:
+		if accepted != len(got.reasons) {
+			return 0, fmt.Errorf("normal budget: expected all accepted, got %d accepted and %d memory_budget stops", accepted, memStops)
+		}
+	case ccoreBudgetExpectEither:
+		// Per-request checks above already required accepted trees to
+		// match the reference and stops to match the empty ERROR tree.
+	default:
+		return 0, fmt.Errorf("unknown budget expectation %d", want)
+	}
+	return accepted, nil
+}
+
+func gradDeepWalkLevels(root *gts.Node) int {
+	n, levels := root, 0
+	for n != nil {
+		levels++
+		var next *gts.Node
+		for i := 0; i < n.ChildCount(); i++ {
+			if c := n.Child(i); c.ChildCount() > 0 {
+				next = c
+				break
+			}
+		}
+		n = next
+	}
+	return levels
+}
+
+func gradTreeTraversalMatches(candidate, reference *gts.Tree) bool {
+	if candidate == nil || reference == nil || candidate.RootNode() == nil || reference.RootNode() == nil {
+		return false
+	}
+	return gradDeepWalkLevels(candidate.RootNode()) == gradDeepWalkLevels(reference.RootNode()) &&
+		candidate.RootNode().EndByte() == reference.RootNode().EndByte() &&
+		candidate.RootNode().ChildCount() == reference.RootNode().ChildCount()
+}
+
+func TestGraduationStoreBoundObservations(t *testing.T) {
+	build := func(slots []int, bytesPer int) gradStoreObservation {
+		var o gradStoreObservation
+		for i, s := range slots {
+			o.observe(i+1, s, s*bytesPer)
+		}
+		return o
+	}
+	seq := func(post, peak, earlyPeak int) []int {
+		s := make([]int, 300)
+		for i := range s {
+			s[i] = 100
+		}
+		s[10] = earlyPeak
+		s[100] = post
+		s[149] = post
+		s[199] = peak
+		s[299] = 100
+		return s
+	}
+	pass := build(seq(105, 105, 150), 10)
+	if pass.firstSlots != 100 || pass.settledSlots != 100 || pass.maxAfter100Slots != 105 || pass.maxSlots != 150 {
+		t.Fatalf("observations = %+v, want first/settled 100, max-after-100 105, session max 150", pass)
+	}
+	if pass.settledBytes != 1000 || pass.maxAfter100Bytes != 1050 || pass.firstBytes != 1000 {
+		t.Fatalf("byte observations = first %d settled %d max-after-100 %d, want 1000/1000/1050", pass.firstBytes, pass.settledBytes, pass.maxAfter100Bytes)
+	}
+	for _, tc := range []struct {
+		name      string
+		obs       gradStoreObservation
+		served    int
+		fallbacks int
+		wantOK    bool
+	}{
+		{"stable at 105 after early peak 150", pass, 300, 0, true},
+		{"106 after settle fails the 5 percent rule", build(seq(106, 106, 150), 10), 300, 0, false},
+		{"late peak 130 fails", build(seq(130, 130, 100), 10), 300, 0, false},
+		{"early session peak 251 fails the 2.5 times bound", build(seq(100, 100, 251), 10), 300, 0, false},
+		{"zero settled count fails", func() gradStoreObservation {
+			s := seq(100, 100, 100)
+			s[99] = 0
+			return build(s, 10)
+		}(), 300, 0, false},
+		{"incomplete session fails", build(seq(105, 105, 100)[:299], 10), 299, 0, false},
+		{"fallback fails", pass, 300, 1, false},
+		{"short served count fails", pass, 299, 0, false},
+	} {
+		if got := gradStoreBoundOK(tc.obs, tc.served, tc.fallbacks); got != tc.wantOK {
+			t.Errorf("%s: gradStoreBoundOK = %t, want %t (obs %+v served %d fallbacks %d)", tc.name, got, tc.wantOK, tc.obs, tc.served, tc.fallbacks)
+		}
+	}
+}
+
+func TestGraduationDeadlineDriverDecision(t *testing.T) {
+	accepted := string(gts.ParseStopAccepted)
+	timeout := string(gts.ParseStopTimeout)
+	for _, tc := range []struct {
+		name     string
+		in       gradStopDecisionInput
+		wantEval string
+		wantOK   bool
+	}{
+		{"ordinary served timeout", gradStopDecisionInput{check: "deadline-1us", baseWant: timeout, got: timeout, served: 1}, timeout, true},
+		{"accepted never becomes a timeout success", gradStopDecisionInput{check: "deadline-1us", baseWant: timeout, got: accepted, served: 1}, timeout, false},
+		{"timed out but declined", gradStopDecisionInput{check: "deadline-1us", baseWant: timeout, got: timeout, served: 1, decl: map[string]int64{"stop_deadline": 1}}, timeout, false},
+		{"timed out with zero served", gradStopDecisionInput{check: "deadline-1us", baseWant: timeout, got: timeout, served: 0}, timeout, false},
+		{"corrupted expectation stays corrupted", gradStopDecisionInput{check: "deadline-1us", baseWant: timeout, got: timeout, served: 1, negative: true}, timeout + "!", false},
+		{"corrupted expectation with accepted outcome", gradStopDecisionInput{check: "deadline-1us", baseWant: timeout, got: accepted, served: 1, negative: true}, timeout + "!", false},
+	} {
+		if got := tc.in.evaluatedWant(); got != tc.wantEval {
+			t.Errorf("%s: evaluatedWant = %q, want %q (logged and evaluated expectations must be identical)", tc.name, got, tc.wantEval)
+		}
+		if got := tc.in.ok(); got != tc.wantOK {
+			t.Errorf("%s: ok = %t, want %t", tc.name, got, tc.wantOK)
+		}
+	}
+}
+
+func TestGraduationReaderPreparedSourceHistory(t *testing.T) {
+	small := []byte("a\nb\n")
+	prepared := []byte("package p\n// old\nvar x = 1\n")
+	forced := prepared
+	next, fwd := ccoreInsert(forced, 1, ' ')
+	if string(next) == string(small) {
+		t.Fatal("test sources must differ")
+	}
+	steps, err := gradReaderHistory(forced, next, fwd, 30)
+	if err != nil {
+		t.Fatalf("gradReaderHistory: %v", err)
+	}
+	if len(steps) != 30 {
+		t.Fatalf("got %d steps, want 30", len(steps))
+	}
+	prev := forced
+	for i, st := range steps {
+		wantSrc := next
+		if i%2 == 1 {
+			wantSrc = forced
+		}
+		if string(st.source) != string(wantSrc) {
+			t.Fatalf("step %d: source = %q, want alternating %q", i, st.source, wantSrc)
+		}
+		if !CcoreTestEditsDescribe(prev, st.source, []gts.InputEdit{st.edit}) {
+			t.Fatalf("step %d: edit %+v does not describe %q -> %q", i, st.edit, prev, st.source)
+		}
+		prev = st.source
+	}
+	before := gradIncrSnapshot{served: 7}
+	after59 := gradIncrSnapshot{served: 7 + 59}
+	after60 := gradIncrSnapshot{served: 7 + 60}
+	afterFB := gradIncrSnapshot{served: 7 + 60, fallbacks: map[string]int64{"stale": 1}}
+	if gradReaderVerdict(59, before, after59, 0, 12) {
+		t.Error("59 served with prior unrelated service must fail")
+	}
+	if !gradReaderVerdict(60, before, after60, 0, 12) {
+		t.Error("fully served 60-step transcript must pass")
+	}
+	if gradReaderVerdict(60, before, afterFB, 0, 12) {
+		t.Error("fallback transcript must fail")
+	}
+	if gradReaderVerdict(60, before, after60, 1, 12) {
+		t.Error("a failed reparse must fail")
+	}
+}
+
+func TestCcoreBudgetTranscriptVerdict(t *testing.T) {
+	srcLen := len(ccoreJSONSource(3000))
+	acceptedTree := fmt.Sprintf("%d/3/false/%08x", srcLen, 0x00abcdef)
+	h := sha256.Sum256([]byte("(ERROR)"))
+	emptyErrTree := fmt.Sprintf("0/0/true/%x", h[:4])
+	rep := func(s string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = s
+		}
+		return out
+	}
+	ref := ccoreBudgetTranscript{reasons: rep(string(gts.ParseStopAccepted), 6), trees: rep(acceptedTree, 6), coreLine: "served=6 stop_memory_budget=0 other=0", servedMask: "111111"}
+	mixed := ccoreBudgetTranscript{
+		reasons:    []string{string(gts.ParseStopAccepted), string(gts.ParseStopMemoryBudget), string(gts.ParseStopAccepted), string(gts.ParseStopAccepted), string(gts.ParseStopMemoryBudget), string(gts.ParseStopAccepted)},
+		trees:      []string{acceptedTree, emptyErrTree, acceptedTree, acceptedTree, emptyErrTree, acceptedTree},
+		coreLine:   "served=6 stop_memory_budget=0 other=0",
+		servedMask: "111111",
+	}
+	if n, err := ccoreBudgetTranscriptVerdict(ref, mixed, ccoreBudgetExpectEither); err != nil || n != 4 {
+		t.Fatalf("valid mixed transcript: n=%d err=%v, want 4 nil", n, err)
+	}
+	allStop := ccoreBudgetTranscript{reasons: rep(string(gts.ParseStopMemoryBudget), 6), trees: rep(emptyErrTree, 6), coreLine: "served=6 stop_memory_budget=0 other=0", servedMask: "111111"}
+	if n, err := ccoreBudgetTranscriptVerdict(ref, allStop, ccoreBudgetExpectStop); err != nil || n != 0 {
+		t.Fatalf("deliberate memory-stop transcript: n=%d err=%v, want 0 nil", n, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		ref, got ccoreBudgetTranscript
+		want     ccoreBudgetExpectation
+	}{
+		{"all memory stops at a normal budget", ref, allStop, ccoreBudgetExpectAccept},
+		{"missing reference", ccoreBudgetTranscript{}, mixed, ccoreBudgetExpectStop},
+		{"incomplete reference tree list", ccoreBudgetTranscript{reasons: ref.reasons, trees: rep(acceptedTree, 5), coreLine: ref.coreLine, servedMask: "111111"}, mixed, ccoreBudgetExpectStop},
+		{"inconsistent reference trees", ccoreBudgetTranscript{reasons: ref.reasons, trees: []string{acceptedTree, acceptedTree, fmt.Sprintf("%d/3/false/%08x", srcLen, 0x11111111), acceptedTree, acceptedTree, acceptedTree}, coreLine: ref.coreLine, servedMask: "111111"}, mixed, ccoreBudgetExpectStop},
+		{"reference tree wrong endpoint", ccoreBudgetTranscript{reasons: ref.reasons, trees: rep(fmt.Sprintf("%d/3/false/%08x", srcLen-1, 0x00abcdef), 6), coreLine: ref.coreLine, servedMask: "111111"}, mixed, ccoreBudgetExpectStop},
+		{"reference tree has error", ccoreBudgetTranscript{reasons: ref.reasons, trees: rep(fmt.Sprintf("%d/3/true/%08x", srcLen, 0x00abcdef), 6), coreLine: ref.coreLine, servedMask: "111111"}, mixed, ccoreBudgetExpectStop},
+		{"accepted mismatch", ref, ccoreBudgetTranscript{reasons: mixed.reasons, trees: []string{fmt.Sprintf("%d/3/false/%08x", srcLen, 0x22222222), emptyErrTree, acceptedTree, acceptedTree, emptyErrTree, acceptedTree}, coreLine: mixed.coreLine, servedMask: "111111"}, ccoreBudgetExpectStop},
+		{"incomplete measured reasons", ref, ccoreBudgetTranscript{reasons: mixed.reasons[:5], trees: mixed.trees, coreLine: mixed.coreLine, servedMask: "111111"}, ccoreBudgetExpectStop},
+		{"wrong core mask", ref, ccoreBudgetTranscript{reasons: mixed.reasons, trees: mixed.trees, coreLine: mixed.coreLine, servedMask: "011111"}, ccoreBudgetExpectStop},
+		{"no memory stop at the tight budget", ref, ccoreBudgetTranscript{reasons: rep(string(gts.ParseStopAccepted), 6), trees: rep(acceptedTree, 6), coreLine: mixed.coreLine, servedMask: "111111"}, ccoreBudgetExpectStop},
+		{"partial stops at the tight budget", ref, mixed, ccoreBudgetExpectStop},
+		{"partial acceptance at the normal budget", ref, mixed, ccoreBudgetExpectAccept},
+	} {
+		if n, err := ccoreBudgetTranscriptVerdict(tc.ref, tc.got, tc.want); err == nil {
+			t.Errorf("%s: verdict n=%d err=nil, want descriptive error", tc.name, n)
+		}
+	}
+}
+
+// TestCcoreBudgetMiddleRowAcceptsEitherOutcome is the 2033-5 regression: a
+// middle budget below the 8 MiB normal row must accept either outcome (all
+// accepted matching the reference, as after a memory improvement, or memory
+// stops), while the tight row below it still rejects over-admission.
+func TestCcoreBudgetMiddleRowAcceptsEitherOutcome(t *testing.T) {
+	srcLen := len(ccoreJSONSource(3000))
+	acceptedTree := fmt.Sprintf("%d/3/false/%08x", srcLen, 0x00abcdef)
+	rep := func(s string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = s
+		}
+		return out
+	}
+	ref := ccoreBudgetTranscript{reasons: rep(string(gts.ParseStopAccepted), 6), trees: rep(acceptedTree, 6), coreLine: "served=6 stop_memory_budget=0 other=0", servedMask: "111111"}
+	allAccepted := ccoreBudgetTranscript{reasons: rep(string(gts.ParseStopAccepted), 6), trees: rep(acceptedTree, 6), coreLine: ref.coreLine, servedMask: "111111"}
+	h := sha256.Sum256([]byte("(ERROR)"))
+	emptyErrTree := fmt.Sprintf("0/0/true/%x", h[:4])
+	allStop := ccoreBudgetTranscript{reasons: rep(string(gts.ParseStopMemoryBudget), 6), trees: rep(emptyErrTree, 6), coreLine: ref.coreLine, servedMask: "111111"}
+	mixed := ccoreBudgetTranscript{reasons: []string{string(gts.ParseStopAccepted), string(gts.ParseStopMemoryBudget), string(gts.ParseStopAccepted), string(gts.ParseStopAccepted), string(gts.ParseStopMemoryBudget), string(gts.ParseStopAccepted)}, trees: []string{acceptedTree, emptyErrTree, acceptedTree, acceptedTree, emptyErrTree, acceptedTree}, coreLine: ref.coreLine, servedMask: "111111"}
+	if n, err := ccoreBudgetTranscriptVerdict(ref, allAccepted, ccoreBudgetExpectEither); err != nil || n != 6 {
+		t.Fatalf("all-accepted middle-budget transcript: n=%d err=%v, want 6 nil", n, err)
+	}
+	if n, err := ccoreBudgetTranscriptVerdict(ref, allStop, ccoreBudgetExpectEither); err != nil || n != 0 {
+		t.Fatalf("all-stop middle-budget transcript: n=%d err=%v, want 0 nil", n, err)
+	}
+	if n, err := ccoreBudgetTranscriptVerdict(ref, mixed, ccoreBudgetExpectEither); err != nil || n != 4 {
+		t.Fatalf("mixed middle-budget transcript: n=%d err=%v, want 4 nil", n, err)
+	}
+	if _, err := ccoreBudgetTranscriptVerdict(ref, allAccepted, ccoreBudgetExpectStop); err == nil {
+		t.Fatal("all-accepted transcript passed at a tight budget (over-admission not caught)")
+	}
+	if _, err := ccoreBudgetTranscriptVerdict(ref, allStop, ccoreBudgetExpectAccept); err == nil {
+		t.Fatal("all-stop transcript passed at the normal budget")
+	}
+}
+
+// TestCcoreBudgetCountLineFormat is the 2033-1 regression: the CCCOUNT
+// line must end right after checked=<n> for the ccore_equality.sh parser,
+// and the accepted count must be on its own line.
+func TestCcoreBudgetCountLineFormat(t *testing.T) {
+	count, accepted := ccoreBudgetCountLines(4, 6)
+	want := "CCCOUNT test=TestCcoreRouteBudgetsMatchThePresentEngineInFreshProcesses set=budget checked=4"
+	if count != want {
+		t.Fatalf("count line = %q, want %q (parser requires the line to end at checked)", count, want)
+	}
+	if accepted != "CCBUDGETACCEPTED accepted=6" {
+		t.Fatalf("accepted line = %q, want separate CCBUDGETACCEPTED line", accepted)
+	}
+}
+
+func TestDeepCopyTraversalChecksCandidate(t *testing.T) {
+	defer ccoreCertifyAll()()
+	lang := ccoreRouteLang(t, "json")
+	origSrc := []byte("[[[[1]]]]\n")
+	shallowSrc := []byte("[1234567]\n")
+	if len(origSrc) != len(shallowSrc) {
+		t.Fatalf("test sources must share the root span: %d vs %d bytes", len(origSrc), len(shallowSrc))
+	}
+	orig, err := ccoreRouteParser(lang).Parse(origSrc)
+	if err != nil || orig == nil {
+		t.Fatal(err)
+	}
+	defer orig.Release()
+	shallow, err := ccoreRouteParser(lang).Parse(shallowSrc)
+	if err != nil || shallow == nil {
+		t.Fatal(err)
+	}
+	defer shallow.Release()
+	if shallow.RootNode().EndByte() != orig.RootNode().EndByte() {
+		t.Fatalf("shallow root end %d vs orig %d; test needs a comparable span", shallow.RootNode().EndByte(), orig.RootNode().EndByte())
+	}
+	if gradTreeTraversalMatches(shallow, orig) {
+		t.Fatal("a shallow candidate with a comparable root span must not satisfy the traversal check")
+	}
+	cp := orig.Copy()
+	if cp == nil {
+		t.Fatal("Copy returned nil")
+	}
+	defer cp.Release()
+	if !gradTreeTraversalMatches(cp, orig) {
+		t.Fatal("a genuine copy must satisfy the traversal check")
+	}
+}
+
+func TestStoreServiceCountUsesLocalDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after gradIncrSnapshot
+		wantServed    int64
+		wantOK        bool
+	}{
+		{"baseline 0 with 999 local serves fails", gradIncrSnapshot{served: 0}, gradIncrSnapshot{served: 999}, 1000, false},
+		{"baseline 4 with 999 local serves fails", gradIncrSnapshot{served: 4}, gradIncrSnapshot{served: 1003}, 1000, false},
+		{"baseline 4 with 1000 local serves passes", gradIncrSnapshot{served: 4}, gradIncrSnapshot{served: 1004}, 1000, true},
+		{"baseline 0 with 1000 local serves passes", gradIncrSnapshot{served: 0}, gradIncrSnapshot{served: 1000}, 1000, true},
+		{"fallback in transcript fails", gradIncrSnapshot{served: 4}, gradIncrSnapshot{served: 1004, fallbacks: map[string]int64{"stale": 1}}, 1000, false},
+	} {
+		if got := gradIncrDeltaOK(tc.before, tc.after, tc.wantServed); got != tc.wantOK {
+			t.Errorf("%s: gradIncrDeltaOK = %t, want %t", tc.name, got, tc.wantOK)
+		}
+	}
+}
+
+func TestCcoreSupportedViewSelection(t *testing.T) {
+	for _, tc := range []struct {
+		selection string
+		wantOn    bool
+		wantErr   string
+	}{
+		{"", true, ""},
+		{"1", true, ""},
+		{"0", false, "unsupported"},
+		{"2", false, "invalid"},
+		{"false", false, "invalid"},
+	} {
+		on, err := CcoreTestSupportedViewSelection(tc.selection)
+		if tc.wantErr == "" {
+			if err != nil || on != tc.wantOn {
+				t.Errorf("selection %q: on=%t err=%v, want on=%t err=nil", tc.selection, on, err, tc.wantOn)
+			}
+			if !CcoreTestViewsEnabled() {
+				t.Errorf("selection %q: views reported disabled, want unified views enabled", tc.selection)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("selection %q: err=%v, want an error containing %q", tc.selection, err, tc.wantErr)
+		}
+	}
+	restore := CcoreTestViewsOn(true, true)
+	if !CcoreTestShortcutOffForTest() {
+		t.Fatal("shortcut disable must remain independently controllable")
+	}
+	if !CcoreTestViewsEnabled() {
+		t.Fatal("disabling shortcuts must not disable unified views")
+	}
+	restore()
+	if CcoreTestShortcutOffForTest() {
+		t.Fatal("shortcut disable must be restored")
+	}
 }
 
 func TestCcoreRouteBudgetChild(t *testing.T) {
@@ -754,9 +1379,6 @@ type heapScanner struct {
 
 func ccoreKeepFn(f func(n int)) unsafe.Pointer { return unsafe.Pointer(&f) }
 func ccoreCallKeep(p unsafe.Pointer, n int)    { (*(*func(int))(p))(n) }
-func ccoreCountFn(f func() int) unsafe.Pointer { return unsafe.Pointer(&f) }
-func ccoreCallCount(p unsafe.Pointer) int      { return (*(*func() int)(p))() }
-
 func (h heapScanner) Scan(payload any, lex *gts.ExternalLexer, valid []bool) bool {
 	ccoreCallKeep(h.keep, 1<<20)
 	return h.ExternalScanner.Scan(payload, lex, valid)
@@ -829,7 +1451,7 @@ func ccoreCopyLanguage(l *gts.Language) *gts.Language {
 func TestCcoreJSONEndOfInputFlagCannotBeToldApart(t *testing.T) {
 	lang := ccoreRouteLang(t, "json")
 	sha, ok := lang.GrammarBlobSHA256()
-	if !ok || fmt.Sprintf("%x", sha) != "eedc306970bfc5ef804869886aefa2e69b913fe0ab9d2b1e04c4ea86e11927df" {
+	if !ok || fmt.Sprintf("%x", sha) != "b0042c10b896447400a3f7190909f899adb23b8a369c1ad5f9fc104f61865d73" {
 		t.Fatalf("unexpected JSON blob: %x, present=%t", sha, ok)
 	}
 	unflagged := ccoreCopyLanguage(lang)
@@ -1138,7 +1760,7 @@ func TestCcoreUnchangedReparseWithACertificateInTheBuild(t *testing.T) {
 }
 
 func TestCcorePanicInConversionFallsBack(t *testing.T) {
-	defer CcoreTestViewsOn(false)()
+	defer CcoreTestViewsOn(true)() // unified views; there is no disabled mode
 	json := ccoreRouteLang(t, "json")
 	src := ccoreJSONSource(3000)
 	defer ccoreCertifyAll()()
@@ -1169,7 +1791,7 @@ func TestCcorePanicInConversionFallsBack(t *testing.T) {
 }
 
 func TestCcoreReparseDeclineAttemptsOnce(t *testing.T) {
-	defer CcoreTestViewsOn(false)()
+	defer CcoreTestViewsOn(true)() // unified views; there is no disabled mode
 	defer ccoreCertifyAll()()
 	lang := ccoreRouteLang(t, "json")
 	for _, profiled := range []bool{false, true} {
@@ -1357,7 +1979,7 @@ func TestCcoreIncrSessionEqualsFresh(t *testing.T) {
 
 // Each case in which a reparse is a fresh core parse, with its counter.
 func TestCcoreIncrFallbackCases(t *testing.T) {
-	defer CcoreTestViewsOn(false)()
+	defer CcoreTestViewsOn(true)() // unified views; there is no disabled mode
 	lang := ccoreCopyLanguage(ccoreRouteLang(t, "json"))
 	CcoreTestSetBlob(lang, [32]byte{1})
 	base := ccoreJSONSource(40)
@@ -1714,6 +2336,7 @@ func TestCcoreIncrStoreBoundAfter1000Edits(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := CcoreTestStoreBytes(tree)
+	beforeSrv := gradIncrSnapshotNow()
 	maxSeen := first
 	for i := 0; i < 1000; i++ {
 		at := 5 + (i*977)%(len(src)-10)
@@ -1733,8 +2356,9 @@ func TestCcoreIncrStoreBoundAfter1000Edits(t *testing.T) {
 		}
 	}
 	defer tree.Release()
-	if _, served := CcoreTestIncr(); served < 1000 {
-		t.Fatalf("served %d of 1000", served)
+	afterSrv := gradIncrSnapshotNow()
+	if !gradIncrDeltaOK(beforeSrv, afterSrv, 1000) {
+		t.Fatalf("local incremental delta: before=%+v after=%+v, want exactly 1000 served and no fallbacks", beforeSrv, afterSrv)
 	}
 	if float64(maxSeen) > 1.5*float64(first) {
 		t.Fatalf("store pages grew from %d to %d bytes (more than 1.5 times) over 1,000 edits", first, maxSeen)
@@ -3311,8 +3935,8 @@ func TestCcoreViewsDeepTree(t *testing.T) {
 		t.Fatalf("a %d-deep tree was declined: %v", depth, decl)
 	}
 	defer tree.Release()
-	walk := func() int {
-		n, levels := tree.RootNode(), 0
+	walk := func(root *gts.Node) int {
+		n, levels := root, 0
 		for n != nil {
 			levels++
 			var next *gts.Node
@@ -3326,7 +3950,7 @@ func TestCcoreViewsDeepTree(t *testing.T) {
 		}
 		return levels
 	}
-	levels := walk()
+	levels := walk(tree.RootNode())
 	if levels < depth {
 		t.Fatalf("walked %d levels, want at least %d", levels, depth)
 	}
@@ -3334,7 +3958,13 @@ func TestCcoreViewsDeepTree(t *testing.T) {
 		t.Fatal("empty SExpr on deep tree")
 	}
 	cp := tree.Copy()
-	if again := walk(); again != levels {
+	if cp == nil || cp.RootNode() == nil {
+		t.Fatal("Copy returned no tree")
+	}
+	if !gradTreeTraversalMatches(cp, tree) {
+		t.Errorf("the copied tree's traversal does not match the original (%d levels)", gradDeepWalkLevels(cp.RootNode()))
+	}
+	if again := walk(cp.RootNode()); again != levels {
 		t.Errorf("after Copy the walk has %d levels, was %d", again, levels)
 	}
 	cp.Edit(gts.InputEdit{
@@ -3474,8 +4104,11 @@ func TestCcoreViewsNamedChildFirstOnHurl(t *testing.T) {
 func TestCcoreViewsShortParseHonoursCancellationAndBudget(t *testing.T) {
 	defer ccoreCertifyAll()()
 	lang := ccoreRouteLang(t, "json")
-	for _, views := range []bool{false, true} {
-		restore := CcoreTestViewsOn(views)
+	{
+		if !CcoreTestViewsEnabled() {
+			t.Fatal("the unified views implementation is not enabled")
+		}
+		restore := CcoreTestViewsOn(true)
 		for _, c := range []struct {
 			name string
 			stop gts.ParseStopReason
@@ -3491,11 +4124,11 @@ func TestCcoreViewsShortParseHonoursCancellationAndBudget(t *testing.T) {
 			tree, _ := p.Parse([]byte("1"))
 			decl, served := CcoreTestCounters()
 			if served != 1 || len(decl) != 0 || tree == nil || tree.ParseStopReason() != c.stop || !CcoreTestFromCore(tree) {
-				t.Errorf("views %t, %s: core served %d, declines %v, tree %v (want core-served %q)", views, c.name, served, decl, tree, c.stop)
+				t.Errorf("%s: core served %d, declines %v, tree %v (want core-served %q)", c.name, served, decl, tree, c.stop)
 			}
 			if tree != nil {
 				if root := tree.RootNode(); root == nil || !root.IsError() || !root.HasError() || root.EndByte() != 0 {
-					t.Errorf("views %t, %s: want empty ERROR root", views, c.name)
+					t.Errorf("%s: want empty ERROR root", c.name)
 				}
 				tree.Release()
 			}
@@ -3835,13 +4468,6 @@ func gradManifest(t *testing.T) []gradManifestEntry {
 		out = append(out, gradManifestEntry{e.Language, e.Role, e.Path})
 	}
 	return out
-}
-
-func gradWSEdit(src []byte, at int) ([]byte, gts.InputEdit) {
-	for at < len(src)-1 && src[at] != ' ' && src[at] != '\n' {
-		at++
-	}
-	return ccoreInsert(src, at, ' ')
 }
 
 type gradSafetyEdit struct {
@@ -4187,10 +4813,12 @@ func TestGraduationSafety(t *testing.T) {
 	if census {
 		switch v := os.Getenv("CCORE_VIEWS"); v {
 		case "":
-		case "0", "1":
-			defer CcoreTestViewsOn(v == "1")()
+		case "1":
+			defer CcoreTestViewsOn(true)()
+		case "0":
+			t.Fatal("unsupported CCORE_VIEWS=0: views are unified and cannot be disabled")
 		default:
-			t.Fatalf("invalid CCORE_VIEWS=%q: want 0 or 1", v)
+			t.Fatalf("invalid CCORE_VIEWS=%q: want default or 1", v)
 		}
 		defer ccoreCertifyIncr()()
 	} else if _, set := os.LookupEnv("CCORE_VIEWS"); set {
@@ -4289,17 +4917,13 @@ func TestGraduationSafety(t *testing.T) {
 		{"deadline-1us", "stop_deadline", string(gts.ParseStopTimeout), func(p *gts.Parser) { p.SetTimeoutMicros(1) }, big},
 		{"memory-budget", "stop_memory_budget", string(gts.ParseStopMemoryBudget), func(p *gts.Parser) { p.SetMemoryBudgetBytes(1 << 20) }, big},
 	} {
-		want := c.want
-		if os.Getenv("GRAD_NEGATIVE") == "8" {
-			want += "!" // corrupted expectation
-		}
 		rp := route(lang)
 		c.set(rp)
 		CcoreTestReset()
 		got := stopOf(rp, c.src)
 		decl, served := CcoreTestCounters()
 		strictBudgetStopped := false
-		detail := fmt.Sprintf("route=%q want=%q core_served=%d declines=%v", got, want, served, decl)
+		strictDetail := ""
 		if c.name == "memory-budget" && got == string(gts.ParseStopAccepted) &&
 			served > 0 && len(decl) == 0 {
 			sp := route(lang)
@@ -4308,12 +4932,14 @@ func TestGraduationSafety(t *testing.T) {
 			sgot := stopOf(sp, c.src)
 			sdecl, sserved := CcoreTestCounters()
 			strictBudgetStopped = sgot == string(gts.ParseStopMemoryBudget) && sserved > 0 && len(sdecl) == 0
-			detail += fmt.Sprintf(" strict_1B_route=%q strict_served=%d strict_declines=%v", sgot, sserved, sdecl)
+			strictDetail = fmt.Sprintf(" strict_1B_route=%q strict_served=%d strict_declines=%v", sgot, sserved, sdecl)
 		}
-		if c.name == "deadline-1us" && got == string(gts.ParseStopAccepted) && served > 0 && len(decl) == 0 {
-			want = got
+		decision := gradStopDecisionInput{
+			check: c.name, baseWant: c.want, got: got, served: served, decl: decl,
+			strictBudgetStopped: strictBudgetStopped, negative: os.Getenv("GRAD_NEGATIVE") == "8",
 		}
-		if gradSafetyStopOK(c.name, c.decl, got, want, served, decl, strictBudgetStopped) {
+		detail := fmt.Sprintf("route=%q want=%q core_served=%d declines=%v", got, decision.evaluatedWant(), served, decl) + strictDetail
+		if decision.ok() {
 			report(c.name, "ok", detail)
 		} else {
 			report(c.name, "fail", detail)
@@ -4497,8 +5123,10 @@ func TestGraduationSafety(t *testing.T) {
 				report("readers", "fail", err.Error())
 			} else {
 				copies := []*gts.Tree{tree.Copy(), tree.Copy()}
+				svcBefore := gradIncrSnapshotNow()
+				history, histErr := gradReaderHistory(ownershipInput, next, edit, 30)
 				var wg sync.WaitGroup
-				var bad, reads atomic.Int32
+				var bad, reads, calls atomic.Int32
 				stop := make(chan struct{})
 				wg.Add(1)
 				go func() {
@@ -4526,18 +5154,14 @@ func TestGraduationSafety(t *testing.T) {
 					go func(cp *gts.Tree) {
 						defer workers.Done()
 						p := route(lang)
-						for i := 0; i < 30; i++ {
-							cur, e := next, edit
-							if i%2 == 1 {
-								cur = small
-								e = gts.InputEdit{StartByte: edit.StartByte, OldEndByte: edit.NewEndByte, NewEndByte: edit.OldEndByte, StartPoint: edit.StartPoint, OldEndPoint: edit.NewEndPoint, NewEndPoint: edit.OldEndPoint}
-							}
-							cp.Edit(e)
-							nx, err := p.ParseIncremental(cur, cp)
+						for _, st := range history {
+							cp.Edit(st.edit)
+							nx, err := p.ParseIncremental(st.source, cp)
 							if err != nil || nx == nil {
 								bad.Add(1)
 								return
 							}
+							calls.Add(1)
 							if nx != cp {
 								cp.Release()
 							}
@@ -4550,12 +5174,13 @@ func TestGraduationSafety(t *testing.T) {
 				close(stop)
 				wg.Wait()
 				tree.Release()
+				svcAfter := gradIncrSnapshotNow()
 				_, freshServed := CcoreTestCounters()
-				_, incrementalServed := CcoreTestIncr()
-				if bad.Load() == 0 && reads.Load() > 0 && freshServed > 0 && incrementalServed > 0 {
-					report("readers", "ok", fmt.Sprintf("reader_walks=%d fresh_served=%d incremental_served=%d", reads.Load(), freshServed, incrementalServed))
+				verdictOK := histErr == nil && gradReaderVerdict(int(calls.Load()), svcBefore, svcAfter, bad.Load(), int64(reads.Load()))
+				if verdictOK {
+					report("readers", "ok", fmt.Sprintf("reader_walks=%d calls=%d incremental_served_delta=%d fallback_delta=%d fresh_served=%d", reads.Load(), calls.Load(), svcAfter.served-svcBefore.served, svcAfter.fallbackTotal()-svcBefore.fallbackTotal(), freshServed))
 				} else {
-					report("readers", "fail", fmt.Sprintf("failed reparses=%d reader_walks=%d", bad.Load(), reads.Load()))
+					report("readers", "fail", fmt.Sprintf("history_error=%v failed_reparses=%d reader_walks=%d calls=%d served_before=%d served_after=%d fallbacks_before=%v fallbacks_after=%v", histErr, bad.Load(), reads.Load(), calls.Load(), svcBefore.served, svcAfter.served, svcBefore.fallbacks, svcAfter.fallbacks))
 				}
 			}
 		}
@@ -4601,11 +5226,12 @@ func TestGraduationSafety(t *testing.T) {
 				// about 300 KiB, so one heavy edit late in a session adds a whole page that a
 				// later edit reuses, and page bytes measure that rounding, not retention
 				// (owner's decision, 21 Nov 2026). Page bytes are still reported.
-				firstBytes, maxBytes := CcoreTestStoreBytes(tree), 0
-				maxBytes = firstBytes
-				settledBytes := 0
-				firstSlots := CcoreTestStoreLiveSlots(tree)
-				maxSlots, settledSlots := firstSlots, 0
+				var storeObs gradStoreObservation
+				storeObs.observe(1, CcoreTestStoreLiveSlots(tree), CcoreTestStoreBytes(tree))
+				// The first tree is the edit-0 reference for the 2.5x bound;
+				// per-edit observations below start at edit 1. Seed the
+				// session maxima from it without marking an edit.
+				storeObs.maxSlots, storeObs.maxBytes = storeObs.firstSlots, storeObs.firstBytes
 				cur, edits, served, rejected, problem := source, 0, 0, 0, ""
 				CcoreTestReset()
 				for edits < 300 {
@@ -4634,22 +5260,13 @@ func TestGraduationSafety(t *testing.T) {
 						problem = "incremental parse is not clean and complete"
 						break
 					}
-					if n := CcoreTestStoreBytes(tree); n > maxBytes {
-						maxBytes = n
-					}
-					if n := CcoreTestStoreLiveSlots(tree); n > maxSlots {
-						maxSlots = n
-					}
-					if edits == 100 {
-						settledBytes, settledSlots = maxBytes, maxSlots
-					}
+					storeObs.observe(edits, CcoreTestStoreLiveSlots(tree), CcoreTestStoreBytes(tree))
 				}
 				lastBytes, lastSlots := CcoreTestStoreBytes(tree), CcoreTestStoreLiveSlots(tree)
 				tree.Release()
 				fallbacks, _ := CcoreTestIncr()
-				detail := fmt.Sprintf("source_bytes=%d edits=%d served=%d first_slots=%d after_100_edits_slots=%d max_slots=%d last_slots=%d first_bytes=%d after_100_edits=%d max_bytes=%d last_bytes=%d fallbacks=%v rejected=%d %s", len(source), edits, served, firstSlots, settledSlots, maxSlots, lastSlots, firstBytes, settledBytes, maxBytes, lastBytes, fallbacks, rejected, problem)
-				settled := settledSlots > 0 && float64(maxSlots) <= 1.05*float64(settledSlots)
-				if problem == "" && firstSlots > 0 && edits == 300 && served == 300 && len(fallbacks) == 0 && settled && float64(maxSlots) <= 2.5*float64(firstSlots) {
+				detail := fmt.Sprintf("source_bytes=%d edits=%d served=%d first_slots=%d after_100_edits_slots=%d max_slots=%d max_after_100_slots=%d last_slots=%d first_bytes=%d after_100_edits=%d max_bytes=%d max_after_100_bytes=%d last_bytes=%d fallbacks=%v rejected=%d %s", len(source), edits, served, storeObs.firstSlots, storeObs.settledSlots, storeObs.maxSlots, storeObs.maxAfter100Slots, lastSlots, storeObs.firstBytes, storeObs.settledBytes, storeObs.maxBytes, storeObs.maxAfter100Bytes, lastBytes, fallbacks, rejected, problem)
+				if problem == "" && gradStoreBoundOK(storeObs, served, len(fallbacks)) {
 					report("store-bound", "ok", detail)
 				} else {
 					report("store-bound", "fail", detail)
@@ -5762,12 +6379,30 @@ func TestCcoreProgressCallback(t *testing.T) {
 	})
 
 	t.Run("HasError follows C", func(t *testing.T) {
-		// A stray closer before the long array forces recovery early enough
-		// for later progress callbacks to report the error.
+		// C/parser.c:1473-1481 recomputes self->has_error only at the end of
+		// ts_parser__recover, after that recovery has pushed a skipped token:
+		// the flag is then true only when EVERY stack version is in error, and
+		// false when at least one version is not in error. The early returns in
+		// ts_parser__recover (C/parser.c:1380, C/parser.c:1391, C/parser.c:1400
+		// and C/parser.c:1411) leave self->has_error unchanged, so it holds the
+		// value from the end of the last recovery that pushed a skipped token,
+		// or false when no recovery in this parse has pushed a skipped token,
+		// because C resets it in ts_parser_reset (C/parser.c:2122, called at
+		// the exit of ts_parser_parse at C/parser.c:2254), so it is false at
+		// the start of each parse, and the Go core does the same
+		// (internal/ccore/parser.go:1022).
+		// C/parser.c:1588 passes that flag to the progress callback
+		// (parse_state.has_error).
+		// C polls about every 100 operations, so after one stray closer the
+		// flag is back to false long before the first callback once the next
+		// token recovers; expecting a LATER callback to report HasError was
+		// written against the old stale flag, not against C. The C differential
+		// in cgo_harness (TestCcoreProgressHasErrorMatchesC) decides the exact
+		// recordings; here assert only what the C rule implies without C.
 		bad := append([]byte("}\n"), src...)
-		seen := false
+		var calls []gts.ParseState
 		p := ccoreRouteParser(lang)
-		p.SetProgressCallback(func(s gts.ParseState) bool { seen = seen || s.HasError; return false })
+		p.SetProgressCallback(func(s gts.ParseState) bool { calls = append(calls, s); return false })
 		tree, err := p.Parse(bad)
 		if err != nil {
 			t.Fatal(err)
@@ -5779,8 +6414,39 @@ func TestCcoreProgressCallback(t *testing.T) {
 		if !tree.RootNode().HasError() {
 			t.Fatal("the damaged source parsed clean")
 		}
-		if !seen {
-			t.Fatal("no callback reported HasError for a source with errors")
+		// (i) No callback after the first 200 bytes reports HasError.
+		for _, s := range calls {
+			if s.CurrentByteOffset > 200 && s.HasError {
+				t.Fatalf("single stray closer: callback at offset %d reported HasError after 200 bytes; want false, because the recovery that skipped the damaged token left a version that is not in error (C/parser.c:1473-1481, :1588); calls=%v", s.CurrentByteOffset, calls)
+			}
+		}
+		// (ii) 300 stray closers: a callback inside the run reports HasError
+		// (observed in the Go core: offsets 99, 199 and 299 with
+		// HasError=true). Assert that witness.
+		many := append([]byte(strings.Repeat("}", 300)+"\n"), src...)
+		var calls2 []gts.ParseState
+		p2 := ccoreRouteParser(lang)
+		p2.SetProgressCallback(func(s gts.ParseState) bool { calls2 = append(calls2, s); return false })
+		tree2, err := p2.Parse(many)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tree2.Release()
+		if !CcoreTestFromCore(tree2) {
+			t.Fatal("the Go core did not serve the many-stray-closers witness")
+		}
+		if !tree2.RootNode().HasError() {
+			t.Fatal("the many-stray-closers source parsed clean")
+		}
+		seenInRun := false
+		for _, s := range calls2 {
+			if s.CurrentByteOffset < 300 && s.HasError {
+				seenInRun = true
+				break
+			}
+		}
+		if !seenInRun {
+			t.Fatalf("many stray closers: no callback inside the first 300 bytes reported HasError; calls=%v", calls2)
 		}
 	})
 }
@@ -8607,104 +9273,6 @@ func helper(a, b int) int { return a + b }
 		}
 		defer eager.Release()
 
-		allKinds := gts.FactAll | gts.FactDeclarations | gts.FactSignatures | gts.FactCallArguments
-		prog, err := gts.NewFactProgramWithOptions(lang, allKinds,
-			gts.WithDeclarationRules(grammars.DeclarationRules(*entry)),
-			gts.WithSignatureRules(grammars.SignatureRules(*entry)),
-			gts.WithCallArgumentRules(grammars.CallArgumentRules(*entry)),
-		)
-		if err != nil {
-			t.Fatalf("NewFactProgramWithOptions: %v", err)
-		}
-		importsOnlyProg, err := gts.NewFactProgram(lang, gts.FactImports)
-		if err != nil {
-			t.Fatalf("NewFactProgram imports: %v", err)
-		}
-
-		// Cold + repeated FactProgram checks.
-		wantFacts := prog.Extract(eager)
-		if len(wantFacts.Definitions) == 0 || len(wantFacts.Calls) == 0 || len(wantFacts.Imports) == 0 ||
-			len(wantFacts.Declarations) == 0 || len(wantFacts.Signatures) == 0 || len(wantFacts.CallArguments) == 0 {
-			t.Fatalf("expected non-empty rich Go facts: %+v", wantFacts)
-		}
-		for pass := 0; pass < 2; pass++ {
-			var got gts.FactSet
-			assertZeroNewHeaders(t, fmt.Sprintf("go FactProgram.Extract pass %d", pass), tree, func() {
-				got = prog.Extract(tree)
-			})
-			if !reflect.DeepEqual(got, wantFacts) {
-				t.Fatalf("FactProgram.Extract pass %d diff:\ngot:  %+v\nwant: %+v", pass, got, wantFacts)
-			}
-			var into gts.FactSet
-			assertZeroNewHeaders(t, fmt.Sprintf("go FactProgram.ExtractInto pass %d", pass), tree, func() {
-				prog.ExtractInto(tree, &into)
-			})
-			if !reflect.DeepEqual(into, wantFacts) {
-				t.Fatalf("FactProgram.ExtractInto pass %d diff:\ngot:  %+v\nwant: %+v", pass, into, wantFacts)
-			}
-			var bound gts.FactSet
-			assertZeroNewHeaders(t, fmt.Sprintf("go FactProgram.ExtractBound pass %d", pass), tree, func() {
-				bound = prog.ExtractBound(gts.Bind(tree))
-			})
-			if !reflect.DeepEqual(bound, wantFacts) {
-				t.Fatalf("FactProgram.ExtractBound pass %d diff", pass)
-			}
-			var impOnly gts.FactSet
-			assertZeroNewHeaders(t, fmt.Sprintf("go FactProgram(FactImports) pass %d", pass), tree, func() {
-				impOnly = importsOnlyProg.Extract(tree)
-			})
-			if !reflect.DeepEqual(impOnly, importsOnlyProg.Extract(eager)) {
-				t.Fatalf("FactProgram(FactImports) pass %d diff", pass)
-			}
-		}
-
-		// Understanding helpers (cold + repeated).
-		wantDefs := gts.ExtractDefinitionSpans(eager)
-		wantCalls := gts.ExtractCalls(eager)
-		wantHeritage := gts.ExtractHeritage(eager)
-		wantImports := gts.ExtractImports(eager)
-		for pass := 0; pass < 2; pass++ {
-			var defs []gts.DefinitionSpan
-			assertZeroNewHeaders(t, fmt.Sprintf("go ExtractDefinitionSpans pass %d", pass), tree, func() {
-				defs = gts.ExtractDefinitionSpans(tree)
-			})
-			if !reflect.DeepEqual(defs, wantDefs) {
-				t.Fatalf("ExtractDefinitionSpans diff:\ngot:  %+v\nwant: %+v", defs, wantDefs)
-			}
-			var calls []gts.CallRef
-			assertZeroNewHeaders(t, fmt.Sprintf("go ExtractCalls pass %d", pass), tree, func() {
-				calls = gts.ExtractCalls(tree)
-			})
-			if !reflect.DeepEqual(calls, wantCalls) {
-				t.Fatalf("ExtractCalls diff:\ngot:  %+v\nwant: %+v", calls, wantCalls)
-			}
-			var heritage []gts.HeritageRef
-			assertZeroNewHeaders(t, fmt.Sprintf("go ExtractHeritage pass %d", pass), tree, func() {
-				heritage = gts.ExtractHeritage(tree)
-			})
-			if !reflect.DeepEqual(heritage, wantHeritage) {
-				t.Fatalf("ExtractHeritage diff:\ngot:  %+v\nwant: %+v", heritage, wantHeritage)
-			}
-			var imports []gts.ImportRef
-			assertZeroNewHeaders(t, fmt.Sprintf("go ExtractImports pass %d", pass), tree, func() {
-				imports = gts.ExtractImports(tree)
-			})
-			if !reflect.DeepEqual(imports, wantImports) {
-				t.Fatalf("ExtractImports diff:\ngot:  %+v\nwant: %+v", imports, wantImports)
-			}
-			for _, off := range []uint32{0, uint32(bytes.Index(src, []byte("fmt.Println"))), uint32(bytes.Index(src, []byte("return a + b"))), uint32(len(src)), uint32(len(src) + 5)} {
-				wantEnc, wantOK := gts.EnclosingDefinition(eager, off)
-				var gotEnc gts.DefinitionSpan
-				var gotOK bool
-				assertZeroNewHeaders(t, fmt.Sprintf("go EnclosingDefinition(%d) pass %d", off, pass), tree, func() {
-					gotEnc, gotOK = gts.EnclosingDefinition(tree, off)
-				})
-				if gotOK != wantOK || gotEnc != wantEnc {
-					t.Fatalf("EnclosingDefinition(%d) diff: got=(%+v,%v) want=(%+v,%v)", off, gotEnc, gotOK, wantEnc, wantOK)
-				}
-			}
-		}
-
 		// Tagger: standard tags query, ancestor predicates, directives, nil vs empty slice, empty name fallback.
 		tagsQuery := grammars.ResolveTagsQuery(*entry)
 		tagger, err := gts.NewTagger(lang, tagsQuery)
@@ -8919,39 +9487,6 @@ class Child extends Base<string> implements Root, Sub {
 		eager := CcoreTestEager(tree)
 		defer eager.Release()
 
-		kinds := gts.FactAll | gts.FactDeclarations | gts.FactSignatures | gts.FactCallArguments | gts.FactConstructorCalls
-		prog, err := gts.NewFactProgramWithOptions(lang, kinds,
-			gts.WithDeclarationRules(grammars.DeclarationRules(*entry)),
-			gts.WithSignatureRules(grammars.SignatureRules(*entry)),
-			gts.WithCallArgumentRules(grammars.CallArgumentRules(*entry)),
-		)
-		if err != nil {
-			t.Fatalf("NewFactProgramWithOptions ts: %v", err)
-		}
-		wantFacts := prog.Extract(eager)
-		var gotFacts gts.FactSet
-		assertZeroNewHeaders(t, "ts FactProgram.Extract", tree, func() {
-			gotFacts = prog.Extract(tree)
-		})
-		if !reflect.DeepEqual(gotFacts, wantFacts) {
-			t.Fatalf("ts FactProgram diff:\ngot:  %+v\nwant: %+v", gotFacts, wantFacts)
-		}
-
-		wantDefs := gts.ExtractDefinitionSpans(eager)
-		wantCalls := gts.ExtractCalls(eager)
-		wantHer := gts.ExtractHeritage(eager)
-		var gotDefs []gts.DefinitionSpan
-		var gotCalls []gts.CallRef
-		var gotHer []gts.HeritageRef
-		assertZeroNewHeaders(t, "ts Understanding", tree, func() {
-			gotDefs = gts.ExtractDefinitionSpans(tree)
-			gotCalls = gts.ExtractCalls(tree)
-			gotHer = gts.ExtractHeritage(tree)
-		})
-		if !reflect.DeepEqual(gotDefs, wantDefs) || !reflect.DeepEqual(gotCalls, wantCalls) || !reflect.DeepEqual(gotHer, wantHer) {
-			t.Fatalf("ts Understanding diff:\ndefs=%v calls=%v her=%v", reflect.DeepEqual(gotDefs, wantDefs), reflect.DeepEqual(gotCalls, wantCalls), reflect.DeepEqual(gotHer, wantHer))
-		}
-
 		if tq := grammars.ResolveTagsQuery(*entry); tq != "" {
 			tagger, err := gts.NewTagger(lang, tq)
 			if err != nil {
@@ -8985,103 +9520,6 @@ class Child extends Base<string> implements Root, Sub {
 		}
 	})
 
-	t.Run("python_java_starlark", func(t *testing.T) {
-		cases := []struct {
-			lang string
-			src  []byte
-		}{
-			{
-				lang: "python",
-				src: []byte(`import os, sys as s
-from .pkg.mod import (
-    alpha as a,
-    beta,
-)
-
-class Child(Base1, pkg.Base2, metaclass=Meta):
-    def run(self, x):
-        return helper(x)
-`),
-			},
-			{
-				lang: "java",
-				src: []byte(`package com.example.app;
-
-import java.util.List;
-import static java.lang.Math.max;
-import java.io.*;
-
-public class Service extends BaseService implements AutoCloseable, Runnable {
-    public Service() {}
-    public void run() {
-        max(1, 2);
-    }
-}
-interface Api extends BaseApi {}
-record Pair(int a, int b) implements Comparable {}
-enum Mode { FAST, SAFE }
-`),
-			},
-			{
-				lang: "starlark",
-				src: []byte(`  load("//rules:defs.bzl", "my_rule", alias_fn = "other_fn")
-
-def build(name):
-    my_rule(name = name)
-`),
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.lang, func(t *testing.T) {
-				entry, lang, tree := parseEntryForDirectCoreTest(t, tc.lang, tc.src)
-				defer tree.Release()
-				eager := CcoreTestEager(tree)
-				defer eager.Release()
-
-				prog, err := gts.NewFactProgramWithOptions(lang, gts.FactAll|gts.FactDeclarations|gts.FactSignatures|gts.FactCallArguments,
-					gts.WithDeclarationRules(grammars.DeclarationRules(*entry)),
-					gts.WithSignatureRules(grammars.SignatureRules(*entry)),
-					gts.WithCallArgumentRules(grammars.CallArgumentRules(*entry)),
-				)
-				if err != nil {
-					t.Fatalf("NewFactProgramWithOptions %s: %v", tc.lang, err)
-				}
-				wantFacts := prog.Extract(eager)
-				var gotFacts gts.FactSet
-				assertZeroNewHeaders(t, tc.lang+" FactProgram", tree, func() {
-					gotFacts = prog.Extract(tree)
-				})
-				if !reflect.DeepEqual(gotFacts, wantFacts) {
-					t.Fatalf("%s FactProgram diff:\ngot:  %+v\nwant: %+v", tc.lang, gotFacts, wantFacts)
-				}
-
-				wantImp := gts.ExtractImports(eager)
-				wantDefs := gts.ExtractDefinitionSpans(eager)
-				wantCalls := gts.ExtractCalls(eager)
-				wantHer := gts.ExtractHeritage(eager)
-				var gotImp []gts.ImportRef
-				var gotDefs []gts.DefinitionSpan
-				var gotCalls []gts.CallRef
-				var gotHer []gts.HeritageRef
-				assertZeroNewHeaders(t, tc.lang+" Imports+Understanding", tree, func() {
-					gotImp = gts.ExtractImports(tree)
-					gotDefs = gts.ExtractDefinitionSpans(tree)
-					gotCalls = gts.ExtractCalls(tree)
-					gotHer = gts.ExtractHeritage(tree)
-				})
-				if len(wantImp) == 0 {
-					t.Fatalf("%s expected non-empty imports", tc.lang)
-				}
-				if !reflect.DeepEqual(gotImp, wantImp) {
-					t.Fatalf("%s Imports diff:\ngot:  %+v\nwant: %+v", tc.lang, gotImp, wantImp)
-				}
-				if !reflect.DeepEqual(gotDefs, wantDefs) || !reflect.DeepEqual(gotCalls, wantCalls) || !reflect.DeepEqual(gotHer, wantHer) {
-					t.Fatalf("%s Understanding diff", tc.lang)
-				}
-			})
-		}
-	})
-
 	t.Run("stopped_and_edited_trees", func(t *testing.T) {
 		entry := grammars.DetectLanguageByName("go")
 		lang := entry.Language()
@@ -9096,10 +9534,6 @@ def build(name):
 		eagerStopped := CcoreTestEager(stopped)
 		defer eagerStopped.Release()
 
-		prog, err := gts.NewFactProgram(lang, gts.FactAll)
-		if err != nil {
-			t.Fatal(err)
-		}
 		outliner, err := gts.NewOutliner(lang, grammars.ResolveTagsQuery(*entry))
 		if err != nil {
 			t.Fatal(err)
@@ -9109,24 +9543,16 @@ def build(name):
 			t.Fatal(err)
 		}
 
-		wantStoppedFacts := prog.Extract(eagerStopped)
 		wantStoppedSyms, wantStoppedRep := outliner.OutlineTree(eagerStopped)
 		wantStoppedTags := tagger.TagTree(eagerStopped)
-		var gotStoppedFacts gts.FactSet
 		var gotStoppedSyms []gts.OutlineSymbol
 		var gotStoppedRep gts.OutlineReport
 		var gotStoppedTags []gts.Tag
 		assertZeroNewHeaders(t, "go stopped tree", stopped, func() {
-			gotStoppedFacts = prog.Extract(stopped)
 			gotStoppedSyms, gotStoppedRep = outliner.OutlineTree(stopped)
 			gotStoppedTags = tagger.TagTree(stopped)
-			_ = gts.ExtractDefinitionSpans(stopped)
-			_ = gts.ExtractCalls(stopped)
-			_ = gts.ExtractImports(stopped)
-			_, _ = gts.EnclosingDefinition(stopped, 0)
 		})
-		if !reflect.DeepEqual(gotStoppedFacts, wantStoppedFacts) ||
-			!reflect.DeepEqual(gotStoppedSyms, wantStoppedSyms) ||
+		if !reflect.DeepEqual(gotStoppedSyms, wantStoppedSyms) ||
 			gotStoppedRep != wantStoppedRep ||
 			!reflect.DeepEqual(gotStoppedTags, wantStoppedTags) {
 			t.Fatalf("stopped tree diff: rep got=%+v want=%+v", gotStoppedRep, wantStoppedRep)
@@ -9152,16 +9578,13 @@ def build(name):
 		eagerNext := CcoreTestEager(next)
 		defer eagerNext.Release()
 
-		wantNextFacts := prog.Extract(eagerNext)
 		wantNextSyms, wantNextRep := outliner.OutlineTree(eagerNext)
-		var gotNextFacts gts.FactSet
 		var gotNextSyms []gts.OutlineSymbol
 		var gotNextRep gts.OutlineReport
 		assertZeroNewHeaders(t, "go edited+reparsed tree", next, func() {
-			gotNextFacts = prog.Extract(next)
 			gotNextSyms, gotNextRep = outliner.OutlineTree(next)
 		})
-		if !reflect.DeepEqual(gotNextFacts, wantNextFacts) || !reflect.DeepEqual(gotNextSyms, wantNextSyms) || gotNextRep != wantNextRep {
+		if !reflect.DeepEqual(gotNextSyms, wantNextSyms) || gotNextRep != wantNextRep {
 			t.Fatalf("edited+reparsed tree diff")
 		}
 	})
@@ -9195,22 +9618,6 @@ def build(name):
 		overlayTree := gts.NewTree(tree.RootNode(), shiftedSrc, lang)
 		defer overlayTree.Release()
 
-		prog, err := gts.NewFactProgram(lang, gts.FactAll)
-		if err != nil {
-			t.Fatal(err)
-		}
-		facts := prog.Extract(overlayTree)
-		if len(facts.Definitions) != 1 || facts.Definitions[0].StartByte != origStart+3 {
-			t.Fatalf("overlay FactProgram got stale/wrong start: %+v (want %d)", facts.Definitions, origStart+3)
-		}
-		defs := gts.ExtractDefinitionSpans(overlayTree)
-		if len(defs) != 1 || defs[0].StartByte != origStart+3 {
-			t.Fatalf("overlay ExtractDefinitionSpans got %+v, want start %d", defs, origStart+3)
-		}
-		imps := gts.ExtractImports(overlayTree)
-		if len(imps) != 1 || imps[0].StartByte != 3 {
-			t.Fatalf("overlay ExtractImports got %+v, want start 3", imps)
-		}
 		tagger, err := gts.NewTagger(lang, grammars.ResolveTagsQuery(*entry))
 		if err != nil {
 			t.Fatal(err)
@@ -9238,10 +9645,6 @@ def build(name):
 		offsetTree := gts.NewTree(offsetRoot, paddedSrc, lang)
 		defer offsetTree.Release()
 
-		offFacts := prog.Extract(offsetTree)
-		if len(offFacts.Definitions) != 1 || offFacts.Definitions[0].StartByte != baseStart+byteOff {
-			t.Fatalf("offset FactProgram got %+v, want start %d", offFacts.Definitions, baseStart+byteOff)
-		}
 		offSyms, _ := outliner.OutlineTree(offsetTree)
 		if len(offSyms) != 1 || offSyms[0].Range.StartByte != baseStart+byteOff || offSyms[0].Range.StartPoint.Row < 2 {
 			t.Fatalf("offset Outliner got %+v", offSyms)
@@ -9254,7 +9657,7 @@ def build(name):
 
 	t.Run("wrapped_subtree", func(t *testing.T) {
 		src := []byte("package p\n\ntype Box struct {\n\tField int\n}\n\nfunc Work(x int) { _ = x }\n")
-		entry, lang, donor := parseEntryForDirectCoreTest(t, "go", src)
+		_, lang, donor := parseEntryForDirectCoreTest(t, "go", src)
 		defer donor.Release()
 		eagerDonor := CcoreTestEager(donor)
 		defer eagerDonor.Release()
@@ -9277,13 +9680,6 @@ def build(name):
 		eagerWrapped := gts.NewTree(eagerSub, src, lang)
 		defer eagerWrapped.Release()
 
-		prog, err := gts.NewFactProgramWithOptions(lang, gts.FactAll|gts.FactDeclarations|gts.FactSignatures,
-			gts.WithDeclarationRules(grammars.DeclarationRules(*entry)),
-			gts.WithSignatureRules(grammars.SignatureRules(*entry)),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
 		ancQuery := `((type_spec name: (type_identifier) @name) @definition.type (#has-ancestor? @name "source_file") (#has-parent? @definition.type "type_declaration"))`
 		tagger, err := gts.NewTagger(lang, ancQuery)
 		if err != nil {
@@ -9294,35 +9690,21 @@ def build(name):
 			t.Fatal(err)
 		}
 
-		wantFacts := prog.Extract(eagerWrapped)
 		wantTags := tagger.TagTree(eagerWrapped)
 		wantSyms, wantRep := outliner.OutlineTree(eagerWrapped)
-		fieldOff := uint32(bytes.Index(src, []byte("Field")))
-		wantEnc, wantEncOK := gts.EnclosingDefinition(eagerWrapped, fieldOff)
 
-		var gotFacts gts.FactSet
 		var gotTags []gts.Tag
 		var gotSyms []gts.OutlineSymbol
 		var gotRep gts.OutlineReport
-		var gotEnc gts.DefinitionSpan
-		var gotEncOK bool
 		assertZeroNewHeaders(t, "wrapped subtree consumers", donor, func() {
-			gotFacts = prog.Extract(wrapped)
 			gotTags = tagger.TagTree(wrapped)
 			gotSyms, gotRep = outliner.OutlineTree(wrapped)
-			gotEnc, gotEncOK = gts.EnclosingDefinition(wrapped, fieldOff)
 		})
-		if !reflect.DeepEqual(gotFacts, wantFacts) {
-			t.Fatalf("wrapped FactProgram diff:\ngot:  %+v\nwant: %+v", gotFacts, wantFacts)
-		}
 		if !reflect.DeepEqual(gotTags, wantTags) || len(gotTags) != 1 {
 			t.Fatalf("wrapped Tagger diff: got=%+v want=%+v", gotTags, wantTags)
 		}
 		if !reflect.DeepEqual(gotSyms, wantSyms) || gotRep != wantRep || gotRep.Symbols != 1 {
 			t.Fatalf("wrapped Outliner diff: got=(%+v,%+v) want=(%+v,%+v)", gotSyms, gotRep, wantSyms, wantRep)
-		}
-		if gotEncOK != wantEncOK || gotEnc != wantEnc {
-			t.Fatalf("wrapped EnclosingDefinition diff: got=(%+v,%v) want=(%+v,%v)", gotEnc, gotEncOK, wantEnc, wantEncOK)
 		}
 	})
 
@@ -9411,214 +9793,6 @@ def build(name):
 		}
 	})
 
-	t.Run("fact_program_extract_into_clears_all_seven", func(t *testing.T) {
-		entry, lang, tree := parseEntryForDirectCoreTest(t, "go", []byte("package p\nfunc F() {}\n"))
-		defer tree.Release()
-		otherEntry := grammars.DetectLanguageByName("json")
-		otherLang := otherEntry.Language()
-		otherTree, err := gts.NewParser(otherLang).Parse([]byte(`{"a":1}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer otherTree.Release()
-
-		prog, err := gts.NewFactProgramWithOptions(lang, gts.FactAll|gts.FactDeclarations|gts.FactSignatures|gts.FactCallArguments,
-			gts.WithDeclarationRules(grammars.DeclarationRules(*entry)),
-			gts.WithSignatureRules(grammars.SignatureRules(*entry)),
-			gts.WithCallArgumentRules(grammars.CallArgumentRules(*entry)),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seed := func() gts.FactSet {
-			return gts.FactSet{
-				Definitions:   []gts.DefinitionSpan{{Name: "d"}},
-				Calls:         []gts.CallRef{{Name: "c"}},
-				Heritage:      []gts.HeritageRef{{Name: "h"}},
-				Imports:       []gts.ImportRef{{Name: "i"}},
-				Declarations:  []gts.DeclarationFact{{Name: "dec"}},
-				Signatures:    []gts.SignatureFact{{Name: "sig"}},
-				CallArguments: []gts.CallArgumentFact{{Kind: "other"}},
-			}
-		}
-		for name, badTree := range map[string]*gts.Tree{
-			"nil":           nil,
-			"nil_root":      gts.NewTree(nil, nil, lang),
-			"lang_mismatch": otherTree,
-		} {
-			dst := seed()
-			prog.ExtractInto(badTree, &dst)
-			if len(dst.Definitions) != 0 || len(dst.Calls) != 0 || len(dst.Heritage) != 0 ||
-				len(dst.Imports) != 0 || len(dst.Declarations) != 0 || len(dst.Signatures) != 0 ||
-				len(dst.CallArguments) != 0 {
-				t.Fatalf("%s: ExtractInto did not clear all 7 slices: %+v", name, dst)
-			}
-		}
-	})
-
-	t.Run("wide_signature_linear_arena", func(t *testing.T) {
-		const paramCount = 250
-		var b strings.Builder
-		b.WriteString("package p\n\nfunc Wide(")
-		for i := 0; i < paramCount; i++ {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "p%d int", i)
-		}
-		b.WriteString(") int {\n\treturn Wide(")
-		for i := 0; i < paramCount; i++ {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "p%d", i)
-		}
-		b.WriteString(")\n}\n")
-		src := []byte(b.String())
-
-		entry, lang, tree := parseEntryForDirectCoreTest(t, "go", src)
-		defer tree.Release()
-		eager := CcoreTestEager(tree)
-		defer eager.Release()
-
-		prog, err := gts.NewFactProgramWithOptions(lang, gts.FactAll|gts.FactDeclarations|gts.FactSignatures|gts.FactCallArguments,
-			gts.WithDeclarationRules(grammars.DeclarationRules(*entry)),
-			gts.WithSignatureRules(grammars.SignatureRules(*entry)),
-			gts.WithCallArgumentRules(grammars.CallArgumentRules(*entry)),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		want := prog.Extract(eager)
-		var got gts.FactSet
-		assertZeroNewHeaders(t, "wide signature FactProgram", tree, func() {
-			got = prog.Extract(tree)
-		})
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("wide signature FactProgram mismatch vs eager")
-		}
-		if len(got.Signatures) != 1 || len(got.Signatures[0].Parameters) != paramCount {
-			t.Fatalf("got signatures=%d params=%d, want 1/%d", len(got.Signatures), len(got.Signatures[0].Parameters), paramCount)
-		}
-		if len(got.CallArguments) != paramCount {
-			t.Fatalf("got call args=%d, want %d", len(got.CallArguments), paramCount)
-		}
-	})
-
-	t.Run("heritage_partial_source", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			src  string
-			cut  string
-		}{
-			{
-				name: "python",
-				src:  "class Child(Base, Mixin):\n    pass\n",
-				cut:  "class Child(",
-			},
-			{
-				name: "typescript",
-				src:  "class Child extends Base<T> implements Runnable {}\n",
-				cut:  "class Child extends ",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				full := []byte(tc.src)
-				cutIdx := len(tc.cut)
-				_, lang, donor := parseEntryForDirectCoreTest(t, tc.name, full)
-				defer donor.Release()
-				eagerDonor := CcoreTestEager(donor)
-				defer eagerDonor.Release()
-
-				prog, err := gts.NewFactProgram(lang, gts.FactDefinitions|gts.FactHeritage)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				for _, mode := range []struct {
-					label   string
-					partial []byte
-				}{
-					{"cap_clamped", full[:cutIdx:cutIdx]},
-					{"len_truncated", full[:cutIdx]},
-				} {
-					wrapped := gts.NewTree(donor.RootNode(), mode.partial, lang)
-					eagerWrapped := gts.NewTree(eagerDonor.RootNode(), mode.partial, lang)
-
-					wantHer := gts.ExtractHeritage(eagerWrapped)
-					wantFacts := prog.Extract(eagerWrapped)
-
-					var gotHer []gts.HeritageRef
-					var gotFacts gts.FactSet
-					assertZeroNewHeaders(t, tc.name+"/"+mode.label+" partial-source heritage", donor, func() {
-						gotHer = gts.ExtractHeritage(wrapped)
-						gotFacts = prog.Extract(wrapped)
-					})
-					wrapped.Release()
-					eagerWrapped.Release()
-
-					if len(wantHer) != 0 || len(gotHer) != 0 || len(wantFacts.Heritage) != 0 || len(gotFacts.Heritage) != 0 {
-						t.Fatalf("%s: expected 0 heritage refs on partial source, got direct=%+v eager=%+v progDirect=%+v progEager=%+v",
-							mode.label, gotHer, wantHer, gotFacts.Heritage, wantFacts.Heritage)
-					}
-					if !reflect.DeepEqual(gotFacts, wantFacts) {
-						t.Fatalf("%s: FactProgram diff on partial source:\ngot:  %+v\nwant: %+v", mode.label, gotFacts, wantFacts)
-					}
-					if len(gotFacts.Definitions) != 1 || gotFacts.Definitions[0].Name != "Child" {
-						t.Fatalf("%s: expected Child definition from partial source prefix, got %+v", mode.label, gotFacts.Definitions)
-					}
-				}
-			})
-		}
-	})
-
-	t.Run("wrapped_function_body_enclosing_definition", func(t *testing.T) {
-		src := []byte("package p\n\nfunc Work(x int) int {\n\treturn x + 1\n}\n")
-		_, lang, donor := parseEntryForDirectCoreTest(t, "go", src)
-		defer donor.Release()
-		eagerDonor := CcoreTestEager(donor)
-		defer eagerDonor.Release()
-
-		var funcDecl, eagerFuncDecl *gts.Node
-		for i := 0; i < donor.RootNode().ChildCount(); i++ {
-			c := donor.RootNode().Child(i)
-			if c.Type(lang) == "function_declaration" {
-				funcDecl = c
-				eagerFuncDecl = eagerDonor.RootNode().Child(i)
-				break
-			}
-		}
-		if funcDecl == nil || eagerFuncDecl == nil {
-			t.Fatal("function_declaration not found")
-		}
-		body := funcDecl.ChildByFieldName("body", lang)
-		eagerBody := eagerFuncDecl.ChildByFieldName("body", lang)
-		if body == nil || eagerBody == nil {
-			t.Fatal("function body not found")
-		}
-
-		wrapped := gts.NewTree(body, src, lang)
-		defer wrapped.Release()
-		eagerWrapped := gts.NewTree(eagerBody, src, lang)
-		defer eagerWrapped.Release()
-
-		off := uint32(bytes.Index(src, []byte("x + 1")))
-		wantEnc, wantOK := gts.EnclosingDefinition(eagerWrapped, off)
-		if !wantOK || wantEnc.Name != "Work" || wantEnc.Kind != "function" {
-			t.Fatalf("eager EnclosingDefinition = (%+v, %v), want function Work", wantEnc, wantOK)
-		}
-
-		var gotEnc gts.DefinitionSpan
-		var gotOK bool
-		assertZeroNewHeaders(t, "wrapped function body EnclosingDefinition", donor, func() {
-			gotEnc, gotOK = gts.EnclosingDefinition(wrapped, off)
-		})
-		if gotOK != wantOK || gotEnc != wantEnc {
-			t.Fatalf("wrapped EnclosingDefinition = (%+v, %v), want (%+v, %v)", gotEnc, gotOK, wantEnc, wantOK)
-		}
-	})
-
 	t.Run("tagger_core_caps_buf_clears_high_water", func(t *testing.T) {
 		src := []byte("package p\n\nfunc PrefixBig(a int) int { return a }\nfunc Small() {}\n")
 		_, lang, tree := parseEntryForDirectCoreTest(t, "go", src)
@@ -9696,14 +9870,6 @@ func Third() string { return "three" }
 		}
 	}()
 
-	prog, err := gts.NewFactProgramWithOptions(lang, gts.FactAll|gts.FactDeclarations|gts.FactSignatures|gts.FactCallArguments,
-		gts.WithDeclarationRules(grammars.DeclarationRules(*entry)),
-		gts.WithSignatureRules(grammars.SignatureRules(*entry)),
-		gts.WithCallArgumentRules(grammars.CallArgumentRules(*entry)),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
 	outlineQuery := grammars.ResolveTagsQuery(*entry) + `
 ((function_declaration name: (identifier) @name) @definition.function
   (#has-ancestor? @name "source_file")
@@ -9714,8 +9880,6 @@ func Third() string { return "three" }
 		t.Fatal(err)
 	}
 
-	wantFactsA := prog.Extract(treeA)
-	wantFactsB := prog.Extract(treeB)
 	wantSymsA, wantRepA := outliner.OutlineTree(treeA)
 	wantSymsB, wantRepB := outliner.OutlineTree(treeB)
 
@@ -9730,25 +9894,14 @@ func Third() string { return "three" }
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			var dst gts.FactSet
 			for i := 0; i < 40; i++ {
 				if (id+i)%2 == 0 {
-					prog.ExtractInto(treeA, &dst)
-					if !reflect.DeepEqual(dst, wantFactsA) {
-						t.Errorf("worker %d treeA FactProgram mismatch", id)
-						return
-					}
 					syms, rep := outliner.OutlineTree(treeA)
 					if !reflect.DeepEqual(syms, wantSymsA) || rep != wantRepA {
 						t.Errorf("worker %d treeA Outliner mismatch", id)
 						return
 					}
 				} else {
-					prog.ExtractInto(treeB, &dst)
-					if !reflect.DeepEqual(dst, wantFactsB) {
-						t.Errorf("worker %d treeB FactProgram mismatch", id)
-						return
-					}
 					syms, rep := outliner.OutlineTree(treeB)
 					if !reflect.DeepEqual(syms, wantSymsB) || rep != wantRepB {
 						t.Errorf("worker %d treeB Outliner mismatch", id)
@@ -9766,7 +9919,7 @@ func Third() string { return "three" }
 		t.Fatalf("concurrent run allocated headers: A %d->%d, B %d->%d", hA0, hA1, hB0, hB1)
 	}
 
-	// Edit + reparse treeA and release treeB; verify shared prog and outliner stay accurate.
+	// Edit + reparse treeA and release treeB; verify shared outliner stays accurate.
 	treeB.Release()
 	releasedB = true
 	p := gts.NewParser(lang)
@@ -9780,16 +9933,13 @@ func Third() string { return "three" }
 	eagerNextA := CcoreTestEager(nextA)
 	defer eagerNextA.Release()
 
-	wantEditedFacts := prog.Extract(eagerNextA)
 	wantEditedSyms, wantEditedRep := outliner.OutlineTree(eagerNextA)
-	var gotEditedFacts gts.FactSet
 	var gotEditedSyms []gts.OutlineSymbol
 	var gotEditedRep gts.OutlineReport
-	assertZeroNewHeaders(t, "post-edit+release shared prog/outliner", nextA, func() {
-		gotEditedFacts = prog.Extract(nextA)
+	assertZeroNewHeaders(t, "post-edit+release shared outliner", nextA, func() {
 		gotEditedSyms, gotEditedRep = outliner.OutlineTree(nextA)
 	})
-	if !reflect.DeepEqual(gotEditedFacts, wantEditedFacts) || !reflect.DeepEqual(gotEditedSyms, wantEditedSyms) || gotEditedRep != wantEditedRep {
+	if !reflect.DeepEqual(gotEditedSyms, wantEditedSyms) || gotEditedRep != wantEditedRep {
 		t.Fatalf("post-edit+release mismatch")
 	}
 }

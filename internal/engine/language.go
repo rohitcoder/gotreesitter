@@ -242,6 +242,14 @@ type Language struct {
 	symbolMapOnce sync.Once
 	fieldMapOnce  sync.Once
 
+	// cacheMu guards publication of the lazy lookup caches above (and the
+	// lexer tables below) against diagnostic observers such as Size, which
+	// do not participate in those sync.Once instances. Builders hold the
+	// write lock while publishing/populating those fields; Size holds the
+	// read lock while measuring them. Ordinary lookup paths synchronize
+	// through their sync.Once and do not take cacheMu.
+	cacheMu sync.RWMutex
+
 	lexAsciiTable        [][128]int32
 	lexAsciiOnce         sync.Once
 	keywordLexAsciiTable [][128]int32
@@ -255,6 +263,9 @@ type Language struct {
 
 	parserDerivedOnce sync.Once
 	parserDerived     *parserDerivedTables
+
+	childAnalysisOnce sync.Once
+	childAnalysis     *languageChildAnalysis
 }
 
 type symbolNameNamedKey struct {
@@ -288,7 +299,10 @@ func (l *Language) LexAsciiTable() [][128]int32 {
 		return nil
 	}
 	l.lexAsciiOnce.Do(func() {
-		l.lexAsciiTable = buildLexAsciiTable(l.lexStates())
+		table := buildLexAsciiTable(l.lexStates())
+		l.cacheMu.Lock()
+		l.lexAsciiTable = table
+		l.cacheMu.Unlock()
 	})
 	return l.lexAsciiTable
 }
@@ -299,34 +313,12 @@ func (l *Language) KeywordLexAsciiTable() [][128]int32 {
 		return nil
 	}
 	l.keywordLexAsciiOnce.Do(func() {
-		l.keywordLexAsciiTable = buildLexAsciiTable(l.keywordLexStates())
+		table := buildLexAsciiTable(l.keywordLexStates())
+		l.cacheMu.Lock()
+		l.keywordLexAsciiTable = table
+		l.cacheMu.Unlock()
 	})
 	return l.keywordLexAsciiTable
-}
-
-func (l *Language) keywordLexCouldMatch(source []byte, start, end int) bool {
-	if l == nil || len(l.keywordLexStates()) == 0 {
-		return true
-	}
-	l.keywordPrefilterOnce.Do(func() {
-		l.keywordPrefilter = l.buildKeywordLexPrefilter()
-	})
-	filter := l.keywordPrefilter
-	if filter.allowAll {
-		return true
-	}
-	if !filter.hasAny || start < 0 || end <= start || end > len(source) {
-		return false
-	}
-	n := end - start
-	if n >= 256 {
-		return false
-	}
-	if filter.lengths[n/64]&(uint64(1)<<uint(n%64)) == 0 {
-		return false
-	}
-	first := source[start]
-	return filter.first[first/64]&(uint64(1)<<uint(first%64)) != 0
 }
 
 func (l *Language) buildKeywordLexPrefilter() keywordLexPrefilter {
@@ -420,7 +412,9 @@ func (l *Language) LexModeStarts() []LexModeStart {
 				afterWhitespaceLexState: mode.AfterWhitespaceLexStateIndex(),
 			}
 		}
+		l.cacheMu.Lock()
 		l.lexModeStarts = starts
+		l.cacheMu.Unlock()
 	})
 	return l.lexModeStarts
 }
@@ -551,6 +545,7 @@ func (l *Language) Size() int64 {
 	size += languageSliceSize(l.immediateTokens())
 	size += languageSliceSize(l.zeroWidthTokens())
 	size += languageBoolTable2DSize(l.externalLexStates())
+	l.cacheMu.RLock()
 	size += languageSymbolMapSize(l.symbolNameMap)
 	size += languageSymbolNamedMapSize(l.symbolNameNamedMap)
 	size += languageSymbolNamedMapSize(l.visibleSymbolNameMap)
@@ -562,6 +557,7 @@ func (l *Language) Size() int64 {
 	size += languageSliceSize(l.lexAsciiTable)
 	size += languageSliceSize(l.keywordLexAsciiTable)
 	size += languageSliceSize(l.lexModeStarts)
+	l.cacheMu.RUnlock()
 	return size
 }
 
@@ -612,10 +608,6 @@ func languageParseActionsSize(actions []ParseActionEntry) int64 {
 		size += languageSliceSize(entry.Actions)
 	}
 	return size
-}
-
-func languageStateIDMapSize(m map[uint64]StateID) int64 {
-	return int64(len(m)) * int64(unsafe.Sizeof(uint64(0))+unsafe.Sizeof(StateID(0)))
 }
 
 func languageLexStatesSize(states []LexState) int64 {
@@ -679,22 +671,6 @@ func (l *Language) symbolByNameAndNamed(name string, named bool) (Symbol, bool) 
 	return sym, ok
 }
 
-func (l *Language) visibleSymbolByNameAndNamed(name string, named bool) (Symbol, bool) {
-	if name == "_" {
-		return 0, true
-	}
-	l.buildSymbolMaps()
-	sym, ok := l.visibleSymbolNameMap[symbolNameNamedKey{name: name, named: named}]
-	return sym, ok
-}
-
-func (l *Language) symbolByNamePreferNamed(name string) (Symbol, bool) {
-	if sym, ok := l.symbolByNameAndNamed(name, true); ok {
-		return sym, true
-	}
-	return l.SymbolByName(name)
-}
-
 // TokenSymbolsByName returns all terminal token symbols whose display name
 // matches name. The returned symbols are in grammar order.
 func (l *Language) TokenSymbolsByName(name string) []Symbol {
@@ -745,6 +721,8 @@ func (l *Language) PublicSymbolForNamedness(sym Symbol, named bool) Symbol {
 
 func (l *Language) buildSymbolMaps() {
 	l.symbolMapOnce.Do(func() {
+		l.cacheMu.Lock()
+		defer l.cacheMu.Unlock()
 		l.buildSupertypeBits()
 		l.symbolNameMap = make(map[string]Symbol, len(l.symbolNames()))
 		l.symbolNameNamedMap = make(map[symbolNameNamedKey]Symbol, len(l.symbolNames()))
@@ -844,6 +822,11 @@ func (l *Language) querySymbolByName(name string) (Symbol, bool) {
 	if l == nil {
 		return 0, false
 	}
+	// C/language.c:284 resolves the exact built-in name "ERROR" to
+	// ts_builtin_sym_error for a named lookup, ahead of ordinary symbols.
+	if name == "ERROR" {
+		return errorSymbol, true
+	}
 	l.buildSymbolMaps()
 	sym, ok := l.queryNamedSymbolMap[name]
 	if !ok {
@@ -940,6 +923,8 @@ func (l *Language) FieldByName(name string) (FieldID, bool) {
 		return 0, false
 	}
 	l.fieldMapOnce.Do(func() {
+		l.cacheMu.Lock()
+		defer l.cacheMu.Unlock()
 		l.fieldNameMap = make(map[string]FieldID, len(l.fieldNames()))
 		for i, fn := range l.fieldNames() {
 			if fn != "" {

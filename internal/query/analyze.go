@@ -127,25 +127,35 @@ func cloneOrReuseState(pool *analysisStateSet, borrowed *analysisState) *analysi
 	return item
 }
 
-// insertSorted is C analysis_state_set__insert_sorted (C/query.c:1137-1148).
+// insertSorted is C analysis_state_set__insert_sorted (C/query.c:1137-1148)
+// using C's _array__search_sorted probe order (C/array.h:303-320).
+// compareAnalysisStates is asymmetric across differing stack depths, so
+// matching C's binary-search probe order preserves identical deduplication.
 func (set *analysisStateSet) insertSorted(pool *analysisStateSet, borrowed *analysisState) {
 	s := *set
-	lo, hi := 0, len(s)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		cmp := compareAnalysisStates(s[mid], borrowed)
-		if cmp < 0 {
-			lo = mid + 1
-		} else if cmp > 0 {
-			hi = mid
-		} else {
+	index := 0
+	size := len(s)
+	if size > 0 {
+		for size > 1 {
+			half := size / 2
+			mid := index + half
+			if compareAnalysisStates(s[mid], borrowed) <= 0 {
+				index = mid
+			}
+			size -= half
+		}
+		cmp := compareAnalysisStates(s[index], borrowed)
+		if cmp == 0 {
 			return
+		}
+		if cmp < 0 {
+			index++
 		}
 	}
 	item := cloneOrReuseState(pool, borrowed)
 	s = append(s, nil)
-	copy(s[lo+1:], s[lo:])
-	s[lo] = item
+	copy(s[index+1:], s[index:])
+	s[index] = item
 	*set = s
 }
 
@@ -933,7 +943,8 @@ func (q *Query) performAnalysis(
 
 						if doesMatch &&
 							nextStep.alternativeIndex != NoStep &&
-							nextStep.alternativeIndex > nextState.stepIndex {
+							nextStep.alternativeIndex > nextState.stepIndex &&
+							int(nextStep.alternativeIndex) < len(q.steps) {
 							nextState.stepIndex = nextStep.alternativeIndex
 							nextStep = &q.steps[nextState.stepIndex]
 						} else {
@@ -1090,9 +1101,9 @@ func (q *Query) analyzePatterns(allowImpossible bool) (uint32, bool) {
 				markParentFallible(parentStepIdx, parentDepth)
 				continue
 			}
-			firstChildStepIndex := uint16(parentStepIdx + 1)
+			firstChildStepIndex := uint32(parentStepIdx) + 1
 			idx := sort.Search(len(q.stepOffsets), func(i int) bool {
-				return q.stepOffsets[i].stepIndex >= firstChildStepIndex
+				return uint32(q.stepOffsets[i].stepIndex) >= firstChildStepIndex
 			})
 			if idx < len(q.stepOffsets) {
 				return q.stepOffsets[idx].byteOffset, false
@@ -1231,14 +1242,6 @@ func (q *Query) propagateFallibility() {
 					break
 				}
 			}
-			if q.overflowCaptures != nil && step.rootPatternGuaranteed {
-				for _, capID := range q.overflowCaptures[uint16(j)] {
-					if containsSortedUint16(predCaptureIDs, capID) {
-						step.rootPatternGuaranteed = false
-						break
-					}
-				}
-			}
 		}
 	}
 
@@ -1253,12 +1256,20 @@ func (q *Query) propagateFallibility() {
 
 			guaranteed := false
 			cur := step
-			for {
+			// C/query.c:2066-2074 follows alternatives while
+			// alternative_index >= i (compared with the original i).
+			// This Go guard counts visited steps and stops after
+			// len(q.steps) iterations, treating a cycle as not
+			// guaranteed; it cannot change the result of any walk
+			// that terminates in C, and should never fire on a
+			// compiled query because Compile rejects patterns with a
+			// zero-consumption cycle and BuildFromAST disables them.
+			for visited := 0; visited < len(q.steps); visited++ {
 				if cur.rootPatternGuaranteed {
 					guaranteed = true
 					break
 				}
-				if cur.alternativeIndex == NoStep || int(cur.alternativeIndex) < i {
+				if cur.alternativeIndex == NoStep || int(cur.alternativeIndex) < i || int(cur.alternativeIndex) >= len(q.steps) {
 					break
 				}
 				cur = &q.steps[cur.alternativeIndex]
@@ -1277,10 +1288,16 @@ func (q *Query) propagateFallibility() {
 
 // stepIsFallible is C ts_query__step_is_fallible (C/query.c:3371-3389).
 func (q *Query) stepIsFallible(stepIndex uint16) bool {
+	if int(stepIndex) >= len(q.steps) {
+		return true
+	}
 	step := &q.steps[stepIndex]
 	i := uint32(stepIndex) + 1
 	var nextStep *queryStep
 	for {
+		if int(i) >= len(q.steps) {
+			return true
+		}
 		nextStep = &q.steps[i]
 		i++
 		if !nextStep.isPassThrough {

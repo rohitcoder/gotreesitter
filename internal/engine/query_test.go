@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -93,10 +94,10 @@ func queryTestLanguageWithSupertypes() *Language {
 	lang := queryTestLanguage()
 	lang.StandaloneFields().SymbolNames = append(lang.symbolNames(), "declaration")
 	lang.StandaloneFields().SymbolMetadata = append(lang.symbolMetadata(), SymbolMetadata{
-		SymbolName:      "declaration",
-		Visible:   true,
-		Named:     true,
-		Supertype: true,
+		SymbolName: "declaration",
+		Visible:    true,
+		Named:      true,
+		Supertype:  true,
 	})
 	lang.StandaloneFields().SupertypeSymbols = []Symbol{16}
 	lang.StandaloneFields().SupertypeMapSlices = make([][2]uint16, 17)
@@ -740,6 +741,134 @@ func TestParsePredicateUnsupportedErrors(t *testing.T) {
 	lang := queryTestLanguage()
 	if _, err := NewQuery(`(identifier) @name (#does-not-exist? @name)`, lang); err == nil {
 		t.Fatal("expected error for unsupported predicate")
+	}
+	// A group that starts with a predicate may hold only predicates in
+	// this engine, even though C accepts a following node pattern; the
+	// message must say so rather than ask for a predicate.
+	_, err := NewQuery(`((#is? local) (number) @a)`, lang)
+	if err == nil || !strings.Contains(err.Error(), "a group that starts with a predicate may hold only predicates") {
+		t.Fatalf("((#is? local) (number) @a): err = %v, want group-starts-with-predicate message", err)
+	}
+}
+
+// TestNewQueryAcceptsBarePredicateOnlyPattern covers Finding 12: pinned C
+// accepts a top-level pattern holding only a predicate (the predicate
+// branch returns from ts_query__parse_pattern with no step emitted,
+// C/query.c:2537-2540; the grouped form recurses the same way,
+// C/query.c:2491-2529), as does internal/query. #is? is used because it
+// is a supported no-capture engine predicate; unknown predicate names
+// stay rejected everywhere (TestParsePredicateUnsupportedErrors).
+func TestNewQueryAcceptsBarePredicateOnlyPattern(t *testing.T) {
+	lang := queryTestLanguage()
+	for _, source := range []string{`(#is? local)`, `((#is? local))`} {
+		q, err := NewQuery(source, lang)
+		if err != nil {
+			t.Fatalf("NewQuery(%q): %v", source, err)
+		}
+		if q.PatternCount() != 1 {
+			t.Fatalf("NewQuery(%q) PatternCount: got %d, want 1", source, q.PatternCount())
+		}
+		if len(q.patterns[0].steps) != 0 {
+			t.Fatalf("NewQuery(%q) steps: got %d, want 0", source, len(q.patterns[0].steps))
+		}
+		if len(q.patterns[0].predicates) != 1 || q.patterns[0].predicates[0].kind != predicateIs {
+			t.Fatalf("NewQuery(%q) predicates: got %+v, want one predicateIs", source, q.patterns[0].predicates)
+		}
+	}
+	// Consecutive bare predicates each start their own zero-step
+	// pattern, as in C's ts_query_new loop (C/query.c:3061-3075);
+	// the grouped form does the same.
+	for _, source := range []string{
+		`(#is? local) (#is? local)`,
+		`(#is? local) (#is-not? local)`,
+		`((#is? local)) ((#is? local))`,
+	} {
+		q, err := NewQuery(source, lang)
+		if err != nil {
+			t.Fatalf("NewQuery(%q): %v", source, err)
+		}
+		if q.PatternCount() != 2 {
+			t.Fatalf("NewQuery(%q) PatternCount: got %d, want 2", source, q.PatternCount())
+		}
+		for i := range q.patterns {
+			if len(q.patterns[i].steps) != 0 || len(q.patterns[i].predicates) != 1 {
+				t.Fatalf("NewQuery(%q) patterns[%d]: steps=%d predicates=%d, want 0 steps and 1 predicate",
+					source, i, len(q.patterns[i].steps), len(q.patterns[i].predicates))
+			}
+		}
+	}
+
+	// Executing two predicate-only patterns on a small JSON tree gives
+	// twice the matches of the single-predicate query (the review
+	// measured 42 against 21 on this source).
+	blob, err := os.ReadFile("../../grammars/grammar_blobs/json.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonLang, err := LoadLanguage(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := NewParser(jsonLang).Parse([]byte(`[1, "x", {"a": 2}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Release()
+	countMatches := func(source string) int {
+		q, err := NewQuery(source, jsonLang)
+		if err != nil {
+			t.Fatalf("NewQuery(%q): %v", source, err)
+		}
+		cursor := q.Exec(tree.RootNode(), tree.Language(), tree.Source())
+		count := 0
+		for {
+			if _, ok := cursor.NextMatch(); !ok {
+				break
+			}
+			count++
+		}
+		return count
+	}
+	single := countMatches(`(#is? local)`)
+	if single == 0 {
+		t.Fatal("single predicate-only query produced no matches")
+	}
+	for _, source := range []string{`(#is? local) (#is? local)`, `(#is? local) (#is-not? local)`, `((#is? local)) ((#is? local))`} {
+		if got := countMatches(source); got != 2*single {
+			t.Errorf("matches for %q: got %d, want %d (2x single %d)", source, got, 2*single, single)
+		}
+	}
+
+	// Regression guard: an ungrouped (or grouped) predicate after a
+	// pattern WITH steps still attaches to that pattern.
+	for _, source := range []string{`(identifier) @a (#eq? @a "x")`, `((identifier) @a (#eq? @a "x"))`} {
+		q, err := NewQuery(source, lang)
+		if err != nil {
+			t.Fatalf("NewQuery(%q): %v", source, err)
+		}
+		if q.PatternCount() != 1 || len(q.patterns[0].predicates) != 1 || q.patterns[0].predicates[0].kind != predicateEq {
+			t.Fatalf("NewQuery(%q): patterns=%d predicates=%+v, want 1 pattern with the predicate attached",
+				source, q.PatternCount(), q.patterns[0].predicates)
+		}
+	}
+
+	// Pinned divergence from C: C gives 3 patterns for this query
+	// (every top-level item is its own pattern), but here the older
+	// attach rule gives 2, because the ungrouped trailing predicate
+	// attaches to the preceding pattern when that pattern has steps.
+	q, err := NewQuery(`(#is? local) (number) @a (#eq? @a "1")`, lang)
+	if err != nil {
+		t.Fatalf("NewQuery pin: %v", err)
+	}
+	if q.PatternCount() != 2 {
+		t.Fatalf("pin: PatternCount: got %d, want 2 (C gives 3; trailing predicate attaches to the (number) pattern)", q.PatternCount())
+	}
+
+	// A quantifier or capture suffix would have no step to attach to.
+	for _, source := range []string{`((#is? local)) @c`, `((#is? local))+`, `(#is? local)?`} {
+		if _, err := NewQuery(source, lang); err == nil {
+			t.Errorf("NewQuery(%q): expected error for suffix on predicate-only pattern", source)
+		}
 	}
 }
 
@@ -2173,8 +2302,8 @@ func TestMatchRootStarEmitsEmptyMatchesBeforeRunEnd(t *testing.T) {
 
 func TestMatchNamedNodeDoesNotMatchAnonymousTokenWithSameName(t *testing.T) {
 	lang := NewLanguage(&LanguageFields{
-		LanguageName:       "test_query_name_collision",
-		TokenCount: 2,
+		LanguageName: "test_query_name_collision",
+		TokenCount:   2,
 		SymbolNames: []string{
 			"",
 			"module",
@@ -2596,7 +2725,7 @@ func TestQueryChildRepetitionMatchesPostorder(t *testing.T) {
 	}
 }
 
-func TestQueryCursorNextCaptureThenNextMatchDropsRemainingCaptureBuffer(t *testing.T) {
+func TestQueryCursorNextCaptureThenNextMatchSkipsStartedMatch(t *testing.T) {
 	lang := queryTestLanguage()
 	tree := buildSimpleTree(lang)
 
@@ -2615,7 +2744,7 @@ func TestQueryCursorNextCaptureThenNextMatchDropsRemainingCaptureBuffer(t *testi
 		t.Fatalf("first capture text: got %q, want %q", got, "main")
 	}
 
-	// NextMatch advances at match granularity and discards unconsumed captures.
+	// NextMatch skips a match that NextCapture has started.
 	if _, ok := cursor.NextMatch(); ok {
 		t.Fatal("expected no next match after mixed NextCapture/NextMatch on single-match query")
 	}
@@ -2709,14 +2838,19 @@ func TestQueryCursorPointRangeUsesLockedCEmptyNodeBoundaries(t *testing.T) {
 		t.Fatalf("NewQuery: %v", err)
 	}
 
+	// NextMatch returns a match whose node intersects the range
+	// (C/query.c:4004-4018), so an empty node at the range start matches.
+	// NextCapture also skips a capture whose node ends at or before the
+	// range start or starts at or after its end (C/query.c:4787-4801,
+	// 3635-3642), so it skips that empty node.
 	tests := []struct {
-		name       string
-		start, end Point
-		wantZero   bool
-		wantNumber bool
+		name                     string
+		start, end               Point
+		wantZero, wantNumber     bool
+		wantCapZero, wantCapNumb bool
 	}{
 		{name: "zero_at_start", start: Point{Column: 5}, end: Point{Column: 6}, wantZero: true},
-		{name: "zero_at_end", start: Point{Column: 4}, end: Point{Column: 5}, wantNumber: true},
+		{name: "zero_at_end", start: Point{Column: 4}, end: Point{Column: 5}, wantNumber: true, wantCapNumb: true},
 		{name: "strictly_after", start: Point{Column: 6}, end: Point{Column: 7}},
 	}
 	for _, tc := range tests {
@@ -2725,6 +2859,22 @@ func TestQueryCursorPointRangeUsesLockedCEmptyNodeBoundaries(t *testing.T) {
 			cursor.SetPointRange(tc.start, tc.end)
 			gotZero, gotNumber := false, false
 			for {
+				match, ok := cursor.NextMatch()
+				if !ok {
+					break
+				}
+				for _, capture := range match.Captures {
+					gotZero = gotZero || capture.Node == zero
+					gotNumber = gotNumber || capture.Node == nonEmpty
+				}
+			}
+			if gotZero != tc.wantZero || gotNumber != tc.wantNumber {
+				t.Fatalf("matches zero=%t number=%t, want zero=%t number=%t", gotZero, gotNumber, tc.wantZero, tc.wantNumber)
+			}
+			cursor = query.Exec(tree.RootNode(), lang, tree.Source())
+			cursor.SetPointRange(tc.start, tc.end)
+			gotZero, gotNumber = false, false
+			for {
 				capture, ok := cursor.NextCapture()
 				if !ok {
 					break
@@ -2732,8 +2882,8 @@ func TestQueryCursorPointRangeUsesLockedCEmptyNodeBoundaries(t *testing.T) {
 				gotZero = gotZero || capture.Node == zero
 				gotNumber = gotNumber || capture.Node == nonEmpty
 			}
-			if gotZero != tc.wantZero || gotNumber != tc.wantNumber {
-				t.Fatalf("matches zero=%t number=%t, want zero=%t number=%t", gotZero, gotNumber, tc.wantZero, tc.wantNumber)
+			if gotZero != tc.wantCapZero || gotNumber != tc.wantCapNumb {
+				t.Fatalf("captures zero=%t number=%t, want zero=%t number=%t", gotZero, gotNumber, tc.wantCapZero, tc.wantCapNumb)
 			}
 		})
 	}
@@ -3133,15 +3283,19 @@ func TestAnyEqMatchesPredicates(t *testing.T) {
 		t.Fatal("any-eq? should match when one node equals 'bar'")
 	}
 
-	// Should not match: "xyz" is not among the captured nodes.
+	// CLI v0.27.1 (lib/binding_rust/lib.rs, satisfies_text_predicates):
+	// #any-eq? returns true as soon as one node satisfies, and falls
+	// through to true when none does, so it matches even though "xyz" is
+	// not among the captured nodes.
 	preds[0].literal = "xyz"
-	if q.matchesPredicates(preds, captures, nil, source) {
-		t.Fatal("any-eq? should not match when no node equals 'xyz'")
+	if !q.matchesPredicates(preds, captures, nil, source) {
+		t.Fatal("any-eq? should match (CLI fallthrough) when no node equals 'xyz'")
 	}
 }
 
-// TestAnyEqCaptureVsCapture locks in the go-tree-sitter / Rust query binding
-// semantics for a capture-vs-capture #any-eq?: the two captures' nodes are
+// TestAnyEqCaptureVsCapture locks in the tree-sitter CLI v0.27.1 Rust
+// binding semantics (lib/binding_rust/lib.rs, satisfies_text_predicates)
+// for a capture-vs-capture #any-eq?: the two captures' nodes are
 // compared pairwise, in declaration order, not "any node on the left against
 // the first node on the right". A satisfying pair anywhere in the compared
 // prefix matches immediately. Otherwise the two sides must exhaust at the
@@ -3210,14 +3364,17 @@ func TestAnyNotEqMatchesPredicates(t *testing.T) {
 
 	q := &Query{}
 
-	// All nodes are "bar", so any-not-eq? "bar" should NOT match (no node != "bar").
+	// All nodes are "bar", so no node satisfies any-not-eq? "bar" under the
+	// documented reading. CLI v0.27.1 (lib/binding_rust/lib.rs,
+	// satisfies_text_predicates) falls through to true when none does, so
+	// #any-not-eq? matches anyway (the #any-* string forms always pass).
 	preds := []QueryPredicate{{
 		kind:        predicateAnyNotEq,
 		leftCapture: "items",
 		literal:     "bar",
 	}}
-	if q.matchesPredicates(preds, captures, nil, source) {
-		t.Fatal("any-not-eq? should not match when all nodes equal 'bar'")
+	if !q.matchesPredicates(preds, captures, nil, source) {
+		t.Fatal("any-not-eq? should match (CLI fallthrough) when all nodes equal 'bar'")
 	}
 
 	// any-not-eq? "xyz" should match (all nodes != "xyz").
@@ -3252,11 +3409,13 @@ func TestAnyMatchMatchesPredicates(t *testing.T) {
 		t.Fatal("any-match? should match when at least one node matches ^ba")
 	}
 
-	// Should not match: nothing matches ^xyz.
+	// Nothing matches ^xyz. CLI v0.27.1 (lib/binding_rust/lib.rs,
+	// satisfies_text_predicates) falls through to true for #any-match?
+	// when no node satisfies it, so it matches anyway.
 	rx2 := mustCompileTestRegex(t, "^xyz")
 	preds[0].regex = rx2
-	if q.matchesPredicates(preds, captures, nil, source) {
-		t.Fatal("any-match? should not match when no node matches ^xyz")
+	if !q.matchesPredicates(preds, captures, nil, source) {
+		t.Fatal("any-match? should match (CLI fallthrough) when no node matches ^xyz")
 	}
 }
 
@@ -3272,15 +3431,18 @@ func TestAnyNotMatchMatchesPredicates(t *testing.T) {
 
 	q := &Query{}
 
-	// ^ba matches both "bar" and "baz", so any-not-match? ^ba should NOT match.
+	// ^ba matches both "bar" and "baz", so no node satisfies
+	// any-not-match? ^ba under the documented reading. CLI v0.27.1
+	// (lib/binding_rust/lib.rs, satisfies_text_predicates) falls through
+	// to true when none does, so #any-not-match? matches anyway.
 	rx := mustCompileTestRegex(t, "^ba")
 	preds := []QueryPredicate{{
 		kind:        predicateAnyNotMatch,
 		leftCapture: "items",
 		regex:       rx,
 	}}
-	if q.matchesPredicates(preds, captures, nil, source) {
-		t.Fatal("any-not-match? should not match when all nodes match ^ba")
+	if !q.matchesPredicates(preds, captures, nil, source) {
+		t.Fatal("any-not-match? should match (CLI fallthrough) when all nodes match ^ba")
 	}
 
 	// ^bar matches "bar" but not "baz", so any-not-match? ^bar should match.
@@ -3300,8 +3462,10 @@ func TestAnyEqEmptyCaptures(t *testing.T) {
 		leftCapture: "missing",
 		literal:     "foo",
 	}}
-	if q.matchesPredicates(preds, nil, nil, source) {
-		t.Fatal("any-eq? should return false for empty captures")
+	// CLI v0.27.1 (lib/binding_rust/lib.rs, satisfies_text_predicates):
+	// zero bound nodes satisfy #any-eq? (and every other text predicate).
+	if !q.matchesPredicates(preds, nil, nil, source) {
+		t.Fatal("any-eq? should return true for empty captures (CLI v0.27.1)")
 	}
 }
 
@@ -3316,8 +3480,11 @@ func TestAnyMatchNilRegex(t *testing.T) {
 		leftCapture: "x",
 		regex:       nil,
 	}}
-	if q.matchesPredicates(preds, captures, nil, source) {
-		t.Fatal("any-match? with nil regex should return false")
+	// A nil regex never matches, so no node satisfies #any-match?. CLI
+	// v0.27.1 (lib/binding_rust/lib.rs, satisfies_text_predicates) falls
+	// through to true for #any-* string predicates in that case.
+	if !q.matchesPredicates(preds, captures, nil, source) {
+		t.Fatal("any-match? with nil regex should return true (CLI fallthrough)")
 	}
 }
 
@@ -4620,7 +4787,7 @@ func TestQueryCapturedStepAfterOptionalEndsHold(t *testing.T) {
 	})
 }
 
-func TestQueryOverflowCapturesAndNegatedFields(t *testing.T) {
+func TestQueryPerStepLimitsMatchC(t *testing.T) {
 	lang := NewLanguage(&LanguageFields{
 		LanguageName: "test_overflow",
 		SymbolNames: []string{
@@ -4645,43 +4812,79 @@ func TestQueryOverflowCapturesAndNegatedFields(t *testing.T) {
 	prog := parent(3, true, []*Node{itemOK, itemBad9, itemBad10}, []FieldID{0, 0, 0})
 	tree := NewTree(prog, src, lang)
 
-	// 5 captures on one step (> C's 3-capture cap) + 10 negated fields (> C's 8-field cap)
-	// + predicate referencing the 5th capture.
+	// 5 captures on one step + 10 negated fields + a predicate on the 5th
+	// capture. C drops captures past the third on a step
+	// (MAX_STEP_CAPTURE_COUNT 3, C/query.c:27; query_step__add_capture
+	// :987-994 silently does nothing when all three slots are taken), so
+	// only @c1..@c3 are kept. C likewise keeps only the first eight
+	// negated fields (MAX_NEGATED_FIELD_COUNT 8, :28; the parse loop
+	// :2732-2735 stores a field id only while count < 8, and the cursor
+	// :4306-4319 checks only the stored list), so !f9/!f10 are not
+	// checked and both bad9 and bad10 items match. With @c5 dropped,
+	// (#eq? @c5 "ok") has no @c5 nodes and passes vacuously, as in
+	// go-tree-sitter's EqString fallthrough.
 	q, err := NewQuery(`((item !f1 !f2 !f3 !f4 !f5 !f6 !f7 !f8 !f9 !f10) @c1 @c2 @c3 @c4 @c5 (#eq? @c5 "ok"))`, lang)
 	if err != nil {
 		t.Fatalf("NewQuery: %v", err)
 	}
 	matches := q.Execute(tree)
-	if len(matches) != 1 {
-		t.Fatalf("matches: got %d, want 1", len(matches))
+	if len(matches) != 3 {
+		t.Fatalf("matches: got %d, want 3", len(matches))
 	}
-	gotNames := make([]string, len(matches[0].Captures))
-	for i, c := range matches[0].Captures {
-		gotNames[i] = c.CaptureName + "=" + c.Node.Text(src)
+	wantNames := [][]string{
+		{"c1=ok", "c2=ok", "c3=ok"},
+		{"c1=bad9", "c2=bad9", "c3=bad9"},
+		{"c1=bad10", "c2=bad10", "c3=bad10"},
 	}
-	wantNames := []string{"c1=ok", "c2=ok", "c3=ok", "c4=ok", "c5=ok"}
-	if !slices.Equal(gotNames, wantNames) {
-		t.Fatalf("captures: got %v, want %v", gotNames, wantNames)
+	for i, m := range matches {
+		gotNames := make([]string, len(m.Captures))
+		for j, c := range m.Captures {
+			gotNames[j] = c.CaptureName + "=" + c.Node.Text(src)
+		}
+		if !slices.Equal(gotNames, wantNames[i]) {
+			t.Fatalf("match %d captures: got %v, want %v", i, gotNames, wantNames[i])
+		}
 	}
 
-	// DisableCapture on the 5th capture still allows #eq? @c5 "ok" to match, while omitting @c5 from output.
+	// DisableCapture("c5") removes @c5 from every step
+	// (ts_query_disable_capture, C/query.c:3391-3405); @c5 was already
+	// dropped by the capture cap, so this changes nothing: the same
+	// three matches with @c1..@c3, and (#eq? @c5 ...) still passes
+	// vacuously on zero @c5 nodes.
 	q.DisableCapture("c5")
 	afterDisable := q.Execute(tree)
-	if len(afterDisable) != 1 || len(afterDisable[0].Captures) != 4 {
-		t.Fatalf("after DisableCapture(c5): got %+v, want 1 match with 4 captures", afterDisable)
+	if len(afterDisable) != 3 {
+		t.Fatalf("after DisableCapture(c5): got %d matches, want 3", len(afterDisable))
+	}
+	for i, m := range afterDisable {
+		if len(m.Captures) != 3 {
+			t.Fatalf("after DisableCapture(c5) match %d: got %d captures, want 3", i, len(m.Captures))
+		}
+		for _, c := range m.Captures {
+			if c.CaptureName == "c5" {
+				t.Fatalf("after DisableCapture(c5) match %d: got unexpected @c5 capture", i)
+			}
+		}
 	}
 
-	// >3 captures on a skipped wildcard root step.
+	// Four captures on a wildcard root step: C keeps @p1..@p3 only
+	// (same :987-994 cap applying to the root step's capture_ids), so
+	// @p4 is dropped and the match carries @p1..@p3 plus the child @id.
 	qWild, err := NewQuery(`(_ (identifier) @id) @p1 @p2 @p3 @p4`, lang)
 	if err != nil {
 		t.Fatalf("NewQuery wildcard overflow: %v", err)
 	}
 	wMatches := qWild.Execute(NewTree(itemOK, src, lang))
-	if len(wMatches) != 1 || len(wMatches[0].Captures) != 5 {
-		t.Fatalf("wildcard overflow matches: got %+v, want 1 match with 5 captures", wMatches)
+	if len(wMatches) != 1 || len(wMatches[0].Captures) != 4 {
+		t.Fatalf("wildcard overflow matches: got %+v, want 1 match with 4 captures", wMatches)
 	}
-	if wMatches[0].Captures[3].CaptureName != "p4" || wMatches[0].Captures[3].Node != itemOK || wMatches[0].Captures[4].CaptureName != "id" {
-		t.Fatalf("wildcard overflow captures: got %+v", wMatches[0].Captures)
+	for i, name := range []string{"p1", "p2", "p3"} {
+		if wMatches[0].Captures[i].CaptureName != name || wMatches[0].Captures[i].Node != itemOK {
+			t.Fatalf("wildcard overflow captures[%d]: got %+v, want %s on itemOK", i, wMatches[0].Captures[i], name)
+		}
+	}
+	if wMatches[0].Captures[3].CaptureName != "id" || wMatches[0].Captures[3].Node != idOK {
+		t.Fatalf("wildcard overflow captures[3]: got %+v, want id on idOK", wMatches[0].Captures[3])
 	}
 }
 
@@ -4824,10 +5027,10 @@ func TestQueryNestedAlternativesQuantifiedAndNegatedFieldArms(t *testing.T) {
 	// 2. Quantified single-step arm [(identifier)+ (string)] @x inside a parent.
 	srcQuant := []byte("a b \"s\" true")
 	blkQuant := parent(14, true, []*Node{
-		leaf(1, true, 0, 1),   // a
-		leaf(1, true, 2, 3),   // b
-		leaf(15, true, 4, 7),  // "s"
-		leaf(3, true, 8, 12),  // true
+		leaf(1, true, 0, 1),  // a
+		leaf(1, true, 2, 3),  // b
+		leaf(15, true, 4, 7), // "s"
+		leaf(3, true, 8, 12), // true
 	}, []FieldID{0, 0, 0, 0})
 	treeQuant := NewTree(blkQuant, srcQuant, lang)
 
@@ -4981,10 +5184,10 @@ func TestQueryDefaultWorkBudgetAndLimitProbePreservesExhaustion(t *testing.T) {
 func TestQueryNineSupertypesAndMismatchedLanguageNamedness(t *testing.T) {
 	// 1. Subnode Exec with >=9 active supertype bits must not truncate the 9th/10th bit.
 	superLang := NewLanguage(&LanguageFields{
-		LanguageName:               "many_supers",
-		SymbolNames:        make([]string, 13),
-		SymbolMetadata:     make([]SymbolMetadata, 13),
-		SupertypeMapSlices: make([][2]uint16, 13),
+		LanguageName:        "many_supers",
+		SymbolNames:         make([]string, 13),
+		SymbolMetadata:      make([]SymbolMetadata, 13),
+		SupertypeMapSlices:  make([][2]uint16, 13),
 		SupertypeMapEntries: []Symbol{2},
 	})
 	superLang.symbolNames()[1] = "program"
@@ -5017,8 +5220,8 @@ func TestQueryNineSupertypesAndMismatchedLanguageNamedness(t *testing.T) {
 	// 2. Mismatched *Language: named identifier at ID 1 in langA must NOT match
 	// anonymous "+" at ID 1 in langB, and must remap to langB's named identifier at ID 3.
 	langA := NewLanguage(&LanguageFields{
-		LanguageName:        "lang_a",
-		SymbolNames: []string{"", "identifier", "program"},
+		LanguageName: "lang_a",
+		SymbolNames:  []string{"", "identifier", "program"},
 		SymbolMetadata: []SymbolMetadata{
 			{},
 			{SymbolName: "identifier", Visible: true, Named: true},
@@ -5026,8 +5229,8 @@ func TestQueryNineSupertypesAndMismatchedLanguageNamedness(t *testing.T) {
 		},
 	})
 	langB := NewLanguage(&LanguageFields{
-		LanguageName:        "lang_b",
-		SymbolNames: []string{"", "+", "program", "identifier"},
+		LanguageName: "lang_b",
+		SymbolNames:  []string{"", "+", "program", "identifier"},
 		SymbolMetadata: []SymbolMetadata{
 			{},
 			{SymbolName: "+", Visible: true, Named: false},
@@ -5036,8 +5239,8 @@ func TestQueryNineSupertypesAndMismatchedLanguageNamedness(t *testing.T) {
 		},
 	})
 	langC := NewLanguage(&LanguageFields{
-		LanguageName:        "lang_c",
-		SymbolNames: []string{"", "+", "program"},
+		LanguageName: "lang_c",
+		SymbolNames:  []string{"", "+", "program"},
 		SymbolMetadata: []SymbolMetadata{
 			{},
 			{SymbolName: "+", Visible: true, Named: false},

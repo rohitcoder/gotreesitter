@@ -79,7 +79,7 @@ func (tc *synthCursor) ParentNode() *synthNode {
 	}
 	return tc.stack[len(tc.stack)-2].node
 }
-func (tc *synthCursor) IsNull(n *synthNode) bool                  { return n == nil }
+func (tc *synthCursor) IsNull(n *synthNode) bool                   { return n == nil }
 func (tc *synthCursor) CurrentSubtreeIsRepetition() (uint16, bool) { return 0, false }
 func (tc *synthCursor) CurrentStatus() NodeStatus {
 	var st NodeStatus
@@ -105,14 +105,14 @@ func (tc *synthCursor) CurrentStatus() NodeStatus {
 	}
 	return st
 }
-func (tc *synthCursor) NodeSymbol(n *synthNode) uint16     { return tc.lang.PublicSymbol(n.sym) }
-func (tc *synthCursor) NodeType(n *synthNode) string       { return tc.lang.symbolName(n.sym) }
-func (tc *synthCursor) NodeIsNamed(n *synthNode) bool      { return n.named }
-func (tc *synthCursor) NodeIsMissing(n *synthNode) bool    { return n.missing }
-func (tc *synthCursor) NodeStartByte(n *synthNode) uint32  { return n.startByte }
-func (tc *synthCursor) NodeEndByte(n *synthNode) uint32    { return n.endByte }
-func (tc *synthCursor) NodeStartPoint(n *synthNode) Point  { return Point{Column: n.startByte} }
-func (tc *synthCursor) NodeEndPoint(n *synthNode) Point    { return Point{Column: n.endByte} }
+func (tc *synthCursor) NodeSymbol(n *synthNode) uint16    { return tc.lang.PublicSymbol(n.sym) }
+func (tc *synthCursor) NodeType(n *synthNode) string      { return tc.lang.symbolName(n.sym) }
+func (tc *synthCursor) NodeIsNamed(n *synthNode) bool     { return n.named }
+func (tc *synthCursor) NodeIsMissing(n *synthNode) bool   { return n.missing }
+func (tc *synthCursor) NodeStartByte(n *synthNode) uint32 { return n.startByte }
+func (tc *synthCursor) NodeEndByte(n *synthNode) uint32   { return n.endByte }
+func (tc *synthCursor) NodeStartPoint(n *synthNode) Point { return Point{Column: n.startByte} }
+func (tc *synthCursor) NodeEndPoint(n *synthNode) Point   { return Point{Column: n.endByte} }
 func (tc *synthCursor) HasChildWithField(n *synthNode, fid uint16) bool {
 	for _, ch := range n.children {
 		if ch.field == fid {
@@ -123,7 +123,7 @@ func (tc *synthCursor) HasChildWithField(n *synthNode, fid uint16) bool {
 }
 func (tc *synthCursor) SameNode(a, b *synthNode) bool { return a == b }
 
-func TestBuildFromASTOverflowCapturesAndNegatedFields(t *testing.T) {
+func TestBuildFromASTStepCaptureLimitAndNegatedFields(t *testing.T) {
 	lang := &Language{
 		SymbolCount: 4,
 		TokenCount:  2,
@@ -170,25 +170,33 @@ func TestBuildFromASTOverflowCapturesAndNegatedFields(t *testing.T) {
 	cur.Exec(q, newSynthCursor(lang, root), false)
 
 	var matches [][]string
+	var matchedIDs []int
 	for {
 		m, ok := cur.NextMatch()
 		if !ok {
 			break
 		}
 		var names []string
-		for _, capItem := range m.Captures {
+		for i, capItem := range m.Captures {
 			names = append(names, q.CaptureNameForID(uint32(capItem.Index)))
-			if capItem.Node != pairPass {
-				t.Fatalf("matched wrong node id=%d, want pairPass (id=1)", capItem.Node.id)
+			if i == 0 {
+				matchedIDs = append(matchedIDs, capItem.Node.id)
 			}
 		}
 		matches = append(matches, names)
 	}
-	if len(matches) != 1 {
-		t.Fatalf("matches: got %d, want 1", len(matches))
+	// C keeps only the first 8 negated fields (C/query.c:2732), so the
+	// 9th (f9) and 10th (f10) fields are not checked: all three pairs match.
+	if len(matches) != 3 {
+		t.Fatalf("matches: got %d, want 3", len(matches))
 	}
-	if !slices.Equal(matches[0], captures) {
-		t.Fatalf("captures: got %v, want %v", matches[0], captures)
+	if !slices.Equal(matchedIDs, []int{1, 2, 4}) {
+		t.Fatalf("matched nodes: got %v, want [1 2 4]", matchedIDs)
+	}
+	for _, names := range matches {
+		if !slices.Equal(names, captures[:3]) {
+			t.Fatalf("captures: got %v, want %v (C keeps at most MAX_STEP_CAPTURE_COUNT=3 captures per step)", names, captures[:3])
+		}
 	}
 }
 
@@ -377,7 +385,7 @@ func TestBuildFromASTWildcardRootSkipWithMaxStartDepthZero(t *testing.T) {
 
 func TestNodeStatusMoreThanEightSupertypes(t *testing.T) {
 	lang := &Language{
-		SymbolNames: make([]string, 20),
+		SymbolNames:    make([]string, 20),
 		SymbolMetadata: make([]SymbolMetadata, 20),
 	}
 	lang.SymbolNames[1] = "leaf"
@@ -548,5 +556,41 @@ func TestAttemptWorkBudgetDoesNotTruncateLargeOrdinaryQuery(t *testing.T) {
 	}
 	if cur16.DidExceedMatchLimit() {
 		t.Fatal("16-pattern wide parent set DidExceedMatchLimit=true, want false")
+	}
+}
+
+// TestBuildFromASTEmptyStepsPatternMatchesPerNode covers Finding 12's
+// lowering half: a zero-step pattern's DONE step must enter the pattern
+// map (C/query.c:3094-3145) so the cursor yields one capture-less match
+// per node, mirroring Compile's zero-step handling
+// (TestZeroStepPatternCursorMatchesPerNode in termination_test.go).
+func TestBuildFromASTEmptyStepsPatternMatchesPerNode(t *testing.T) {
+	lang := minimalTestLanguage()
+	q := BuildFromAST(lang, nil, []LowerPattern{{}})
+	if q.PatternCount() != 1 {
+		t.Fatalf("PatternCount = %d, want 1", q.PatternCount())
+	}
+	root := terminationTree(6, 1, 2)
+	cur := NewGenericCursor[*synthNode, *synthCursor]()
+	cur.Exec(q, newSynthCursor(lang, root), false)
+	matches := 0
+	for {
+		m, ok := cur.NextMatch()
+		if !ok {
+			break
+		}
+		matches++
+		if matches > 3 {
+			t.Fatalf("cursor yielded more than 3 matches on a 3-node tree")
+		}
+		if m.PatternIndex != 0 {
+			t.Fatalf("match pattern index = %d, want 0", m.PatternIndex)
+		}
+		if len(m.Captures) != 0 {
+			t.Fatalf("match captures = %d, want 0", len(m.Captures))
+		}
+	}
+	if matches != 3 {
+		t.Fatalf("cursor matches = %d, want 3 (one per node: root + 2 children)", matches)
 	}
 }

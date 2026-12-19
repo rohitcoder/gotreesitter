@@ -93,7 +93,7 @@ externals list this honest.
 
 ### The interface
 
-From `language.go`:
+From `external.go`:
 
 ```go
 type ExternalScanner interface {
@@ -106,7 +106,7 @@ type ExternalScanner interface {
 ```
 
 Here is the lifecycle, as the runtime actually drives it
-(`ccore_scanner.go` and `internal/ccore`):
+(`internal/engine/ccore_scanner.go` and `internal/ccore/scanner.go`):
 
 - The runtime calls `Create` when it initializes a token source for a
   parse; the returned payload is passed to every other method. Use a
@@ -114,17 +114,18 @@ Here is the lifecycle, as the runtime actually drives it
   payload type.
 - The runtime calls `Destroy` when it closes or resets the token source.
 - `Serialize(payload, buf) int` writes scanner state into `buf` and returns
-  the byte count. The runtime hands you a 4096-byte buffer
-  (`externalScannerSerializationBufferSize`) — larger than C's 1024 — and
-  snapshots state around retries and, when checkpoints are enabled, **after
-  external tokens**. Keep `Serialize` allocation-free and cheap.
+  the byte count. The runtime hands you a 1024-byte buffer
+  (`extSerializationBufferSize` in `internal/ccore/scanner.go`), the same
+  size as C's `TREE_SITTER_SERIALIZATION_BUFFER_SIZE`. Keep `Serialize`
+  allocation-free and cheap.
   `Deserialize` restores from a snapshot, which may be empty; treat an
   empty snapshot as a reset to initial state.
 - `Scan` returns true if it recognized a token. On true, the runtime reads
   the result from the lexer (symbol + span). On false, the runtime
-  discards position effects and restores the serialized start state by
-  default. Implement `FailureStateRetainingExternalScanner` only when the
-  failed-scan state change is required by the next scan.
+  discards position effects. Like C, the core calls `Deserialize` with
+  the state of the last external token before every `Scan`, and calls
+  `Serialize` only after a `Scan` that returns true. A failed scan
+  therefore never carries state into the next scan.
 
 ### The dual numbering contract (differs from C!)
 
@@ -203,10 +204,6 @@ func (s *PawnScanner) Destroy(any)                           {}
 func (s *PawnScanner) Serialize(payload any, buf []byte) int { return 0 }
 func (s *PawnScanner) Deserialize(payload any, buf []byte)   {}
 
-// Stateless scanners can safely opt into both fast paths.
-func (s *PawnScanner) SupportsIncrementalReuse() bool    { return true }
-func (s *PawnScanner) PreservesStateOnScanFailure() bool { return true }
-
 func (s *PawnScanner) Scan(payload any, lx *gts.ExternalLexer, valid []bool) bool {
     if valid[tokCallbackSignatureStart] && scanCallbackSignatureStart(lx) {
         lx.SetResultSymbol(s.syms[tokCallbackSignatureStart])
@@ -255,16 +252,18 @@ func scanCallbackSignatureStart(lx *gts.ExternalLexer) bool {
     // then ">", then reject if the line effectively ends (EOF/'\n'/';'/line
     // comment) — consuming freely, because the mark already froze the span.
     // Port the C control flow 1:1; do not "simplify" the reject conditions.
-    ...
+    // ... (validation elided)
     return true
 }
+
+func scanStatementLineTerminator(lx *gts.ExternalLexer) bool { return false } // elided; port the C control flow
 ```
 
 Gate every branch on `valid[...]`. The runtime computes `validSymbols` from
 the grammar tables — for grammargen-built languages, through the
 `Language.ExternalLexStates` table (built automatically when the grammar
-has externals; it mirrors C's `ts_external_scanner_states`), unioned
-across all live GLR stacks when the parse has forked (`SetGLRStates`).
+has externals; it mirrors C's `ts_external_scanner_states`). Each GLR
+stack version lexes with the row of its own parse state, as in C.
 Returning a symbol that is not valid in the current state is
 undefined-behavior territory: at best it gets pruned, at worst it triggers
 an error cascade.
@@ -300,89 +299,82 @@ need to move a scanner between two Languages with different symbol
 numbering, use the public remapper:
 `gotreesitter.AdaptExternalScannerByExternalOrder(sourceLang, targetLang)`.
 
-### Optional capability interfaces
+### Optional capability methods
 
-- `IncrementalReuseExternalScanner` (`SupportsIncrementalReuse() bool`):
-  declare true only if reusing subtrees across edits is safe for your
-  state. Stateless scanners: yes. Returning false is an explicit opt-out;
-  not implementing the interface is also treated as uncertified and fails
-  closed. Python returns true after complete checkpoint restoration; Mojo and
-  Starlark still return false.
-- `CheckpointedExternalScanner` (`UsesExternalScannerCheckpoints() bool`):
-  declare true only when every non-empty `Serialize` result is a complete,
-  collision-free encoding of the payload values that can affect a later scan.
-  A reachable state may return zero when it cannot be represented exactly;
-  zero means "checkpoint absent" and reuse fails closed at that boundary. The
-  empty payload itself must have a non-empty encoding so it is distinguishable
-  from absence. Reuse compares the live start state and restores the recorded
-  end state. SQL, CMake, HTML, Vue, Svelte, and Python use this route; Mojo and
-  Starlark record checkpoints but still opt out of reuse. The shared HTML-family
-  tag encoding is exact and fails closed when depth, custom-name length, or
-  buffer capacity cannot represent the complete state. Vue and Svelte were
-  compared with their pinned C scanners call by call (`cmd/scannercert`, the
-  scandiff harness) before they opted in, including Svelte's raw-text and
-  expression-block scans.
-  Python counts indentation with the `uint16` counter used by the locked
-  `tree-sitter-python` commit `26855eabccb19c6abf499fbc5b8dc7cc9ab8bc64`.
-  Its checkpoint bytes are ephemeral snapshots; compact materialization copies
-  them into tree sidecars before the parser-core store is released. Do not
-  retain checkpoint IDs or buffer pointers across that boundary.
-- `IncrementalPrefixFrontierExternalScanner`
-  (`RequiresIncrementalPrefixFrontierProof() bool`): require a fresh parse
-  after a changed-length or changed-point edit before the second top-level
-  sibling. Use this only when scanner state depends on the old reduction
-  frontier. Python enables it for indentation ownership. Other certified
-  checkpoint scanners keep their existing reuse contracts.
-- `ErrorTreeIncrementalReuseExternalScanner`
-  (`SupportsIncrementalReuseFromErrorTree() bool`): an optional narrower gate
-  for a scanner whose clean-tree checkpoints are certified but whose recovery
-  ownership is not. HTML currently returns false, so changed edits over an
-  error-bearing old HTML tree take a fresh-parse fallback.
-- `CheckpointlessExternalScannerReuse`
-  (`AllowsIncrementalReuseWithoutCheckpoint() bool`): an exceptional second
-  proof that a checkpoint-enabled scanner can safely reuse a node whose
-  checkpoint is absent. Most stateful scanners must not implement it; absence
-  then fails closed. CMake is the current built-in consumer.
-- `FailurePreservingExternalScanner` (`PreservesStateOnScanFailure() bool`):
-  declare true if `Scan` returning false never mutated the payload — this
-  lets the runtime skip defensive state snapshots on the hot path.
-- `FailureStateRetainingExternalScanner` (`RetainsStateOnScanFailure() bool`):
-  declare true only when a failed scan changes serialized state that the next
-  scan must read. The runtime records that actual end state at an internal
-  token boundary. No built-in scanner uses this route now (Swift's earlier port
-  did, for a carried trivia rune that the pinned C scanner does not have).
-  Retention takes precedence if a scanner reports both failure capabilities. Each
-  alternate retry starts from the original snapshot. If all retries fail, only
-  the terminal failed attempt remains live.
+Some built-in scanners define optional capability methods:
+
+- `SupportsIncrementalReuse() bool`
+- `UsesExternalScannerCheckpoints() bool`
+- `ExternalScannerIsStateless() bool`
+- `PreservesStateOnScanFailure() bool`
+- `SupportsIncrementalReuseFromErrorTree() bool`
+- `AllowsIncrementalReuseWithoutCheckpoint() bool`
+- `RetainsStateOnScanFailure() bool`
+- `RequiresIncrementalPrefixFrontierProof() bool`
+
+There are no named interface types declaring these methods for external
+scanners today. (The `SupportsIncrementalReuse` interfaces in
+`internal/engine/parser_api.go` and `internal/engine/token_source_host.go`
+are for token sources, not external scanners; see
+[Token-source behavior](#token-source-behavior) below.) The parse runtime
+does not read any of these methods on an external scanner, so defining or
+not defining one neither enables nor disables incremental reuse,
+checkpointing, or failure-state handling at parse time.
+
+`cmd/scannercert` reads five of these declarations. Its certification code
+(`cmd/scannercert/internal/scannercert/certify.go`, in `declared`) records
+each one in the report's `declared` object as `"true"`, `"false"`, or
+`"absent"` when the scanner does not implement it:
+`SupportsIncrementalReuse` (`incremental_reuse`),
+`UsesExternalScannerCheckpoints` (`checkpointed`),
+`ExternalScannerIsStateless` (`stateless`),
+`PreservesStateOnScanFailure` (`preserves_state_on_failure`), and
+`RetainsStateOnScanFailure` (`retains_state_on_failure`). It also records
+`failure_contract`, derived by `analyze.go`'s `failureContractOf` from the
+two failure-state methods: `retained` if `RetainsStateOnScanFailure` is
+true (retention wins if both are true), else `preserved` if
+`PreservesStateOnScanFailure` is true, else the default `restored`.
+
+That failure contract is what `cmd/scannercert` uses to
+classify replay behaviour: in `analyze.go` it decides whether a rejected
+`Scan` that changed the serialized state is a finding (`preserved`:
+`failed-scan-state`, which fails checks and so affects the verdict) or an
+informational difference the verdict ignores (`retained` or `restored`:
+`failed-scan-state-allowed`), and, for eligible calls, which snapshot a
+restore after a rejected scan is expected to return (the state after the
+rejection for `preserved`, the recorded pre-scan state otherwise). By
+contrast, no `cmd/scannercert` verdict checks `SupportsIncrementalReuse`,
+`UsesExternalScannerCheckpoints`, or `ExternalScannerIsStateless` against
+observed behaviour: those three are recorded in `declared` only and do not
+affect the checks or the verdict. `SupportsIncrementalReuseFromErrorTree`
+and `AllowsIncrementalReuseWithoutCheckpoint` are read by nothing outside
+method definitions and tests, and neither is
+`RequiresIncrementalPrefixFrontierProof`.
+
+The method definitions that remain are still true as declarations. For
+example, Python defines `SupportsIncrementalReuse`, `UsesExternalScannerCheckpoints`,
+and `PreservesStateOnScanFailure` as true, and also defines
+`RequiresIncrementalPrefixFrontierProof`; Mojo and Starlark define
+`SupportsIncrementalReuse` as false while defining
+`UsesExternalScannerCheckpoints` as true; HTML defines
+`SupportsIncrementalReuseFromErrorTree` as false; CMake defines
+`AllowsIncrementalReuseWithoutCheckpoint` as true.
+
+Whether the core may reuse a tree incrementally is decided by the grammar's
+certificate instead: `testdata/ccore_certificates.json` records the mode
+bits each grammar blob is certified for, including the incremental and
+error-tree reuse bits (`internal/ccore/certified`), and `cmd/ccorecert`
+renders those records into `internal/ccore/certified/gen.go`.
 
 ### Incremental reuse
 
-On `internal/ccore`, all **206/206** built-in grammars (including all **118**
-with external scanners) use C-faithful serialized scanner checkpoints for
-incremental reuse — see
+On `internal/ccore`, all **206/206** built-in grammars are certified for
+incremental reuse, and the **118** with external scanners reuse
+C-faithful serialized scanner state — see
 [Registering a port for the C-faithful core](#registering-a-port-for-the-c-faithful-core),
 `testdata/ccore_certificates.json`, and [grammar-dashboard.md](grammar-dashboard.md).
 
 ## Hard-learned behavioral contracts
-
-### Unreleased byte-equivalence contract
-
-`ASCIIEquivalenceExternalScanner` declares interchangeable ASCII bytes for
-bounded token-invariant reuse. Zero means unknown. Equal nonzero classes certify
-substitutions in every surrounding source, at every scan origin.
-
-For every payload and valid-symbol mask, substitutions must preserve:
-
-- Scan success and failure.
-- Cursor positions, marks, and result symbols.
-- Final scanner state, including state absent from serialization.
-- The maximum examined source position.
-
-The classification must remain pure and immutable for each scanner binding.
-Return zero for non-ASCII bytes. This contract does not certify statelessness
-or general subtree reuse. The parser also authenticates internal lexer reads
-and source-sensitive parser rules before it permits token-invariant reuse.
-Unknown custom token-source coverage requires reparsing.
 
 ### Token-source behavior
 
@@ -399,7 +391,7 @@ token source skipped horizontal whitespace instead of emitting the
 grammar's `_whitespace` extra. C shifts whitespace extras, which advances
 the parse position, so when error recovery re-lexed, the Go anchor sat one
 byte behind C's and the ERROR spans diverged. The fix and its rationale
-are preserved as a comment in `grammars/authzed_lexer.go` ("Emit it the
+are preserved as a comment in `grammars/runtime/authzed_lexer.go` ("Emit it the
 same way instead of silently skipping, so error recovery re-lexes at the
 true content byte"). For external scanners, the same rule applies
 differently: use `Advance(skip=true)` only for bytes the grammar genuinely
@@ -474,7 +466,7 @@ exported names, so out-of-tree types satisfy them):
 - [ ] Test **error inputs**, not just clean ones. Recovery is where (a),
       (b), and (c) show up, and it is the least-tested path in every port.
 - [ ] If the scanner holds state: confirm `Serialize` → `Deserialize` →
-      `Serialize` reaches a fixed point, and confirm the state fits 4096
+      `Serialize` reaches a fixed point, and confirm the state fits 1024
       bytes at your worst nesting depth.
 - [ ] If any token can be zero-width: confirm the parser makes progress on
       adversarial inputs (the runtime caps consecutive zero-width tokens,
@@ -484,7 +476,7 @@ exported names, so out-of-tree types satisfy them):
 
 ## Registering a port for the C-faithful core
 
-`internal/ccore` serves a grammar with an external scanner only when the port is registered with `scanmode.RegisterScanner` (see the `init` functions in `grammars/runtime/*_scanner.go`). All **118** built-in grammars with external scanners are now registered and certified on `internal/ccore`: `TestEveryRegisteredLanguageBinds` in `internal/ccore/bind/bindall` enforces that every registered built-in language binds (`206 / 206` bound, `0` refused in default builds; `202 / 202` bound, `0` refused with `-tags gotreesitter_no_copyleft`) while a synthetic unregistered scanner is still refused fail-closed.
+Built-in ports register with `scanmode.RegisterScanner` from `register<Name>Scanner`, which `Register<Name>Support` in `grammars/runtime` calls once. All **118** built-in grammars with external scanners are registered and certified on `internal/ccore`: `TestEveryRegisteredLanguageBinds` in `internal/ccore/bind/bindall` checks that every registered built-in language binds (`206 / 206` in default builds; `202 / 202` with `-tags gotreesitter_no_copyleft`), that an unregistered custom scanner also binds, and that a typed-nil scanner is refused.
 
 Register any new or updated port only after the scanner differential test shows that it does what the pinned C scanner does, call by call. The test compiles the C scanner with the C runtime's own lexer and drives both scanners with the same calls:
 

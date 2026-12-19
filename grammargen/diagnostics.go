@@ -150,6 +150,10 @@ func buildLexModeMissingRecoveryTokensFunc(ctx context.Context, tables *LRTables
 	}
 }
 
+// The follow index built below is empty for tables built by this package
+// because the LR builder writes nonterminal transitions to GotoTable only
+// (lr.go), so the widening does not run; turning it on changes the lex
+// tables of most grammars and is proposed separately.
 func buildFollowTokensFunc(tables *LRTables, tokenCount int) func(int) []int {
 	if tables == nil {
 		return nil
@@ -649,10 +653,6 @@ func intSliceKey(values []int) string {
 	return b.String()
 }
 
-func useForcedBroadLexFallback() bool {
-	return os.Getenv("GTS_GRAMMARGEN_FORCE_BROAD_LEX") == "1"
-}
-
 func suppressAfterWhitespaceSymbols(g *Grammar, ng *NormalizedGrammar) map[int]bool {
 	if g == nil || g.Name != "elixir" || ng == nil {
 		return nil
@@ -1032,6 +1032,29 @@ func checkEmptyChoice(r *Rule, ruleName string, warnings *[]string) {
 	if r == nil {
 		return
 	}
+	if r.Kind == RuleChoice {
+		blankCount := 0
+		nonBlankCount := 0
+		for _, child := range r.Children {
+			if child == nil {
+				continue
+			}
+			if child.Kind == RuleBlank {
+				blankCount++
+			} else {
+				nonBlankCount++
+			}
+		}
+		// A single blank alongside other alternatives is the encoding of
+		// optional(x) (CHOICE[x, BLANK] in grammar.json), not a mistake.
+		// Warn only when there is at least one blank and no non-blank
+		// alternative at all, or when two or more blank alternatives are
+		// present. An empty Choice() has no blanks, so it is not warned on:
+		// the Blank() advice does not apply to a childless choice.
+		if (blankCount > 0 && nonBlankCount == 0) || blankCount >= 2 {
+			*warnings = append(*warnings, fmt.Sprintf("rule %q has a blank choice with no non-blank alternative or multiple blank alternatives; use Optional instead of Choice(..., Blank())", ruleName))
+		}
+	}
 	for _, child := range r.Children {
 		checkEmptyChoice(child, ruleName, warnings)
 	}
@@ -1111,6 +1134,111 @@ func GenerateWithReport(g *Grammar) (*GenerateReport, error) {
 	})
 }
 
+// grammarWithLegacyFoldedPatterns returns a copy of g in which every
+// RulePattern whose Flags contain "i" is replaced by
+// Pat(makeCaseInsensitivePattern(Value)), with the flags cleared. The
+// legacy passes (Normalize and the builders downstream of it) read pattern
+// Values as pre-folded patterns and use the Value itself as the terminal
+// identity, so they must see exactly the rules the old import produced.
+// The copy is made copy-on-write: subtrees with no flagged pattern keep
+// their original nodes, and the caller's grammar is never changed. A
+// grammar with no flagged pattern is returned unchanged.
+func grammarWithLegacyFoldedPatterns(g *Grammar) *Grammar {
+	if g == nil {
+		return nil
+	}
+	out := *g
+	changed := false
+	if len(g.Rules) > 0 {
+		rules := make(map[string]*Rule, len(g.Rules))
+		for name, rule := range g.Rules {
+			folded := foldPatternFlagsForLegacy(rule)
+			if folded != rule {
+				changed = true
+			}
+			rules[name] = folded
+		}
+		out.Rules = rules
+	}
+	if len(g.Extras) > 0 {
+		extras := make([]*Rule, len(g.Extras))
+		for i, rule := range g.Extras {
+			folded := foldPatternFlagsForLegacy(rule)
+			if folded != rule {
+				changed = true
+			}
+			extras[i] = folded
+		}
+		out.Extras = extras
+	}
+	if len(g.Externals) > 0 {
+		externals := make([]*Rule, len(g.Externals))
+		for i, rule := range g.Externals {
+			folded := foldPatternFlagsForLegacy(rule)
+			if folded != rule {
+				changed = true
+			}
+			externals[i] = folded
+		}
+		out.Externals = externals
+	}
+	if len(g.ReservedWordSets) > 0 {
+		sets := make([]ReservedWordSet, len(g.ReservedWordSets))
+		for i, set := range g.ReservedWordSets {
+			sets[i].Name = set.Name
+			if len(set.Rules) > 0 {
+				rules := make([]*Rule, len(set.Rules))
+				for j, rule := range set.Rules {
+					folded := foldPatternFlagsForLegacy(rule)
+					if folded != rule {
+						changed = true
+					}
+					rules[j] = folded
+				}
+				sets[i].Rules = rules
+			}
+		}
+		out.ReservedWordSets = sets
+	}
+	if !changed {
+		return g
+	}
+	return &out
+}
+
+// foldPatternFlagsForLegacy folds one rule tree for the legacy passes,
+// copying only the nodes on a path to a flagged pattern.
+func foldPatternFlagsForLegacy(r *Rule) *Rule {
+	if r == nil {
+		return nil
+	}
+	if r.Kind == RulePattern {
+		if strings.Contains(r.Flags, "i") {
+			return Pat(makeCaseInsensitivePattern(r.Value))
+		}
+		return r
+	}
+	var newChildren []*Rule
+	for i, c := range r.Children {
+		fc := foldPatternFlagsForLegacy(c)
+		if fc != c {
+			if newChildren == nil {
+				newChildren = make([]*Rule, len(r.Children))
+				copy(newChildren, r.Children[:i])
+			}
+		}
+		if newChildren != nil {
+			newChildren[i] = fc
+		}
+	}
+	if newChildren == nil {
+		return r
+	}
+	cp := *r
+	cp.Children = newChildren
+	return &cp
+}
+
 // generateWithReportCtx is like generateWithReport but threads a context
 // through LR table construction for cancellation support. When the context
 // is cancelled, the LR builder aborts promptly and returns an error.
@@ -1121,6 +1249,10 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 	if g.TableBuilder != "" {
 		return generateWithTableBuilder(bgCtx, g, opts)
 	}
+	// The legacy passes expect the pre-folded pattern that import used to
+	// produce; fold a copy so the caller's grammar keeps its flags.
+	g = grammarWithLegacyFoldedPatterns(g)
+
 	report := &GenerateReport{}
 	trace := newPhaseTrace(g)
 
@@ -1202,10 +1334,25 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 					len(splitCandidates), extTokenCandidates, dirBCandidates)
 			}
 
+			// Comparable baseline: the tables are already post-resolution,
+			// so a second resolver pass on unchanged tables would diagnose
+			// exactly the retained GLR rows. Counting raw first-pass
+			// diagnostics (which include deterministic conflicts the first
+			// pass resolved to a single action) against that second pass
+			// would manufacture a false improvement on an unchanged rebuild.
+			comparableConflictsBefore := glrBefore
+			beforeRowSigs := conflictRowSignatures(tables, diags)
+
 			sr := &splitReport{CandidatesFound: len(splitCandidates)}
-			sr.ConflictsBefore = len(diags)
+			sr.ConflictsBefore = comparableConflictsBefore
 			statesBefore := tables.StateCount
-			splitCount, splitErr := localLR1Rebuild(tables, ng, lrCtx, splitCandidates, 200)
+			splitCount, succeededCandidates, splitErr := localLR1RebuildDetailed(tables, ng, lrCtx, splitCandidates, 200)
+			extTokenSplitSucceeded := false
+			for _, c := range succeededCandidates {
+				if c.reason == "hidden external token in merged LALR state" {
+					extTokenSplitSucceeded = true
+				}
+			}
 			sr.StatesSplit = splitCount
 			sr.NewStatesAdded = tables.StateCount - statesBefore
 			sr.Error = splitErr
@@ -1231,8 +1378,7 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 			sr.GLRBefore = glrBefore
 			sr.GLRAfter = glrAfter
 
-			keepSplit := glrAfter < glrBefore || len(diagsAfter) < len(diags) ||
-				(extTokenCandidates > 0 && splitCount > 0)
+			keepSplit := splitImprovementKeepsSplit(splitCount, glrBefore, glrAfter, extTokenSplitSucceeded)
 
 			if !keepSplit {
 				tables, _, err = buildLRTablesInternal(bgCtx, ng, false)
@@ -1249,9 +1395,9 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 				sr.ConflictsAfter = sr.ConflictsBefore
 				sr.GLRAfter = sr.GLRBefore
 				sr.Error = fmt.Errorf("rollback: conflicts %d -> %d, GLR conflicts %d -> %d (not reduced)",
-					len(diags), len(diagsAfter), glrBefore, glrAfter)
+					comparableConflictsBefore, len(diagsAfter), glrBefore, glrAfter)
 			} else if opts.includeDiagnostics {
-				report.Conflicts = diagsAfter
+				report.Conflicts = mergeSplitDiagnostics(diags, diagsAfter, beforeRowSigs, tables)
 				report.SplitCandidates = newSplitOracle(diagsAfter, prov, tables, ng).candidates()
 			}
 			if opts.includeDiagnostics {
@@ -1330,57 +1476,51 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 	patternSyms := patternTerminalSymSet(ng)
 	zeroWidthSyms := zeroWidthTerminalSymSet(ng)
 	skipExtras := computeSkipExtras(ng)
+	// A bare "\x00" terminal is C's NUL character, not an empty token. The
+	// tree-sitter generator rejects a token that matches the empty string
+	// (expand_tokens.rs), expands "\0" to a transition on character 0, and
+	// gives every lex state where the end token is valid an end-of-input arm
+	// (build_lex_table.rs populate_state; render.rs add_lex_state renders it
+	// as "if (eof) ADVANCE(n)"). Without explicitEOF, nfa.go buildString
+	// makes the NUL string an empty token and the lex states get no
+	// end-of-input arm, so internal/ccore lexes the empty token where the
+	// end token belongs. With explicitEOF, buildLexDFA matches the NUL
+	// terminal on a NUL byte and adds the arms.
+	explicitEOF := g.ExplicitLexerEOF || hasBareNULTerminal(ng.Terminals)
 
 	var lexModes []lexModeSpec
 	var stateToMode []int
 	var afterWSModes []afterWSModeEntry
 	endPhase = trace.start("compute_lex_modes", map[string]any{"states": tables.StateCount, "tokens": tokenCount})
-	if useForcedBroadLexFallback() {
-		// Escape hatch only. The broad DFA is much faster to build for huge
-		// grammars, but it is not parser-correct for languages that rely on
-		// stateful contextual lexing such as C# and COBOL.
-		allSyms := make(map[int]bool)
-		for _, t := range ng.Terminals {
-			allSyms[t.SymbolID] = true
-		}
-		for _, e := range ng.ExtraSymbols {
-			if e > 0 && e < tokenCount {
-				allSyms[e] = true
-			}
-		}
-		lexModes = []lexModeSpec{{validSymbols: allSyms, skipWhitespace: true, explicitEOF: g.ExplicitLexerEOF, acceptEnd: g.ExplicitLexerEOF}}
-		stateToMode = make([]int, tables.StateCount)
-	} else {
-		lexModes, stateToMode, afterWSModes, err = computeLexModesWithContext(bgCtx,
-			tables.StateCount,
-			tokenCount,
-			func(state, sym int) bool {
-				if acts, ok := tables.ActionTable[state]; ok {
-					if entry, ok := acts[sym]; ok && len(entry) > 0 {
-						return true
-					}
+	lexModes, stateToMode, afterWSModes, err = computeLexModesWithContext(bgCtx,
+		tables.StateCount,
+		tokenCount,
+		func(state, sym int) bool {
+			if acts, ok := tables.ActionTable[state]; ok {
+				if entry, ok := acts[sym]; ok && len(entry) > 0 {
+					return true
 				}
-				return false
-			},
-			stringPrefixExtensions,
-			ng.ExtraSymbols,
-			tables.ExtraChainStateStart,
-			immediateTokens,
-			ng.ExternalSymbols,
-			ng.WordSymbolID,
-			keywordSet,
-			termPatSyms,
-			buildLexModeFollowTokensFunc(tables, tokenCount, ng, keywordSet, g.RecoveryLookaheadTokens...),
-			buildLexModeMissingRecoveryTokensFunc(bgCtx, tables, tokenCount, ng.Terminals, skipExtras, ng, keywordSet, g.RecoveryLookaheadTokens...),
-			suppressAfterWhitespaceSymbols(g, ng),
-			patternSyms,
-			zeroWidthSyms,
-			g.ExplicitLexerEOF,
-		)
-		if err != nil {
-			endPhase(map[string]any{"error": true})
-			return nil, fmt.Errorf("compute lex modes: %w", err)
-		}
+			}
+			return false
+		},
+		stringPrefixExtensions,
+		ng.ExtraSymbols,
+		tables.ExtraChainStateStart,
+		immediateTokens,
+		ng.ExternalSymbols,
+		ng.WordSymbolID,
+		keywordSet,
+		termPatSyms,
+		buildLexModeFollowTokensFunc(tables, tokenCount, ng, keywordSet, g.RecoveryLookaheadTokens...),
+		buildLexModeMissingRecoveryTokensFunc(bgCtx, tables, tokenCount, ng.Terminals, skipExtras, ng, keywordSet, g.RecoveryLookaheadTokens...),
+		suppressAfterWhitespaceSymbols(g, ng),
+		patternSyms,
+		zeroWidthSyms,
+		explicitEOF,
+	)
+	if err != nil {
+		endPhase(map[string]any{"error": true})
+		return nil, fmt.Errorf("compute lex modes: %w", err)
 	}
 	// Recovery has no valid parser context. Keep its fixed terminals separate
 	// from ordinary modes: making '=' available in a block-start mode, for
@@ -1391,10 +1531,9 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 		lexModes = append(lexModes, errorRecoveryLexMode(lexModes[stateToMode[0]], ng.Terminals))
 	}
 	endPhase(map[string]any{
-		"lex_modes":       len(lexModes),
-		"state_modes":     len(stateToMode),
-		"after_ws_modes":  len(afterWSModes),
-		"forced_fallback": useForcedBroadLexFallback(),
+		"lex_modes":      len(lexModes),
+		"state_modes":    len(stateToMode),
+		"after_ws_modes": len(afterWSModes),
 	})
 
 	endPhase = trace.start("build_lex_dfa", map[string]any{"lex_modes": len(lexModes), "terminals": len(ng.Terminals), "extras": len(ng.ExtraSymbols)})
@@ -1456,7 +1595,7 @@ func generateWithReportCtx(bgCtx context.Context, g *Grammar, opts reportBuildOp
 			})
 		}
 	}
-	if g.ExplicitLexerEOF {
+	if explicitEOF {
 		for _, terminal := range ng.Terminals {
 			if !isBareNUL(terminal.Rule) {
 				continue

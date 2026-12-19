@@ -31,6 +31,7 @@ const (
 type Rule struct {
 	Kind     RuleKind
 	Value    string  // literal/pattern/symbol/field/alias/reserved context/named prec
+	Flags    string  // the `flags` of a `PATTERN` in `grammar.json` (tree-sitter keeps only `i`); empty for every other kind
 	Children []*Rule // sub-rules
 	Prec     int     // precedence value (used when Value == "" on prec rules)
 	Named    bool    // for alias: whether the alias is a named node
@@ -86,7 +87,7 @@ type Grammar struct {
 	Tests                                      []TestCase    // embedded test cases
 	EffectiveProductionMetadata                bool          // Intern effective aliases and inherited fields by first completed LR item.
 	ExternalLexerOnly                          bool          // the external scanner owns tokens and whitespace, leaving unconditional builtin end
-	ExplicitLexerEOF                           bool          // encode C-style EOF transitions and treat a bare NUL terminal as a byte
+	ExplicitLexerEOF                           bool          // encode C-style EOF transitions and treat a bare NUL terminal as a byte; a grammar with a bare NUL terminal is built this way even when this is false
 	CCompatibleParseActions                    bool          // order shifts last and honor precedence in derived keyword conflicts
 	AllExternalTokensInRecovery                bool          // enable every external scanner token in the error lexer state
 	SeparateErrorLexMode                       bool          // emit an error-state lexer with non-initial fixed terminals
@@ -113,7 +114,8 @@ type Grammar struct {
 	PreserveHiddenChoicePassthrough            []string      // hidden choice rules whose single-symbol reductions must not be flattened away
 	Version                                    [3]uint8      // the grammar's semantic version (major, minor, patch; tree-sitter.json); the tree-sitter table builder writes it into the Language
 	TableBuilder                               string        // "" builds tables with the legacy passes; TableBuilderTreeSitter builds them with internal/tablebuild
-	TableBuilderExactEOF                       bool          // with TableBuilderTreeSitter, set each lex state's EOF edge from exact C OnEOF (including ADVANCE_MAP(0, ...))
+	TableBuilderExactEOF                       bool          // no effect: the tree-sitter builder now always writes C's end-of-input step (including ADVANCE_MAP(0, ...)); kept as exported API
+	PreservePrimaryStateIDs                    bool          // keep tablebuild's ts_primary_state_ids in encoded blobs so query analysis matches C without partition-refinement drift
 	WantsForest                                bool          // opt this grammar's assembled Language into the GSS-forest GLR fast path (see gotreesitter.Language.WantsForest)
 }
 
@@ -192,6 +194,11 @@ func Str(s string) *Rule {
 // Pat creates a regex pattern rule.
 func Pat(pattern string) *Rule {
 	return &Rule{Kind: RulePattern, Value: pattern}
+}
+
+// PatFlags creates a regex pattern rule with `grammar.json` pattern flags.
+func PatFlags(pattern, flags string) *Rule {
+	return &Rule{Kind: RulePattern, Value: pattern, Flags: flags}
 }
 
 // Sym creates a symbol reference rule.

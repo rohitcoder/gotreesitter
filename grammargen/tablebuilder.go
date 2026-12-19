@@ -38,12 +38,10 @@ func generateWithTableBuilder(bgCtx context.Context, g *Grammar, opts reportBuil
 	if err != nil {
 		return nil, fmt.Errorf("export grammar.json: %w", err)
 	}
+	// The builder always writes C's end-of-input step; TableBuilderExactEOF
+	// has no effect and is kept only as exported API.
 	var lang *gotreesitter.Language
-	if g.TableBuilderExactEOF {
-		lang, err = tablebuild.BuildLanguageExactEOF(text, g.Name, tableBuilderABI)
-	} else {
-		lang, err = tablebuild.BuildLanguage(text, g.Name, tableBuilderABI)
-	}
+	lang, err = tablebuild.BuildLanguage(text, g.Name, tableBuilderABI)
 	if err != nil {
 		return nil, fmt.Errorf("tablebuild: %w", err)
 	}
@@ -57,7 +55,7 @@ func generateWithTableBuilder(bgCtx context.Context, g *Grammar, opts reportBuil
 	// (GenerateLanguageForC sets disableLexStateMinimize && !includeBlob), so
 	// ts_primary_state_ids carries the real canonical state map instead of
 	// falling back to identity.
-	keepPrimaryStateIDs := opts.disableLexStateMinimize && !opts.includeBlob
+	keepPrimaryStateIDs := (opts.disableLexStateMinimize && !opts.includeBlob) || g.PreservePrimaryStateIDs
 	finishBlobLanguage(lang, keepPrimaryStateIDs)
 	report := &GenerateReport{
 		Language:    lang,

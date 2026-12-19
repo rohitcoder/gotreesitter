@@ -30,7 +30,7 @@
 #   GRAD <language> item=<n> <pass|fail|n/a> <numbers> [first failing input]
 # A check that did not run prints n/a with the reason; n/a does not pass in
 # gate mode.
-# --report --census may set CCORE_VIEWS=0|1.
+# --report --census may set CCORE_VIEWS=1 (0 is unsupported: views are unified).
 # All other runs reject CCORE_VIEWS and use the build default.
 # GTS_ADMISSION_CANDIDATE is unset so it cannot change the default route.
 #
@@ -57,10 +57,21 @@
 #     (also under -race), store bound: over 300 edits the live record slots (handed out
 #     and not free) settle by edit 100 (later edits add at most 5 percent) and stay at or
 #     below 2.5 x the first tree's; page bytes are reported, not gated
-#   9 peak resident set size of a 1 MiB fresh parse and of 1,000 edits, at or below the default
-#     engine's; each run is a child process that resets the peak after its setup and
-#     keeps its heap within 32 MiB of what it holds (a soft memory limit)
-#   10 time, 20 paired rounds at 32 KiB, 137 KiB and 1 MiB, median at or below the default engine's
+#   9 peak resident set size of a 1 MiB fresh parse and of 1,000 edits, at or below the pinned
+#     legacy baseline's (gotreesitter v0.59.0, route off; cgo_harness/legacybaseline); each run
+#     is a child process that resets the peak after its setup and keeps its heap within
+#     32 MiB of what it holds (a soft memory limit). The legacy arm starts measuring
+#     after it has read the source (and, for 1,000 edits, the prepared edits), loaded
+#     the grammar and created its parser, before the fresh parse. The route arm starts
+#     measuring at the same point in its own process: after it has read the same
+#     prepared source (and, for 1,000 edits, the prepared edits), loaded the language
+#     and created its parser, before the fresh parse. Choosing the clean source,
+#     preparing the edits and checking that the core serves the grammar happen in the
+#     prepare step, in a separate process, once before all measured runs (not before
+#     every run). The route child loads the pinned C oracle grammar before the peak
+#     reset, so that memory counts against the route.
+#   10 time, 20 rounds at 32 KiB, 137 KiB and 1 MiB, median at or below the pinned legacy
+#     baseline's (gotreesitter v0.59.0, route off)
 #   11 included ranges against pinned C: eight range sets of the committed sample; for each, the
 #     fresh parse, a range-only reparse and a reparse after an edit in range equal C's public
 #     tree and subtree records, and the core serves each. It is part of a gate run only when the
@@ -76,12 +87,17 @@
 #                     a killed run reports the last progress line as a lower bound.
 #                     The 1,000 edits are prepared once before the timed runs (not timed).
 #
-# The default engine in items 6, 9 and 10 is the present engine of the build under
-# test with the route off, not a pinned release of it.
+# The default engine in item 6 is the present engine of the build under test with
+# the route off, not a pinned release of it. Items 9 and 10 compare against the
+# pinned legacy baseline: gotreesitter v0.59.0 (the last release that shipped the
+# legacy engine, deleted in #1929) with the core route off, built once per gate
+# run from the module proxy into the gate output folder (cgo_harness/legacybaseline).
 #
 # Needs: go with cgo, the pinned C oracle (cgo_harness/docker/run_parity_in_docker.sh sets it up).
 set -uo pipefail
-unset CCORE_REPORT_ONLY CCORE_UPDATE_GOLDEN GRAD_NEGATIVE GRAD_CENSUS GRAD_CANDIDATE GRAD_CANDIDATE_PROVIDERS GRAD_ERR_REUSE GTS_ADMISSION_CANDIDATE
+unset CCORE_REPORT_ONLY CCORE_UPDATE_GOLDEN GRAD_NEGATIVE GRAD_CENSUS GRAD_CANDIDATE GRAD_CANDIDATE_PROVIDERS GRAD_ERR_REUSE GTS_ADMISSION_CANDIDATE GRAD_LEGACY_BASELINE_BIN GRAD_RSS_SOURCE_FILE GRAD_RSS_SOURCE_NAME
+
+BASELINE_VERSION="v0.59.0"
 
 # result_line <log> <item>: the last GRADRESULT line of an item in a log.
 result_line() { grep -a "^GRADRESULT item=$2 " "$1" 2>/dev/null | tail -n 1; }
@@ -206,6 +222,23 @@ source_child_status() {
   case "$status" in pass|na) printf '%s' "$status" ;; *) printf '%s' invalid ;; esac
 }
 
+# rss_prepare_verdict <prepare log> <source file> <exit status>: prints "status<TAB>reason".
+# Pass only when the exit status is 0, the prepare step printed GRADRSSPREP
+# status=pass and wrote a non-empty source file. A GRADRSS status=na line
+# from the prepare step is n/a with its reason only when the exit status
+# is 0; anything else is a failure.
+rss_prepare_verdict() {
+  local log=$1 file=$2 rc=${3:-} line reason tail
+  if [ "$rc" = 0 ] && grep -aq '^GRADRSSPREP status=pass' "$log" 2>/dev/null && [ -s "$file" ]; then printf 'pass\t\n'; return; fi
+  if [ "$rc" = 0 ]; then
+    line=$(grep -a '^GRADRSS ' "$log" 2>/dev/null | tail -n 1)
+    reason=$(rss_child_na "$line" || true)
+    if [ -n "$reason" ]; then printf 'na\t%s\n' "$reason"; return; fi
+  fi
+  tail=$(tail -n 2 "$log" 2>/dev/null | tr '\n' ' ' | cut -c1-200)
+  printf 'fail\tprepare step failed: %s\n' "${tail:-no prepare output}"
+}
+
 # median <numbers...>
 median() { printf '%s\n' "$@" | sort -n | awk '{a[NR]=$1} END {if (NR) print a[int((NR+1)/2)]}'; }
 
@@ -232,6 +265,27 @@ run_killable() {
   kill "$wpid" 2>/dev/null
   wait "$wpid" 2>/dev/null
   return "$rc"
+}
+
+# rss_route_median <route_kb> <baseline_kb>: the route median, with
+# GRAD_NEGATIVE=9 applied (route one KB above the baseline, so item 9 must fail).
+rss_route_median() {
+  if [ "${GRAD_NEGATIVE:-}" = 9 ]; then printf '%s' "$(($2 + 1))"; else printf '%s' "$1"; fi
+}
+
+# rss_over_baseline <route_kb> <baseline_kb>: exit 0 iff the route median is over.
+# An argument that is not a non-negative integer counts as over the baseline:
+# a missing or unreadable number must fail the item, never pass it.
+rss_over_baseline() {
+  case "${1:-}" in ''|*[!0-9]*) return 0 ;; esac
+  case "${2:-}" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$1" -gt "$2" ]
+}
+
+# baseline_build_verdict <build_ok>: pass only when the pinned legacy baseline
+# binary built; a failed build makes items 9 and 10 fail, never pass.
+baseline_build_verdict() {
+  if [ "$1" = 1 ]; then printf 'pass'; else printf 'fail'; fi
 }
 
 if [ "${1:-}" = "--self-test" ]; then
@@ -321,6 +375,9 @@ if [ "${1:-}" = "--self-test" ]; then
   out=$(env -u CCORE_VIEWS -u GRAD_CENSUS -u GRAD_NEGATIVE CCORE_VIEWS=0 bash "$0" --report json 2>&1); rc=$?
   ok "CCORE_VIEWS without --census is refused" "$rc" "2"
   ok "CCORE_VIEWS refusal message" "$out" "graduation_gate.sh: CCORE_VIEWS is for --report --census; the gate measures the default views switch"
+  out=$(env -u CCORE_VIEWS -u GRAD_CENSUS -u GRAD_NEGATIVE CCORE_VIEWS=0 bash "$0" --report --census json 2>&1); rc=$?
+  ok "CCORE_VIEWS=0 in census is refused" "$rc" "2"
+  ok "CCORE_VIEWS=0 census refusal message" "$out" "graduation_gate.sh: unsupported CCORE_VIEWS=0: views are unified; use CCORE_VIEWS=1 or unset CCORE_VIEWS"
   out=$(env -u CCORE_VIEWS -u GRAD_CENSUS -u GRAD_NEGATIVE bash "$0" --report --items 0 --self-test-gate 2>&1); rc=$?
   ok "--report --items 0 is accepted" "$rc" "0"
   ok "--report --items 0 reports item 0" "$(grep -c 'item=0' <<<"$out")" "1"
@@ -328,6 +385,36 @@ if [ "${1:-}" = "--self-test" ]; then
     out=$(env -u GRAD_CENSUS -u GRAD_NEGATIVE CCORE_VIEWS=1 GRAD_SELF_TEST_NESTED=1 bash "$0" --self-test 2>&1); rc=$?
     ok "self-test with CCORE_VIEWS exported" "$rc" "0"
   fi
+  ok "RSS route median without negative" "$(rss_route_median 90 100)" "90"
+  ok "RSS route below baseline passes" "$(rss_over_baseline 99 100 && printf fail || printf pass)" "pass"
+  ok "RSS route at baseline passes" "$(rss_over_baseline 100 100 && printf fail || printf pass)" "pass"
+  ok "RSS route over a smaller baseline fails" "$(rss_over_baseline 101 100 && printf fail || printf pass)" "fail"
+  ok "RSS empty route is over baseline" "$(rss_over_baseline "" 100 && printf fail || printf pass)" "fail"
+  ok "RSS empty baseline is over baseline" "$(rss_over_baseline 100 "" && printf fail || printf pass)" "fail"
+  ok "RSS non-numeric route is over baseline" "$(rss_over_baseline abc 100 && printf fail || printf pass)" "fail"
+  ok "RSS non-numeric baseline is over baseline" "$(rss_over_baseline 100 abc && printf fail || printf pass)" "fail"
+  ok "RSS route above baseline is over" "$(rss_over_baseline 201 200 && printf fail || printf pass)" "fail"
+  ok "RSS route equal to baseline is not over" "$(rss_over_baseline 200 200 && printf fail || printf pass)" "pass"
+  ok "RSS route below baseline is not over" "$(rss_over_baseline 199 200 && printf fail || printf pass)" "pass"
+  ok "RSS negative puts route over baseline" "$(GRAD_NEGATIVE=9; rss_route_median 100 100)" "101"
+  ok "RSS negative comparison fails" "$(GRAD_NEGATIVE=9; m=$(rss_route_median 100 100); rss_over_baseline "$m" 100 && printf fail || printf pass)" "fail"
+  ok "failed legacy baseline build fails the item" "$(baseline_build_verdict 0)" "fail"
+  ok "built legacy baseline allows the item" "$(baseline_build_verdict 1)" "pass"
+  printf '%s\n' 'GRADRSSPREP status=pass source="x.c" bytes=3 edits=1000' >"$d/prep-pass.log"
+  printf 'abc' >"$d/prep-source"
+  printf '%s\n' 'GRADRSS arm=route work=edits1000 status=na source="x.c" bytes=3 reason="only 3 clean edits"' >"$d/prep-na.log"
+  printf '%s\n' 'FAIL: arm check' 'panic: boom' >"$d/prep-fail.log"
+  : >"$d/prep-empty-source"
+  ok "RSS prepare pass" "$(rss_prepare_verdict "$d/prep-pass.log" "$d/prep-source" 0 | cut -f1)" "pass"
+  ok "RSS prepare unavailable" "$(rss_prepare_verdict "$d/prep-na.log" "$d/prep-source-missing" 0 | cut -f1)" "na"
+  ok "RSS prepare unavailable keeps its reason" "$(rss_prepare_verdict "$d/prep-na.log" "$d/prep-source-missing" 0 | cut -f2)" "only 3 clean edits"
+  ok "RSS prepare unavailable with a non-zero exit fails" "$(rss_prepare_verdict "$d/prep-na.log" "$d/prep-source-missing" 1 | cut -f1)" "fail"
+  ok "RSS prepare pass with a non-zero exit fails" "$(rss_prepare_verdict "$d/prep-pass.log" "$d/prep-source" 1 | cut -f1)" "fail"
+  ok "RSS prepare failure" "$(rss_prepare_verdict "$d/prep-fail.log" "$d/prep-source-missing" 0 | cut -f1)" "fail"
+  ok "RSS prepare empty source file fails" "$(rss_prepare_verdict "$d/prep-pass.log" "$d/prep-empty-source" 0 | cut -f1)" "fail"
+  : >"$d/prep-empty.log"
+  ok "RSS prepare with no output fails with a reason" "$(rss_prepare_verdict "$d/prep-empty.log" "$d/prep-source-missing" 0 | cut -f2-)" "prepare step failed: no prepare output"
+  ok "RSS prepare with a missing log fails with a reason" "$(rss_prepare_verdict "$d/prep-missing.log" "$d/prep-source-missing" 0 | cut -f2-)" "prepare step failed: no prepare output"
   exit "$fails"
 fi
 
@@ -355,6 +442,8 @@ stop_if_needed() { if [ "$report" = 0 ] && [ "$LAST_STATUS" != pass ]; then echo
 if [ "$census" = 1 ] && [ "$report" = 0 ]; then echo "graduation_gate.sh: --census needs --report" >&2; exit 2; fi
 if [ "$items_set" = 1 ] && [ "$report" = 0 ]; then echo "graduation_gate.sh: --items needs --report (a gate run runs every item)" >&2; exit 2; fi
 if [ "$census" = 0 ] && [ "${CCORE_VIEWS+x}" = x ]; then echo "graduation_gate.sh: CCORE_VIEWS is for --report --census; the gate measures the default views switch" >&2; exit 2; fi
+if [ "$census" = 1 ] && [ "${CCORE_VIEWS:-}" = "0" ]; then echo "graduation_gate.sh: unsupported CCORE_VIEWS=0: views are unified; use CCORE_VIEWS=1 or unset CCORE_VIEWS" >&2; exit 2; fi
+if [ "$census" = 1 ] && [ -n "${CCORE_VIEWS:-}" ] && [ "${CCORE_VIEWS:-}" != "1" ]; then echo "graduation_gate.sh: invalid CCORE_VIEWS=${CCORE_VIEWS}: want 1 or unset" >&2; exit 2; fi
 if [ "$errreuse" = 1 ] && [ "$census" = 0 ]; then echo "graduation_gate.sh: --err-reuse needs --report --census" >&2; exit 2; fi
 if [ "$census" = 1 ]; then export GRAD_CENSUS=1; fi
 if [ "$errreuse" = 1 ]; then export GRAD_ERR_REUSE=1; fi
@@ -403,6 +492,18 @@ if [ "$need_harness" = 1 ] && [ ! -x "$hbin" ]; then
     fi
     [ "$report" = 1 ] && exit 0 || exit 1
   fi
+fi
+# Build the pinned legacy baseline (gotreesitter v0.59.0, no replace) once per
+# gate run, into the gate output folder; items 9 and 10 fail (never pass) when
+# it does not build. GOWORK=off keeps the workspace out of its own module, and
+# -buildvcs=false because the gate container's git cannot stamp the build.
+baseline_bin="$out/legacybaseline"
+baseline_ok=0
+if want 9 || want 10; then
+  if (cd "$root/cgo_harness/legacybaseline" && GOWORK=off go build -buildvcs=false -o "$baseline_bin" .) >"$out/build-legacybaseline.log" 2>&1 && [ -x "$baseline_bin" ]; then
+    baseline_ok=1
+  fi
+  export GRAD_LEGACY_BASELINE_BIN="$baseline_bin"
 fi
 cd "$root/cgo_harness" || exit 2
 export GTS_PARITY_IN_DOCKER=${GTS_PARITY_IN_DOCKER:-1}
@@ -495,18 +596,41 @@ for item in 1 2 3 4 5 6 7 8 9 10 11; do
       ;;
     9)
       runs=${GRAD_RSS_RUNS:-3}
-      if [[ ! "$runs" =~ ^[1-9][0-9]*$ ]]; then emit "$lang" 9 fail "runs=$runs" "runs must be positive"; stop_if_needed 9; continue; fi
+      if [[ ! "$runs" =~ ^[1-9][0-9]*$ ]]; then emit "$lang" 9 fail "runs=$runs baseline=$BASELINE_VERSION" "runs must be positive"; stop_if_needed 9; continue; fi
+      if [ "$(baseline_build_verdict "$baseline_ok")" != pass ]; then emit "$lang" 9 fail "runs=$runs source=unavailable bytes=0 baseline=$BASELINE_VERSION baseline_build=failed" "legacy baseline (gotreesitter $BASELINE_VERSION) build failed: $(tail -n 2 "$out/build-legacybaseline.log" 2>/dev/null | tr '\n' ' ' | cut -c1-200)"; stop_if_needed 9; continue; fi
       fail9=""; na9=""; source9=""; bytes9=""
       # Prepare the 1,000 edits once, outside the timed runs: checking each edit
       # with pinned C on a 1 MiB source can take most of a run's time limit.
       edits9="$out/item9-edits.json"
-      GRAD_RSS_PREPARE=1 GRAD_RSS_EDITS_FILE="$edits9" GRAD_RSS_ARM=route GRAD_RSS_WORK=edits1000 "$hbin" -test.run '^TestGraduationRSSChild$' -test.count=1 -test.v -test.timeout=40m >"$out/item9-prepare.log" 2>&1
-      if grep -aq '^GRADRSSPREP status=pass' "$out/item9-prepare.log"; then export GRAD_RSS_EDITS_FILE="$edits9"; else unset GRAD_RSS_EDITS_FILE; fi
+      source9file="$out/item9-source"
+      source_name9=""
+      GRAD_RSS_SOURCE_FILE="$source9file" GRAD_RSS_PREPARE=1 GRAD_RSS_EDITS_FILE="$edits9" GRAD_RSS_ARM=route GRAD_RSS_WORK=edits1000 "$hbin" -test.run '^TestGraduationRSSChild$' -test.count=1 -test.v -test.timeout=40m >"$out/item9-prepare.log" 2>&1
+      prep_rc=$?
+      prep9=$(rss_prepare_verdict "$out/item9-prepare.log" "$source9file" "$prep_rc")
+      case "$(printf '%s' "$prep9" | cut -f1)" in
+        pass) export GRAD_RSS_EDITS_FILE="$edits9"; source_name9=$(field "$(grep -a '^GRADRSSPREP ' "$out/item9-prepare.log" | tail -n 1)" source) ;;
+        na)
+          unset GRAD_RSS_EDITS_FILE
+          prep_line9=$(grep -a '^GRADRSS ' "$out/item9-prepare.log" | tail -n 1)
+          source9=$(field "$prep_line9" source); bytes9=$(field "$prep_line9" bytes)
+          emit "$lang" 9 na "runs=$runs source=${source9:-unavailable} bytes=${bytes9:-0} baseline=$BASELINE_VERSION" "$(printf '%s' "$prep9" | cut -f2-)"
+          stop_if_needed 9; continue ;;
+        *)
+          unset GRAD_RSS_EDITS_FILE
+          emit "$lang" 9 fail "runs=$runs source=unavailable bytes=0 baseline=$BASELINE_VERSION" "$(printf '%s' "$prep9" | cut -f2-)"
+          stop_if_needed 9; continue ;;
+      esac
       for r in $(seq 1 "$runs"); do
         for work in fresh edits1000; do
           arms="route default"; [ $((r % 2)) = 0 ] && arms="default route"
           for arm in $arms; do
-            GRAD_RSS_ARM=$arm GRAD_RSS_WORK=$work run_killable "${GRAD_RSS_TIMEOUT:-480}" "$hbin" -test.run '^TestGraduationRSSChild$' -test.count=1 -test.v -test.timeout=40m >"$out/item9-$work-$arm-$r.log" 2>&1
+            if [ "$arm" = default ]; then
+              if [ ! -f "$source9file" ]; then na9="$work/$arm: no prepared source for the legacy baseline (see item9-prepare.log)"; continue; fi
+              if [ "$work" = edits1000 ] && [ -z "${GRAD_RSS_EDITS_FILE:-}" ]; then na9="$work/$arm: no prepared edits file for the legacy baseline"; continue; fi
+              run_killable "${GRAD_RSS_TIMEOUT:-480}" "$baseline_bin" rss -lang "$lang" -work "$work" -source "$source9file" -source-name "${source_name9:-$source9file}" -edits "${GRAD_RSS_EDITS_FILE:-}" >"$out/item9-$work-$arm-$r.log" 2>&1
+            else
+              GRAD_RSS_SOURCE_FILE="$source9file" GRAD_RSS_SOURCE_NAME="$source_name9" GRAD_RSS_ARM=$arm GRAD_RSS_WORK=$work run_killable "${GRAD_RSS_TIMEOUT:-480}" "$hbin" -test.run '^TestGraduationRSSChild$' -test.count=1 -test.v -test.timeout=40m >"$out/item9-$work-$arm-$r.log" 2>&1
+            fi
             child_rc=$?
             line=$(grep -a '^GRADRSS ' "$out/item9-$work-$arm-$r.log" | tail -n 1)
             kb=$(field "$line" maxrss_kb)
@@ -525,28 +649,34 @@ for item in 1 2 3 4 5 6 7 8 9 10 11; do
           done
         done
       done
-      if [ -n "$fail9" ]; then emit "$lang" 9 fail "runs=$runs source=$source9 bytes=$bytes9" "$fail9"; elif [ -n "$na9" ]; then emit "$lang" 9 na "runs=$runs source=$source9 bytes=$bytes9" "$na9"; else
-        status=pass; first=""; nums="runs=$runs source=$source9 bytes=$bytes9"
+      if [ -n "$fail9" ]; then emit "$lang" 9 fail "runs=$runs source=$source9 bytes=$bytes9 baseline=$BASELINE_VERSION" "$fail9"; elif [ -n "$na9" ]; then emit "$lang" 9 na "runs=$runs source=$source9 bytes=$bytes9 baseline=$BASELINE_VERSION" "$na9"; else
+        status=pass; first=""; nums="runs=$runs source=$source9 bytes=$bytes9 baseline=$BASELINE_VERSION"
         for work in fresh edits1000; do
           rss_route=$(kv_get rss "$work.route"); rss_default=$(kv_get rss "$work.default")
           # The values are plain numbers: word splitting gives one argument each.
           mr=$(median $rss_route); ml=$(median $rss_default)
-          [ "${GRAD_NEGATIVE:-}" = 9 ] && mr=$((ml + 1))
+          mr=$(rss_route_median "$mr" "$ml")
           if [ -n "$(kv_get killed "$work.route")" ]; then status=na; first="$work: route did not finish; its $mr KB value is a lower bound"; fi
           nums+=" ${work}_1MiB_route=${mr}KB(${rss_route% }) ${work}_1MiB_default=${ml}KB(${rss_default% })"
           for arm in route default; do
             killed_runs=$(kv_get killed "$work.$arm")
             [ -n "$killed_runs" ] && nums+=" ${work}_${arm}_killed_runs=${killed_runs% }(values are lower bounds)"
           done
-          if [ "$mr" -gt "$ml" ]; then
-            if [ -n "$(kv_get killed "$work.default")" ]; then [ "$status" = fail ] || status=na; [ -z "$first" ] && first="$work: default engine was killed; its lower bound $ml KB is below the route's $mr KB"
-            else status=fail; [ -z "$first" ] && first="$work: route median $mr KB, default engine $ml KB"; fi
+          if rss_over_baseline "$mr" "$ml"; then
+            if [ -n "$(kv_get killed "$work.default")" ]; then [ "$status" = fail ] || status=na; [ -z "$first" ] && first="$work: legacy baseline was killed; its lower bound $ml KB is below the route's $mr KB"
+            else status=fail; [ -z "$first" ] && first="$work: route median $mr KB, legacy baseline $ml KB"; fi
           fi
         done
         emit "$lang" 9 "$status" "$nums" "$first"
       fi
-      unset GRAD_RSS_EDITS_FILE ;;
-    10) run_harness 10 TestGraduationTime; emit_from_log "$lang" 10 "$LOG" $RC ;;
+      unset GRAD_RSS_EDITS_FILE GRAD_RSS_SOURCE_NAME ;;
+    10)
+      if [ "$(baseline_build_verdict "$baseline_ok")" != pass ]; then
+        emit "$lang" 10 fail "rounds=0 baseline=$BASELINE_VERSION baseline_build=failed" "legacy baseline (gotreesitter $BASELINE_VERSION) build failed: $(tail -n 2 "$out/build-legacybaseline.log" 2>/dev/null | tr '\n' ' ' | cut -c1-200)"
+      else
+        run_harness 10 TestGraduationTime; emit_from_log "$lang" 10 "$LOG" $RC
+      fi
+      ;;
     11) run_harness 11 TestGraduationRanges; emit_from_log "$lang" 11 "$LOG" $RC ;;
   esac
   stop_if_needed "$item"
