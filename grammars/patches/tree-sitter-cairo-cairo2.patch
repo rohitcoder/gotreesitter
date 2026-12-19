@@ -1,0 +1,466 @@
+--- a/cairo_1.js
++++ b/cairo_1.js
+@@ -31,12 +31,16 @@
+ 
+ module.exports = {
+   _cairo_1_statement: $ => choice(
++    // `component!(path: X, storage: y, event: Z);` — a macro used as an
++    // item-level statement inside a contract module.
++    $.macro_statement,
+     $.use_declaration,
+     $.extern_type_statement,
+     $.extern_function_statement,
+     $.let_declaration,
+     $.attribute_item,
+     $.impl_item,
++    $.impl_alias_item,
+     $.trait_item,
+     $.mod_item,
+     $.struct_item,
+@@ -47,8 +51,13 @@
+     alias($._cairo_1_function_signature, $.function_signature),
+   ),
+ 
++  // Cairo 2.x visibility. The upstream grammar scaffolded this at every
++  // item site but never defined the rule, leaving all ten commented out.
++  visibility_modifier: $ =>
++    prec.right(seq('pub', optional(seq('(', 'crate', ')')))),
++
+   use_declaration: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     'use',
+     field('argument', $._use_clause),
+     ';',
+@@ -102,7 +111,7 @@
+   attribute_arguments: $ => seq('(', commaSep(seq(optional(seq($.identifier, ':' )), $._cairo_1_expression)), ')'),
+ 
+   mod_item: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     'mod',
+     field('name', $.identifier),
+     choice(
+@@ -112,7 +121,7 @@
+   ),
+ 
+   struct_item: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     'struct',
+     field('name', $._cairo_1_type_identifier),
+     field('type_parameters', optional($.type_parameters)),
+@@ -131,7 +140,7 @@
+   ),
+ 
+   enum_item: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     'enum',
+     field('name', $._cairo_1_type_identifier),
+     field('type_parameters', optional($.type_parameters)),
+@@ -147,14 +156,9 @@
+   ),
+ 
+   enum_variant: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     field('name', $.identifier),
+-    ':',
+-    field('body', optional(choice(
+-      // $.field_declaration_list,
+-      // $.ordered_field_declaration_list,
+-      $._cairo_1_type,
+-    ))),
++    optional(seq(':', field('body', optional($._cairo_1_type)))),
+     optional(seq(
+       '=',
+       field('value', $._cairo_1_expression),
+@@ -170,7 +174,7 @@
+   ),
+ 
+   field_declaration: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     field('name', $._cairo_1_field_identifier),
+     ':',
+     field('type', $._cairo_1_type),
+@@ -180,7 +184,7 @@
+     '(',
+     commaSep(seq(
+       repeat($.attribute_item),
+-      // optional($.visibility_modifier),
++      optional($.visibility_modifier),
+       field('type', $._cairo_1_type),
+     )),
+     optional(','),
+@@ -188,7 +192,7 @@
+   ),
+ 
+   const_item: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     'const',
+     field('name', $.identifier),
+     ':',
+@@ -203,7 +207,7 @@
+   ),
+ 
+   type_item: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     'type',
+     field('name', $._cairo_1_type_identifier),
+     field('type_parameters', optional($.type_parameters)),
+@@ -220,6 +224,8 @@
+   ),
+ 
+   _cairo_1_function_definition: $ => seq(
++    optional($.visibility_modifier),
++    optional('const'),
+     'fn',
+     $.identifier,
+     optional($.type_parameters),
+@@ -237,6 +243,7 @@
+   ),
+ 
+   _cairo_1_function_signature: $ => seq(
++    optional($.visibility_modifier),
+     'fn',
+     $.identifier,
+     optional($.type_parameters),
+@@ -257,6 +264,7 @@
+   ),
+ 
+   impl_item: $ => seq(
++    optional($.visibility_modifier),
+     'impl',
+     $._cairo_1_type,
+     'of',
+@@ -267,8 +275,18 @@
+     ),
+   ),
+ 
++  // `impl Name = Path;`
++  impl_alias_item: $ => seq(
++    optional($.visibility_modifier),
++    'impl',
++    field('name', $._cairo_1_type),
++    '=',
++    field('value', $._cairo_1_type),
++    ';',
++  ),
++
+   trait_item: $ => seq(
+-    // optional($.visibility_modifier),
++    optional($.visibility_modifier),
+     // optional('unsafe'),
+     'trait',
+     field('name', $._cairo_1_type_identifier),
+@@ -304,6 +322,7 @@
+   ),
+ 
+   _cairo_1_type: $ => choice(
++    $.array_type,
+     $._cairo_1_type_identifier,
+     $.scoped_type_identifier,
+     $.at_type,
+@@ -352,6 +371,10 @@
+     token(prec(1, '<')),
+     sep1(
+       choice(
++        // `impl X<TState, +HasComponent<TState>>` — an impl's generic list
++        // is parsed as type arguments, so anonymous impl bounds must be
++        // accepted here as well as in type_parameters.
++        $.impl_bound_parameter,
+         $._cairo_1_type,
+         // $.type_binding,
+         // $.lifetime,
+@@ -390,6 +413,10 @@
+   ),
+ 
+   _cairo_1_expression: $ => (choice(
++    $.macro_invocation,
++    $.array_expression,
++    $.for_expression,
++    $.range_expression,
+     $.identifier,
+     $._keyword_identifier,
+     $.scoped_identifier,
+@@ -414,6 +441,7 @@
+     alias($._cairo_1_generic_function, $.generic_function),
+     alias($._cairo_1_at_expression, $.at_expression),
+     alias($._cairo_1_index_expression, $.index_expression),
++    $.closure_expression,
+     $._cairo_1_expression_ending_with_block,
+   )),
+ 
+@@ -421,9 +449,11 @@
+     // $.unsafe_block,
+     // $.async_block,
+     $.block,
++    alias($._cairo_1_if_let_expression, $.if_let_expression),
+     alias($._cairo_1_if_expression, $.if_expression),
+     $.match_expression,
+-    // $.while_expression,
++    alias($._cairo_1_while_let_expression, $.while_let_expression),
++    alias($._cairo_1_while_expression, $.while_expression),
+     // $.loop_expression,
+     // $.for_expression,
+     // $.const_block,
+@@ -434,6 +464,17 @@
+     prec(-1, 'return'),
+   ),
+ 
++  // `if let PATTERN = expr { ... }` — Cairo 2.x conditional binding.
++  _cairo_1_if_let_expression: $ => prec.right(seq(
++    'if',
++    'let',
++    field('pattern', $._pattern),
++    '=',
++    field('value', $._cairo_1_expression),
++    field('consequence', $.block),
++    optional(field('alternative', alias($._cairo_1_else_clause, $.else_clause))),
++  )),
++
+   _cairo_1_if_expression: $ => prec.right(seq(
+     'if',
+     field('condition', $._cairo_1_expression),
+@@ -443,6 +484,21 @@
+ 
+   _cairo_1_else_clause: $ => seq('else', choice($.block, alias($._cairo_1_if_expression, $.if_expression))),
+ 
++  _cairo_1_while_let_expression: $ => prec.right(seq(
++    'while',
++    'let',
++    field('pattern', $._pattern),
++    '=',
++    field('value', $._cairo_1_expression),
++    field('body', $.block),
++  )),
++
++  _cairo_1_while_expression: $ => prec.right(seq(
++    'while',
++    field('condition', $._cairo_1_expression),
++    field('body', $.block),
++  )),
++
+   match_expression: $ => seq(
+     'match',
+     field('value', $._cairo_1_expression),
+@@ -477,8 +533,10 @@
+ 
+   ),
+ 
++  // Or-patterns belong to match arms only: inside _pattern a `|` would be ambiguous with the end of
++  // closure_parameters.
+   match_pattern: $ => seq(
+-    $._pattern,
++    sep1($._pattern, '|'),
+     optional(seq('if', field('condition', $._cairo_1_expression))),
+   ),
+ 
+@@ -494,6 +552,7 @@
+   )),
+ 
+   _pattern: $ => choice(
++    $.self,
+     $._literal_pattern,
+     alias(choice(...primitive_types), $.identifier),
+     $.identifier,
+@@ -503,7 +562,7 @@
+     $.struct_pattern,
+     // $._reserved_identifier,
+     // $.ref_pattern,
+-    // $.slice_pattern,
++    $.slice_pattern,
+     // $.captured_pattern,
+     // $.reference_pattern,
+     // $.remaining_field_pattern,
+@@ -511,13 +570,13 @@
+     // $.range_pattern,
+     // $.or_pattern,
+     // $.const_block,
+-    // $.macro_invocation,
++    $.macro_invocation,
+     '_',
+   ),
+ 
+   tuple_pattern: $ => seq(
+     '(',
+-    commaSep($._pattern),
++    commaSep(choice(seq('mut', $._pattern), $._pattern)),
+     optional(','),
+     ')',
+   ),
+@@ -559,10 +618,19 @@
+     ),
+   ),
+ 
++  slice_pattern: $ => seq(
++    '[',
++    commaSep($._pattern),
++    optional(','),
++    ']',
++  ),
++
+   remaining_field_pattern: _ => '..',
+ 
+   _cairo_1_unary_expression: $ => prec(PREC.UNARY, seq(
+-    choice('-', '*', '!', '~'),
++    // `@` is Cairo's snapshot operator (`@"text"`, `@self`); upstream
++    // omitted it from the unary set.
++    choice('-', '*', '!', '~', '@'),
+     $._cairo_1_expression,
+   )),
+ 
+@@ -635,6 +703,43 @@
+     ')',
+   ),
+ 
++  // Cairo 2.x fixed-size array literal: `[a, b]`, and the array TYPE
++  // `[felt252; 2]`. Both are common in real contracts (Merkle proofs,
++  // constant tables) and neither was supported upstream.
++  // `for i in 0..n { ... }` — Cairo 2.6 loop form.
++  for_expression: $ => prec.right(seq(
++    'for',
++    field('pattern', $._pattern),
++    'in',
++    field('value', $._cairo_1_expression),
++    field('body', $.block),
++  )),
++
++  // `0..n` / `start..end_index`
++  range_expression: $ => prec.left(seq(
++    $._cairo_1_expression,
++    '..',
++    optional($._cairo_1_expression),
++  )),
++
++  array_expression: $ => seq(
++    '[',
++    optional(seq(
++      $._cairo_1_expression,
++      repeat(seq(',', $._cairo_1_expression)),
++      optional(','),
++    )),
++    ']',
++  ),
++
++  array_type: $ => seq(
++    '[',
++    $._cairo_1_type,
++    ';',
++    $._cairo_1_expression,
++    ']',
++  ),
++
+   _cairo_1_tuple_expression: $ => seq(
+     '(',
+     repeat($.attribute_item),
+@@ -652,10 +757,31 @@
+       alias(choice(...primitive_types), $.primitive_type),
+       // alias($.scoped_type_identifier_in_expression_position, $.scoped_type_identifier),
+       // $.generic_type_with_turbofish,
++      $.path_qualified_struct_name,
++      $.turbofish_qualified_struct_name,
+     )),
+     field('body', $.field_initializer_list),
+   ),
+ 
++  // `Events::TotalSupplyChanged { .. }`. Its own rule, sharing no symbol with scoped_type_identifier or
++  // generic_type: those would need a conflicts entry that makes a plain `<` comparison ambiguous.
++  path_qualified_struct_name: $ => seq($.identifier, repeat1(seq('::', $._cairo_1_type_identifier))),
++
++  // `CircuitElement::<CircuitInput<0>> {}`. prec 2 over _cairo_1_generic_function's 1: they differ only
++  // in the `{` or `(` that follows.
++  turbofish_qualified_struct_name: $ => prec(2, seq(
++    field('type', $._cairo_1_type_identifier),
++    '::',
++    alias($._cairo_1_type_arguments, $.type_arguments),
++  )),
++
++  closure_expression: $ => prec(PREC.PAREN, seq(
++    field('parameters', $.closure_parameters),
++    field('body', $._cairo_1_expression),
++  )),
++
++  closure_parameters: $ => seq('|', commaSep($._pattern), '|'),
++
+   field_initializer_list: $ => seq(
+     '{',
+     commaSep(choice(
+@@ -695,12 +821,49 @@
+     $._cairo_1_type,
+   ),
+ 
++  // `+Drop<T>` / `-Drop<T>`: Cairo 2.x sugar for an anonymous impl bound in
++  // a generic parameter list.
++  impl_bound_parameter: $ =>
++    seq(choice('+', '-'), $._cairo_1_type),
++
++  // `array![...]`, `selector!("...")`, `component!(path: X, ...)`. Cairo
++  // macros take any of the three bracket styles and arbitrary token content,
++  // so the body is matched as balanced token trees rather than parsed as an
++  // expression — the upstream grammar scaffolded this but never defined it.
++  macro_statement: $ => prec.right(21, seq($.macro_invocation, optional(';'))),
++
++  macro_invocation: $ =>
++    prec.right(20, seq(
++      field('macro', $.identifier),
++      '!',
++      $.token_tree,
++    )),
++
++  token_tree: $ => choice(
++    seq('(', repeat($._token_tree_item), ')'),
++    seq('[', repeat($._token_tree_item), ']'),
++    seq('{', repeat($._token_tree_item), '}'),
++  ),
++
++  _token_tree_item: $ => choice(
++    $.token_tree,
++    $._non_delimiter_token,
++  ),
++
++  _non_delimiter_token: _ =>
++    token(choice(
++      /[^()\[\]{}"]+/,
++      seq('"', repeat(choice(/[^"\\]/, seq('\\', /./))), '"'),
++    )),
++
+   type_parameters: $ => prec(1, seq(
+     '<',
+     sep1(
+       choice(
+         // $.lifetime,
+         // $.metavariable,
++        // Cairo 2.x anonymous impl bound: `<T, +Drop<T>>`.
++        $.impl_bound_parameter,
+         $._cairo_1_type_identifier,
+         $.constrained_type_parameter,
+         $.abstract_type,
+@@ -722,11 +885,23 @@
+ 
+   _literal: $ => choice(
+     $.number,
++    $.string_literal,
+   ),
+ 
+   _literal_pattern: $ => choice(
+     $.number,
++    $.string_literal,
+   ),
++
++  // Cairo 2.x ByteArray literal: `"text"`. Distinct from the single-quoted
++  // short string (a felt252), and entirely absent from the upstream
++  // grammar even though real contracts use it constantly — for panic
++  // messages, `@"description"` snapshots and test assertions.
++  string_literal: _ => token(seq(
++    '"',
++    repeat(choice(/[^"\\]/, seq('\\', /./))),
++    '"',
++  )),
+ 
+   _cairo_1_short_string: _ => token(seq(
+     /'(.*?)'/,

@@ -1,0 +1,102 @@
+--- a/grammar.js
++++ b/grammar.js
+@@ -71,6 +71,11 @@
+     supertypes: $ => [],
+ 
+     conflicts: $ => [
++        // A block-form expression at the end of a block is either that
++        // block's value or a statement followed by an implicit unit value.
++        // Both parses are legitimate; GLR picks whichever completes.
++        [$._block_form_statement, $._expression],
++        [$._block_form_statement, $._expression_term],
+         // 'exists' and 'forall' are both spec quantifier keywords and valid identifiers
+         [$._leading_name_access, $.quantifier_expression],
+         // name_access_chain followed by < is ambiguous: comparison (binary_expression)
+@@ -143,7 +148,11 @@
+         module_identity: $ =>
+             seq(field('address', $._leading_name_access), '::', field('module', $.identifier)),
+ 
+-        module_body: $ => seq('{', repeat($._module_member), '}'),
++        module_body: $ =>
++            choice(
++                seq('{', repeat($._module_member), '}'),
++                prec.right(seq(';', repeat($._module_member)))
++            ),
+ 
+         _module_member: $ =>
+             choice(
+@@ -316,6 +325,7 @@
+                 repeat($._modifier),
+                 'native',
+                 repeat($._modifier),
++                optional('macro'),
+                 'fun',
+                 field('name', choice($.identifier, alias('for', $.identifier))),
+                 optional(field('type_parameters', $.type_parameters)),
+@@ -363,7 +373,8 @@
+ 
+         function_parameters: $ => seq('(', commaSep($.function_parameter), ')'),
+ 
+-        function_parameter: $ => seq(field('name', $.identifier), ':', field('type', $._type)),
++        function_parameter: $ =>
++            seq(optional('mut'), field('name', $.identifier), ':', field('type', $._type)),
+ 
+         acquires_clause: $ => seq('acquires', commaSep1($.name_access_chain)),
+ 
+@@ -726,7 +737,9 @@
+ 
+         return_expression: $ => prec.right(seq('return', optional($._expression))),
+ 
+-        abort_expression: $ => prec.right(seq('abort', $._expression)),
++        // Move 2024 allows a bare `abort` with no code, as the final
++        // expression of a function that always fails.
++        abort_expression: $ => prec.right(seq('abort', optional($._expression))),
+ 
+         break_expression: $ =>
+             prec.right(seq('break', optional($.label_name), optional($._expression))),
+@@ -920,6 +933,10 @@
+                     field('object', $._expression_term),
+                     '.',
+                     field('field', choice($.identifier, $.num_literal)),
++                    // Move 2024 macro-method syntax: `v.do!(|x| ...)`,
++                    // `xs.map_ref!(...)`. The `!` marks a macro invocation
++                    // and is otherwise an ordinary method call.
++                    optional('!'),
+                     optional(field('arguments', $.arg_list))
+                 )
+             ),
+@@ -1023,8 +1040,25 @@
+                 '}'
+             ),
+ 
+-        _sequence_item: $ => seq(choice($._expression, $.let_expression), ';'),
++        // A block-form expression used as a statement takes no semicolon:
++        // `if (c) { .. } else { .. }` followed by another statement is valid
++        // Move. Requiring one made any function containing that shape fail
++        // to parse — aptos-core's multisig_account.move among them.
++        //
++        // This is genuinely ambiguous with a block's trailing value
++        // expression (`{ ...; if (c) { a } else { b } }` returns a value),
++        // so it is declared as a conflict and left to the GLR parser rather
++        // than forced with precedence, which is how this grammar already
++        // resolves its other ambiguities.
++        _sequence_item: $ =>
++            choice(
++                seq(choice($._expression, $.let_expression), ';'),
++                $._block_form_statement,
++            ),
+ 
++        _block_form_statement: $ =>
++            choice($.if_expression, $.while_expression, $.loop_expression, $.block),
++
+         // ─── Let expressions ──────────────────────────────────────────────────────
+ 
+         let_expression: $ =>
+@@ -1043,6 +1077,7 @@
+ 
+         bind_var: $ =>
+             choice(
++                seq('mut', $.identifier),
+                 $.identifier,
+                 // Contextual keywords that are valid as variable names in let bindings
+                 alias('exists', $.identifier),

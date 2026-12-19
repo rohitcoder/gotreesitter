@@ -136,3 +136,28 @@ racing on globals; the four ABI-14 grammars (`cobol`, `disassembly`, `jsonnet`,
   element-count bug in `rst_scanner_serialize` and the reversed `memcpy`
   arguments in `rst_scanner_deserialize`, using 4-byte LE `int32` stack
   encoding capped at `RST_SCANNER_STACK_MAX_CAPACITY`.
+
+## Sources of the Cairo and Move blobs this fork carries
+
+`cairo.bin` and `move.bin` are not conversions of their pinned sources alone.
+Each is the pinned commit in `../languages.lock` plus one patch. `cmd/ts2go`
+does not apply these two patches: they are here so that the blobs, and the
+exact-lexer records that are bound to the blob hash, can be generated again.
+
+| Blob | Patch (file it changes) | tree-sitter CLI | Language ABI |
+| --- | --- | --- | --- |
+| `cairo.bin` | `tree-sitter-cairo-cairo2.patch` (`cairo_1.js`) | 0.26.11 | 14 |
+| `move.bin` | `tree-sitter-move-move2024.patch` (`grammar.js`) | 0.26.5 | 15 |
+
+The CLI version matters: the two versions differ in the character ranges they
+emit (U+017F, U+212A), and the record check compares every range. Apply the
+patch to the pinned commit, run `tree-sitter generate`, then write the record:
+
+```sh
+go run ./cmd/ts2go -lexexact-only -input <grammar>/src/parser.c \
+  -output grammars/grammar_blobs/cairo.bin -outdir grammars
+```
+
+It refuses to write a record when the blob and `parser.c` disagree. Run it for
+every change to either blob: a record is found by the blob's SHA-256, so a new
+blob without a new record has none, and `TestLexExactRecordsMatchList` fails.
